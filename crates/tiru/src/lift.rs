@@ -411,7 +411,7 @@ pub fn lift(e: &mut Em, pc: u64, i: u32) -> Result<Ctl, String> {
             if i & 0xFFFF_F01F == 0xD503_201F || i & 0xFFFF_F01F == 0xD503_301F { return Ok(Ctl::Next) }
             if i & 0xFFF0_0000 == 0xD530_0000 {
                 match (i >> 5) & 0x7FFF {
-                    0x5E82 => e.gget(G_TPIDR), 0x5A20 => e.gget(G_FPCR), 0x5A21 => e.gget(G_FPSR), 0x5807 => e.i64c(0x10),
+                    0x5E82 => e.gget(G_TPIDR), 0x5A20 => e.gget(G_FPCR), 0x5A21 => e.gget(G_FPSR), 0x5807 => e.i64c(0x10), 0x5801 => e.i64c(0x8444_C004), 0x4000 => e.i64c(0x610F_0000),
                     0x5A10 => { e.getflag(R_N); e.i32c(31); e.op(0x74); e.getflag(R_Z); e.i32c(30); e.op(0x74); e.op(0x72); e.getflag(R_C); e.i32c(29); e.op(0x74); e.op(0x72); e.getflag(R_V); e.i32c(28); e.op(0x74); e.op(0x72); e.op(0xAD) }
                     _ => return bad(),
                 }
@@ -1060,6 +1060,16 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
             (0, 26) => { e.simd(if size & 1 == 1 { if size & 2 == 0 { 0xF0 } else { 0xF1 } } else if size & 2 == 0 { 0xE4 } else { 0xE5 }) } // fadd / fsub
             (1, 27) => { if size & 2 != 0 { return bad() } e.simd(if size & 1 == 1 { 0xF2 } else { 0xE6 }) } // fmul
             (1, 31) => { if size & 2 != 0 { return bad() } e.simd(if size & 1 == 1 { 0xF3 } else { 0xE7 }) } // fdiv
+            (1, 20) | (1, 21) | (0, 20) | (0, 21) | (0, 23) => { // umaxp uminp smaxp sminp addp
+                if size == 3 && opcode != 23 { return bad() }
+                let tb = e.tmp(V128); e.lset(tb); let ta = e.tmp(V128); e.lset(ta);
+                let es = 1usize << size; let n = 16 / es; let m = 8 / es;
+                for odd in 0..2usize {
+                    e.lget(ta); e.lget(tb); e.simd(0x0D);
+                    for k in 0..n { let s = if q { 2 * k + odd } else if k < m / 2 { 2 * k + odd } else if k < m { n + 2 * (k - m / 2) + odd } else { 0 }; for bi in 0..es { e.op((s * es + bi) as u8) } }
+                }
+                e.simd(match (u, opcode) { (1, 20) => [0x79, 0x99, 0xB9, 0][size as usize], (1, 21) => [0x77, 0x97, 0xB7, 0][size as usize], (0, 20) => [0x78, 0x98, 0xB8, 0][size as usize], (0, 21) => [0x76, 0x96, 0xB6, 0][size as usize], _ => [0x6E, 0x8E, 0xAE, 0xCE][size as usize] });
+            }
             _ => return bad(),
         }
         e.setvq(q, rd);
@@ -1209,6 +1219,26 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
         }
         if u == 0 && opcode == 27 && size == 3 { e.dbits(rn); e.rget(R_VHI + rn); e.op(0x7C); e.setdbits(rd); return Ok(()) }
         return bad();
+    }
+    // scalar shift by immediate (64-bit lanes only): 01 U 111110 immh immb opcode 1 Rn Rd
+    if i & 0xDF80_0400 == 0x5F00_0400 && (i >> 22) & 1 == 1 {
+        let imm = (i >> 16) & 127; let opcode = (i >> 11) & 31;
+        match (u, opcode) {
+            (0, 10) => { e.dbits(rn); e.i64c((imm - 64) as i64); e.op(0x86) }
+            (_, 0) => { let s = 128 - imm; if s >= 64 { if u == 1 { e.i64c(0) } else { e.dbits(rn); e.i64c(63); e.op(0x87) } } else { e.dbits(rn); e.i64c(s as i64); e.op(if u == 1 { 0x88 } else { 0x87 }) } }
+            _ => return bad(),
+        }
+        e.setdbits(rd); return Ok(());
+    }
+    // scalar compare against zero, 64-bit: 01 U 11110 11 10000 opcode 10 Rn Rd
+    if i & 0xDF3E_0C00 == 0x5E20_0800 && size == 3 && matches!((u, (i >> 12) & 31), (0, 8) | (1, 8) | (0, 9) | (1, 9) | (0, 10)) {
+        let opcode = (i >> 12) & 31;
+        let cmp = match (u, opcode) { (0, 8) => 0x55, (1, 8) => 0x59, (0, 9) => 0x51, (1, 9) => 0x57, (0, 10) => 0x53, _ => return bad() };
+        e.i64c(0); e.dbits(rn); e.i64c(0); e.op(cmp); e.op(0xAD); e.op(0x7D); e.setdbits(rd); return Ok(());
+    }
+    // fabd (scalar): 01 1 11110 1 sz 1 Rm 11010 1 Rn Rd
+    if i & 0xFFA0_FC00 == 0x7EA0_D400 {
+        let dbl = (i >> 22) & 1 == 1; e.fp(dbl, rn); e.fp(dbl, rm); e.fop(dbl, 0x93); e.fop(dbl, 0x8B); e.setfp(dbl, rd); return Ok(());
     }
     // scalar two-reg misc / three-same for d registers (a few integer forms)
     if i & 0xDF20_0400 == 0x5E20_0400 && size == 3 {
