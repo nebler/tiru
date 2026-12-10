@@ -664,13 +664,18 @@ impl FnCtx<'_> {
     }
 
     fn flush_regs(&mut self, set: u128, stats: &mut Stats) {
+        let s0 = self.em.c.len();
         for r in 0..NREG { if (set >> r) & 1 == 1 { let l = self.em.local_of(r); self.em.sset_pre(r as u32); self.em.lget(l); self.em.sset_post(r as u32); stats.flush_regs += 1 } }
+        self.em.span(s0, 1);
     }
     fn reload_regs(&mut self, set: u128, stats: &mut Stats) {
+        let s0 = self.em.c.len();
         for r in 0..NREG { if (set >> r) & 1 == 1 { let l = self.em.local_of(r); self.em.sget(r as u32); self.em.lset(l); stats.reload_regs += 1 } }
+        self.em.span(s0, 2);
     }
     fn pc_check(&mut self, ret: u64) {
         let catch = self.catch; let lo = self.p.lo; let tc = self.opts.tailcalls;
+        let s0 = self.em.c.len();
         let e = &mut self.em; e.sget(G_PC); e.i64c(ret as i64); e.op(0x52); e.op(0x04); e.op(0x40);
         if let Some(sp0) = catch {
             // this activation called setjmp: a longjmp that restores our stack pointer re-enters at the saved pc
@@ -680,6 +685,7 @@ impl FnCtx<'_> {
             e.op(0x0B);
         }
         e.op(0x0F); e.op(0x0B);
+        self.em.span(s0, 3);
     }
     fn table_index(&mut self, l: u32) { let e = &mut self.em; e.lget(l); e.i64c(self.p.lo as i64); e.op(0x7D); e.i64c(2); e.op(0x88); e.op(0xA7); }
 
@@ -921,7 +927,11 @@ fn share_tables(f: &Func) -> Option<Func> {
     Some(g)
 }
 
-fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, stats: &mut Stats, marks: &mut Vec<(u64, u32)>) -> Vec<u8> {
+/// per-function address-map data for --map: pc marks, glue spans, and the recovered CFG as a JSON fragment
+#[derive(Default)]
+struct FnMap { want: bool, marks: Vec<(u64, u32)>, spans: Vec<(u32, u32, u8)>, cfg: String }
+
+fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, stats: &mut Stats, fm: &mut FnMap) -> Vec<u8> {
     let mut fixed: Option<Func> = None;
     if !opts.no_share_tables { if let Some(g) = share_tables(f0) { stats.shared_tables += 1; fixed = Some(g) } }
     let f0: &Func = fixed.as_ref().unwrap_or(f0);
@@ -960,7 +970,8 @@ fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
         e.i32c(0xFF8); e.lget(t); e.i32c(1); e.op(0x6A); e.i32c(0x1FFF); e.op(0x71); e.op(0x36); e.op(2); e.op(0);
     }
     if opts.count_calls { c.em.gget(NGLOBAL); c.em.i64c(1); c.em.op(0x7C); c.em.gset(NGLOBAL) }
-    let el = c.entry_load; c.reload_regs(el, &mut Stats::default());
+    let el = c.entry_load; let s0 = c.em.c.len(); c.reload_regs(el, &mut Stats::default());
+    if c.em.spans.last().is_some_and(|s| s.0 as usize == s0) { c.em.spans.last_mut().unwrap().2 = 4 }
     if el & TEMPS != 0 && p.true_entries.contains(&f.entry) { stats.temp_livein_true += 1 }
     if el & TEMPS != 0 { stats.temp_livein_funcs += 1; if std::env::var("TIRU_IRR").is_ok() { eprintln!("TEMPIN {:x} {:x}", f.entry, el & TEMPS) } }
     if opts.stats_only { stats.insns += f.blocks.iter().map(|b| ((b.end - b.start) / 4) as u32).sum::<u32>(); return Vec::new() }
@@ -971,7 +982,30 @@ fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
     for t in &c.em.ltypes { out.u(1); out.op(*t) }
     // address map: guest pc -> byte offset inside this function body (locals header included)
     let hdr = out.c.len() as u32;
-    marks.extend(c.em.marks.iter().map(|&(a, o)| (a, o + hdr)));
+    if fm.want {
+        fm.marks.extend(c.em.marks.iter().map(|&(a, o)| (a, o + hdr)));
+        fm.spans.extend(c.em.spans.iter().map(|&(s, e, k)| (s + hdr, e + hdr, k)));
+        // recovered control flow: blocks [start, end] relative to the entry (null for blocks the translator added),
+        // terminator kind, loop header flag, successors; jump tables [br, anchor, targets, flags]
+        let rel = |a: u64| if a == 0 { "null".to_string() } else { (a as i64 - f.entry as i64).to_string() };
+        let mut o = String::from("\"bb\":[");
+        let mut jt = String::new();
+        for (k, b) in f.blocks.iter().enumerate() {
+            let kind = match &b.term { Term::Jump(_) => "j", Term::Cond(..) => "c", Term::Table { .. } => "t", Term::IndTail(_) => "i", Term::Ret(_) => "r", Term::Trap => "x", Term::Halt => "h", Term::Switch(_) => "s", Term::TableJump(..) => "tj" };
+            let succ: Vec<String> = b.succs.iter().map(|s| s.to_string()).collect();
+            if k > 0 { o.push(',') }
+            o.push_str(&format!("[{},{},\"{}\",{},[{}]]", rel(b.start), rel(b.end), kind, c.is_loop.get(k).copied().unwrap_or(false) as u8, succ.join(",")));
+            if b.has_term_insn && matches!(b.term, Term::Table { .. } | Term::TableJump(..)) {
+                if let Some(t) = p.tables.get(&(b.end - 4)) {
+                    let fl = (t.labelset as u8) | ((t.bounded as u8) << 1) | ((t.hoisted as u8) << 2) | ((t.absolute as u8) << 3) | ((matches!(b.term, Term::TableJump(..)) as u8) << 4);
+                    if !jt.is_empty() { jt.push(',') }
+                    jt.push_str(&format!("[{},{},{},{}]", b.end - 4 - f.entry, t.anchor_insn as i64 - f.entry as i64, t.targets.len(), fl));
+                }
+            }
+        }
+        o.push_str(&format!("],\"jt\":[{}],\"irr\":{},\"dispatch\":{}", jt, fixed.is_some() as u8, c.dispatch as u8));
+        fm.cfg = o;
+    }
     out.c.extend_from_slice(&c.em.c);
     out.c
 }
@@ -1131,11 +1165,11 @@ fn main() {
     }
     // emit
     let mut bodies: Vec<Vec<u8>> = Vec::new();
-    let pref = &p; let fref = &funcs; let fidxr = &fidx; let optr = &opts;
+    let pref = &p; let fref = &funcs; let fidxr = &fidx; let optr = &opts; let wantmap = mapp.is_some();
     let (bodies2, mut stats, fmarks) = std::thread::scope(|sc| {
         std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(sc, move || {
             let mut bodies = Vec::new(); let mut stats = stats; let mut fmarks = Vec::new();
-            for f in fref { let mut m = Vec::new(); let b = emit_function(pref, f, fidxr, optr, &mut stats, &mut m); stats.code_bytes += b.len() as u64; bodies.push(b); fmarks.push(m) }
+            for f in fref { let mut m = FnMap { want: wantmap, ..Default::default() }; let b = emit_function(pref, f, fidxr, optr, &mut stats, &mut m); stats.code_bytes += b.len() as u64; bodies.push(b); fmarks.push(m) }
             (bodies, stats, fmarks)
         }).unwrap().join().unwrap()
     });
@@ -1195,13 +1229,17 @@ fn main() {
         if let Some(mp) = &mapp {
             // JSON address map. Per function: wasm index, guest entry, symbol, module-absolute body start/end,
             // and pairs [guest pc - entry, wasm offset - body start] in emission order.
-            let mut o = String::from("{\"version\":1,\"text_lo\":"); o.push_str(&format!("{},\"text_hi\":{},\"funcs\":[\n", lo, hi));
+            let mut o = String::from("{\"version\":2,\"text_lo\":"); o.push_str(&format!("{},\"text_hi\":{},\"funcs\":[\n", lo, hi));
             for (k, f) in funcs.iter().enumerate() {
                 let start = payload0 + body_at[k]; let end = start + bodies[k].len();
                 o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":\"{}\",\"start\":{},\"end\":{},\"blocks\":{},\"pairs\":[", fbase as usize + k, f.entry, fname(f).replace('"', ""), start, end, f.blocks.len()));
                 let mut first = true;
-                for &(a, off) in &fmarks[k] { if !first { o.push(',') } first = false; o.push_str(&format!("{},{}", a as i64 - f.entry as i64, off)) }
-                o.push_str(if k + 1 < funcs.len() { "]},\n" } else { "]}\n" });
+                for &(a, off) in &fmarks[k].marks { if !first { o.push(',') } first = false; o.push_str(&format!("{},{}", a as i64 - f.entry as i64, off)) }
+                o.push_str("],\"spans\":[");
+                let sp: Vec<String> = fmarks[k].spans.iter().map(|(s, e, kd)| format!("{},{},{}", s, e, kd)).collect();
+                o.push_str(&sp.join(","));
+                o.push_str("],"); o.push_str(&fmarks[k].cfg);
+                o.push_str(if k + 1 < funcs.len() { "},\n" } else { "}\n" });
             }
             o.push_str("]}\n");
             std::fs::write(mp, o).expect("write map");
