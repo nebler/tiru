@@ -308,6 +308,10 @@ enum Edge { Blk(usize), Tail(u64), Via(usize, u32) }
 enum Term { Jump(Edge), Cond(Edge, Edge), Table { reg: u8, lo: u64, slots: Vec<Option<usize>> }, IndTail(u8), Ret(u8), Trap, Halt, Switch(Vec<usize>), TableJump(u8, Edge) }
 // reg value for a shared dispatch Table that reads the function's jump-target local instead of a guest register
 const JT: u8 = 255;
+// a jump table spanning more instruction slots than this is dispatched by a chain of compares instead of a br_table:
+// engines cap br_table at about 64k entries (V8: 65520), and such a table is sparse anyway (computed-goto labels or
+// shared tables spread over a huge function)
+const BR_TABLE_MAX: usize = 16384;
 #[derive(Clone)]
 struct Block { start: u64, end: u64, term: Term, has_term_insn: bool, succs: Vec<usize> }
 #[derive(Clone)]
@@ -823,10 +827,15 @@ impl FnCtx<'_> {
                     let m = distinct.len();
                     for _ in 0..=m { self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX)); }
                     let e = &mut self.em;
-                    e.lget(l); e.i64c(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
-                    e.op(0x0E); e.u(n as u64);
-                    for s in &slots { let d = match s { Some(k) => distinct.iter().position(|q| q == k).unwrap(), None => m }; e.u(d as u64) }
-                    e.u(m as u64);
+                    if n > BR_TABLE_MAX {
+                        for (k, s) in slots.iter().enumerate() { if let Some(b) = s { let d = distinct.iter().position(|q| q == b).unwrap(); e.lget(l); e.i64c((lo + 4 * k as u64) as i64); e.op(0x51); e.op(0x0D); e.u(d as u64) } }
+                        e.op(0x0C); e.u(m as u64);
+                    } else {
+                        e.lget(l); e.i64c(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
+                        e.op(0x0E); e.u(n as u64);
+                        for s in &slots { let d = match s { Some(k) => distinct.iter().position(|q| q == k).unwrap(), None => m }; e.u(d as u64) }
+                        e.u(m as u64);
+                    }
                     for j in 0..m {
                         self.em.op(0x0B); self.stack.pop();
                         self.em.i32c(distinct[j] as i32); let bb = self.bb; self.em.lset(bb);
@@ -837,10 +846,14 @@ impl FnCtx<'_> {
                     self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX));
                     let depths: Vec<u32> = slots.iter().map(|s| match s { Some(k) => self.br_depth(x, Edge::Blk(*k)).expect("table target label"), None => 0 }).collect();
                     let e = &mut self.em;
-                    e.lget(l); e.i64c(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
-                    e.op(0x0E); e.u(n as u64);
-                    for d in &depths { e.u(*d as u64) }
-                    e.u(0);
+                    if n > BR_TABLE_MAX {
+                        for (k, s) in slots.iter().enumerate() { if s.is_some() { e.lget(l); e.i64c((lo + 4 * k as u64) as i64); e.op(0x51); e.op(0x0D); e.u(depths[k] as u64) } }
+                    } else {
+                        e.lget(l); e.i64c(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
+                        e.op(0x0E); e.u(n as u64);
+                        for d in &depths { e.u(*d as u64) }
+                        e.u(0);
+                    }
                     self.stack.pop(); self.em.op(0x0B);
                 }
                 self.ind_tail(x, reg, stats);
