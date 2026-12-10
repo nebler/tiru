@@ -3,7 +3,7 @@
 //   node programs/alpine.ts [--force]
 //
 // Everything runs in Docker (arm64 Alpine, image pinned by digest); nothing downloaded runs on the host:
-//   1. `apk add` the packages, export their files (and musl's ld.so) to programs/alpine/root/ (git-ignored)
+//   1. `apk add` the packages, export /lib, /usr/lib, /usr/bin and /etc to programs/alpine/root/ (git-ignored)
 //   2. build the small C test programs of tests/shlib/src with Alpine's gcc into root/usr/local/{bin,lib}
 //   3. write programs/alpine/manifest.json: package versions and the sha256 of every exported ELF file
 //
@@ -16,7 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const ALPINE_IMAGE = "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f";
-export const PACKAGES = ["jq", "sqlite", "lua5.4"];
+export const PACKAGES = ["jq", "sqlite", "lua5.4", "python3"];
 const here = import.meta.dirname;
 const dir = path.join(here, "alpine"), root = path.join(dir, "root");
 const src = path.resolve(here, "..", "tests", "shlib", "src");
@@ -47,8 +47,8 @@ function main() {
   docker(["-v", `${dir}:/out`], [
     `apk add --no-cache ${PACKAGES.join(" ")} >/dev/null`,
     `apk info -v 2>/dev/null | sort > /out/packages.txt`,
-    `for p in $(apk info 2>/dev/null); do apk info -L $p 2>/dev/null | grep -v ' contains:' | grep -v '^$'; done | grep -E '^(lib|usr|etc)/' | sort -u > /out/files.txt`,
-    `tar -C / -cf - -T /out/files.txt | tar -C /out/root -xf -`,
+    // the container holds only these packages and their dependencies: export the directories wholesale
+    `tar -C / -cf - lib usr/lib usr/bin usr/share/terminfo etc | tar -C /out/root -xf -`,
   ].join("\n"));
   // 2. test programs, built with the distribution's own compiler (PIE by default)
   docker(["-v", `${root}:/out`, "-v", `${src}:/src:ro`], [

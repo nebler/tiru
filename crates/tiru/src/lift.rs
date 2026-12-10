@@ -979,6 +979,17 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
         e.v(rn); e.v(rm); e.simd(0x0E); e.setvq(q, rd);
         return Ok(());
     }
+    // TBL with 2-4 consecutive table registers (len = bits 14:13): OR of swizzles of each table with the indices
+    // moved down by 16 per table (an index below a table's range wraps to >= 240 and selects 0)
+    if i & 0xBFE0_9C00 == 0x0E00_0000 {
+        let len = ((i >> 13) & 3) as usize;
+        for k in 0..=len {
+            e.v((rn + k) % 32); e.v(rm); if k > 0 { e.i32c(16 * k as i32); e.simd(0x0F); e.simd(0x71) } e.simd(0x0E);
+            if k > 0 { e.simd(0x50) }
+        }
+        e.setvq(q, rd);
+        return Ok(());
+    }
     // EXT: 0 Q 101110 00 0 Rm 0 imm4 0 Rn Rd
     if i & 0xBFE0_8400 == 0x2E00_0000 {
         let imm4 = (i >> 11) & 15;

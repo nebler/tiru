@@ -51,7 +51,7 @@ const aw = (...p: string[]) => path.join(workDir, "alpine", ...p);
 export function prepareAlpineWork(group?: string) {
   if (!group || group === "alpine") {
     fs.rmSync(aw("sqlite"), { recursive: true, force: true }); fs.mkdirSync(aw("sqlite"), { recursive: true });
-    fs.copyFileSync(T("lua", "t1.lua"), aw("t1.lua"));
+    fs.copyFileSync(T("lua", "t1.lua"), aw("t1.lua")); fs.copyFileSync(T("alpine", "py1.py"), aw("py1.py"));
   }
   if (!group || group === "alpine-jq") {
     fs.rmSync(aw("jq-data"), { recursive: true, force: true }); fs.mkdirSync(aw("jq-data"), { recursive: true });
@@ -67,6 +67,8 @@ export function alpineCases(): AlpineCase[] {
   // t1.lua prints one heap pointer (`table: 0x...`), masked on both sides as in the static lua group
   out.push({ name: "lua5.4 t1.lua", group: "alpine", prog: "/usr/bin/lua5.4", args: ["t1.lua"], cwd: aw(), maskHeap: true });
   out.push({ name: "lua5.4 -v", group: "alpine", prog: "/usr/bin/lua5.4", args: ["-v"], cwd: aw() });
+  // CPython 3.12: libpython plus extension modules dlopen()ed from lib-dynload (_json, _hashlib -> libcrypto, ...)
+  out.push({ name: "python3 py1.py", group: "alpine", prog: "/usr/bin/python3", args: ["py1.py"], cwd: aw() });
   for (const [k, db] of [["t1", ":memory:"], ["t2a", "fdb.db"], ["t2b", "fdb.db"]]) out.push({ name: `sqlite3 ${k}.sql`, group: "alpine", prog: "/usr/bin/sqlite3", args: [db], cwd: aw("sqlite"), stdin: T("sqlite", `${k}.sql`) });
   // jq's own test files (jq 1.8.1's suite against Alpine's jq 1.8.2): one check per test when the output is identical
   for (const [file, n] of jqTestFiles) out.push({ name: `jq --run-tests ${file}`, group: "alpine-jq", prog: "/usr/bin/jq", args: ["-L", "modules", "--run-tests", file], cwd: T("jq", "upstream"), env: [...DEFAULT_ENV, ...(file.startsWith("man") ? ["PAGER=less"] : [])], count: n });

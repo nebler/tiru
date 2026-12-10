@@ -17,12 +17,17 @@
   },
   "lua5.4 t1.lua": {
    "code": 0,
-   "out": " 3.14 1.234568e+04 1e-07 0x1.999999999999ap-4\t0.33333333333333\t9.007199254741e+15\t3\t2\t1.5\n0.8414709848079\t0.54030230586814\t2.718281828459\t2.302585092994\t1.4142135623731\t1.4142135623731\t1\t3\n9223372036854775807\t-9223372036854775808\ttrue\tinf\ttrue\tinf\nHELLO WORLD\tabc-abc-abc\tx=42\t2\t104\t101\t108\t108\t111\n7\t0\t0\t0\t0\t0\t0\t0\t0\t0\t248\t63\n1e+15\t1e+16\t0.3\t-0.0\t255\t7\t6\t-1\t4611686018427387904\t-9223372036854775808\t0\n1\t105\t210\t50\neht kciuq nworb xof\t4\nfalse\ttable: 0xffff83af8680\nfalse\tt1.lua:13: attempt to index a nil value (local 'x')\nfalse\tbad argument #1 to 'string.rep' (string expected, got no value)\nfalse\touter\n1\t3\t6\t10\nfalse\tbottom\nfalse\thandled: attempt to perform arithmetic on a nil value\n1.2345678901235e+19\t9223372036854775807\t9.2233720368548e+18\ttrue\t0x1.5555555555555p-2\n16.0\t12\t10.0\t35\t9223372036854775807\tinf\n356\t1577836800\n",
+   "out": " 3.14 1.234568e+04 1e-07 0x1.999999999999ap-4\t0.33333333333333\t9.007199254741e+15\t3\t2\t1.5\n0.8414709848079\t0.54030230586814\t2.718281828459\t2.302585092994\t1.4142135623731\t1.4142135623731\t1\t3\n9223372036854775807\t-9223372036854775808\ttrue\tinf\ttrue\tinf\nHELLO WORLD\tabc-abc-abc\tx=42\t2\t104\t101\t108\t108\t111\n7\t0\t0\t0\t0\t0\t0\t0\t0\t0\t248\t63\n1e+15\t1e+16\t0.3\t-0.0\t255\t7\t6\t-1\t4611686018427387904\t-9223372036854775808\t0\n1\t105\t210\t50\neht kciuq nworb xof\t4\nfalse\ttable: 0xffffa344b680\nfalse\tt1.lua:13: attempt to index a nil value (local 'x')\nfalse\tbad argument #1 to 'string.rep' (string expected, got no value)\nfalse\touter\n1\t3\t6\t10\nfalse\tbottom\nfalse\thandled: attempt to perform arithmetic on a nil value\n1.2345678901235e+19\t9223372036854775807\t9.2233720368548e+18\ttrue\t0x1.5555555555555p-2\n16.0\t12\t10.0\t35\t9223372036854775807\tinf\n356\t1577836800\n",
    "err": ""
   },
   "lua5.4 -v": {
    "code": 0,
    "out": "Lua 5.4.7  Copyright (C) 1994-2024 Lua.org, PUC-Rio\n",
+   "err": ""
+  },
+  "python3 py1.py": {
+   "code": 0,
+   "out": "[[\"the\", 3], [\"quick\", 1], [\"brown\", 1]]\n2be0e7a951f7e63c 9dd4e461\n2024-02-29T12:00:00 070000000000c03f\n0.1428571428571428571428571429 4/3\n[('a', 'b'), ('a', 'c'), ('b', 'a'), ('b', 'c')] [1, 2, 3] 1,267,650,600,228,229,401,496,703,205,376\ncaught ZeroDivisionError division by zero\n",
    "err": ""
   },
   "sqlite3 t1.sql": {

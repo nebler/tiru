@@ -68,7 +68,10 @@ fn main() {
         // across lanes
         case!("smaxv s2, v0.4s"), case!("sminv s2, v0.4s"), case!("smaxv h2, v0.8h"), case!("sminv b2, v0.16b"), case!("smaxv b2, v0.8b"), case!("sminv h2, v0.4h"),
         // round 7: forms added by the jq and QuickJS rounds (not covered by the original 85 cases)
-        case!("tbl v2.16b, {{v0.16b}}, v1.16b"), case!("tbl v2.8b, {{v0.16b}}, v1.8b"), case!("ext v2.16b, v0.16b, v1.16b, #3"),
+        case!("tbl v2.16b, {{v0.16b}}, v1.16b"), case!("tbl v2.8b, {{v0.16b}}, v1.8b"),
+        // multi-register TBL (CPython's libpython); the index bytes are the random input v1
+        case!("tbl v2.16b, {{v0.16b, v1.16b}}, v1.16b"), case!("tbl v3.16b, {{v0.16b, v1.16b, v2.16b}}, v1.16b"),
+        case!("tbl v5.8b, {{v0.16b, v1.16b, v2.16b, v3.16b}}, v1.8b"), case!("tbl v4.16b, {{v1.16b, v2.16b}}, v0.16b"), case!("ext v2.16b, v0.16b, v1.16b, #3"),
         case!("ssra v2.4s, v0.4s, #5"), case!("usra v2.8h, v0.8h, #3"), case!("usra v2.2d, v0.2d, #63"), case!("ssra v2.16b, v0.16b, #8"), case!("ssra v2.2s, v0.2s, #31"),
         case!("umaxp v2.16b, v0.16b, v1.16b"), case!("uminp v2.8h, v0.8h, v1.8h"), case!("smaxp v2.4s, v0.4s, v1.4s"), case!("sminp v2.8b, v0.8b, v1.8b"),
         case!("addp v2.2d, v0.2d, v1.2d"), case!("addp v2.4s, v0.4s, v1.4s"), case!("addp v2.8b, v0.8b, v1.8b"), case!("umaxp v2.4h, v0.4h, v1.4h"),
