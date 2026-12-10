@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // ------------------------------------------------------------------ ELF
 struct Seg { vaddr: u64, off: u64, filesz: u64, memsz: u64, flags: u32 }
-struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool }
+struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool, irel: Vec<u64> }
 fn r16(d: &[u8], o: usize) -> u16 { u16::from_le_bytes(d[o..o + 2].try_into().unwrap()) }
 fn r32(d: &[u8], o: usize) -> u32 { u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) }
 fn r64(d: &[u8], o: usize) -> u64 { u64::from_le_bytes(d[o..o + 8].try_into().unwrap()) }
@@ -22,7 +22,7 @@ impl Elf {
             if ty == 2 { dynamic = Some((r64(&d, o + 16), r64(&d, o + 40))) }
             if ty == 0x6474_e550 { ehhdr = Some(r64(&d, o + 16)) }
         }
-        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some() };
+        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some(), irel: Vec::new() };
         if let Some((dv, dsz)) = dynamic {
             let mut tags: HashMap<u64, u64> = HashMap::new();
             let mut a = dv;
@@ -78,6 +78,11 @@ impl Elf {
             for k in 0..shnum {
                 let o = shoff + k * shent; let ty = r32(&e.d, o + 4);
                 if ty == 1 && r64(&e.d, o + 8) & 4 != 0 { let a = r64(&e.d, o + 16); e.xsecs.push((a, a + r64(&e.d, o + 32))) }
+                if ty == 4 {
+                    // SHT_RELA in a static binary: IRELATIVE (ifunc resolvers, called from apply_irel through blr)
+                    let off = r64(&e.d, o + 24) as usize; let size = r64(&e.d, o + 32) as usize; let mut p = off;
+                    while p + 24 <= off + size && p + 24 <= e.d.len() { if r64(&e.d, p + 8) & 0xFFFF_FFFF == 1032 { e.irel.push(r64(&e.d, p + 16)) } p += 24; }
+                }
                 if ty == 2 || ty == 11 {
                     let off = r64(&e.d, o + 24) as usize; let size = r64(&e.d, o + 32) as usize;
                     let link = r32(&e.d, o + 40) as usize; let stroff = if link < shnum { r64(&e.d, shoff + link * shent + 24) as usize } else { 0 };
@@ -92,7 +97,51 @@ impl Elf {
                 }
             }
         }
+        // no .eh_frame_hdr (static glibc binaries): walk .eh_frame itself
+        if e.fdes.is_empty() && shoff != 0 && shoff + shnum * shent <= e.d.len() {
+            let shstr = r16(&e.d, 62) as usize;
+            let stro = if shstr < shnum { r64(&e.d, shoff + shstr * shent + 24) as usize } else { 0 };
+            for k in 0..shnum {
+                let o = shoff + k * shent;
+                let mut q = stro + r32(&e.d, o) as usize; let mut nm = String::new(); while q < e.d.len() && e.d[q] != 0 { nm.push(e.d[q] as char); q += 1 }
+                if nm == ".eh_frame" { let a = r64(&e.d, o + 16); let sz = r64(&e.d, o + 32); e.parse_eh_frame(a, a + sz); }
+            }
+            e.fdes.sort();
+        }
         Ok(e)
+    }
+    fn uleb(&self, a: &mut u64) -> u64 { let mut v = 0u64; let mut s = 0; loop { let b = self.u8at(*a).unwrap_or(0); *a += 1; v |= (b & 0x7F) << s; s += 7; if b & 0x80 == 0 || s > 63 { return v } } }
+    fn enc_ptr(&self, a: &mut u64, enc: u8, pcrel_ok: bool) -> Option<u64> {
+        let at = *a;
+        let raw = match enc & 0x0F { 0x0 | 0x4 | 0xC => { *a += 8; self.u64at(at)? } 0x3 => { *a += 4; self.u32at(at)? } 0xB => { *a += 4; self.u32at(at)? as u32 as i32 as i64 as u64 } 0x2 => { *a += 2; self.u16at(at)? } 0xA => { *a += 2; self.u16at(at)? as u16 as i16 as i64 as u64 } _ => return None };
+        Some(if pcrel_ok && enc & 0x70 == 0x10 { at.wrapping_add(raw) } else { raw })
+    }
+    fn parse_eh_frame(&mut self, start: u64, end: u64) {
+        let mut cie_enc: HashMap<u64, u8> = HashMap::new();
+        let mut a = start;
+        while a + 8 <= end {
+            let Some(len) = self.u32at(a) else { break };
+            if len == 0 { break }
+            if len == 0xFFFF_FFFF { break }
+            let idpos = a + 4; let next = idpos + len;
+            let id = self.u32at(idpos).unwrap_or(0);
+            if id == 0 {
+                let mut q = idpos + 4; let ver = self.u8at(q).unwrap_or(1); q += 1;
+                let mut aug = String::new(); while let Some(c) = self.u8at(q) { q += 1; if c == 0 { break } aug.push(c as u8 as char) }
+                self.uleb(&mut q); self.uleb(&mut q); if ver == 1 { q += 1 } else { self.uleb(&mut q); }
+                let mut enc = 0u8;
+                if aug.starts_with('z') {
+                    self.uleb(&mut q);
+                    for ch in aug.chars().skip(1) { match ch { 'R' => { enc = self.u8at(q).unwrap_or(0) as u8; q += 1 } 'P' => { let pe = self.u8at(q).unwrap_or(0) as u8; q += 1; let _ = self.enc_ptr(&mut q, pe, false); } 'L' => q += 1, _ => {} } }
+                }
+                cie_enc.insert(a, enc);
+            } else {
+                let cie = idpos - id as u64; let enc = *cie_enc.get(&cie).unwrap_or(&0);
+                let mut q = idpos + 4;
+                if let Some(b) = self.enc_ptr(&mut q, enc, true) { if let Some(r) = self.enc_ptr(&mut q, enc & 0x0F, false) { if r > 0 { self.fdes.push((b, b + r)) } } }
+            }
+            a = next;
+        }
     }
     fn file_off(&self, a: u64, n: u64) -> Option<usize> {
         for s in &self.segs { if a >= s.vaddr && a + n <= s.vaddr + s.filesz { return Some((s.off + a - s.vaddr) as usize) } }
@@ -510,6 +559,15 @@ impl<'a> FnCtx<'a> {
                 if any { let mut fd = 0u128; for bb in &f.blocks { let mut a = bb.start; while a < bb.end { fd |= self.p.info(a).defs; a += 4 } } self.term_flush[bi] |= fd & TEMPS; }
             }
         }
+        // condition flags that cross a tail edge into code shared with another "function" (a split point inside a
+        // real function): materialise them and pass them through the flag globals
+        let mut tail_flags = vec![false; n];
+        for bi in 0..n {
+            let b = &f.blocks[bi];
+            let fl = |e: &Edge| matches!(e, Edge::Tail(t) if flags_live_at(self.p, *t));
+            let any = match &b.term { Term::Jump(e) => fl(e), Term::Cond(x, y) => fl(x) || fl(y), _ => false };
+            if any { tail_flags[bi] = true; self.term_flush[bi] |= FLAGS }
+        }
         let mut lin = vec![0u128; n]; self.live_out = vec![0; n];
         changed = true;
         while changed {
@@ -517,7 +575,7 @@ impl<'a> FnCtx<'a> {
             for bi in (0..n).rev() {
                 let b = &f.blocks[bi];
                 let mut lo = 0u128; for &s in &b.succs { lo |= lin[s] }
-                self.live_out[bi] = lo;
+                self.live_out[bi] = lo | if tail_flags[bi] { FLAGS } else { 0 };
                 let tf = self.term_flush[bi];
                 let mut live = match &b.term {
                     Term::Ret(r) | Term::IndTail(r) => tf | (1 << *r),
@@ -544,7 +602,7 @@ impl<'a> FnCtx<'a> {
                 if lin[bi] != live { lin[bi] = live; changed = true }
             }
         }
-        self.entry_load = lin[0] & !FLAGS;
+        self.entry_load = lin[0];
     }
 
     // returns false if irreducible
@@ -765,6 +823,18 @@ impl<'a> FnCtx<'a> {
             Term::Halt => { self.em.op(0x00) }
             Term::Switch(ts) => {
                 let l = self.lab(x);
+                if self.dispatch {
+                    // whole-function dispatch form (repair gave up): route through the block-index local
+                    let m = ts.len();
+                    for _ in 0..m { self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX)); }
+                    self.em.lget(l); self.em.op(0x0E); self.em.u(m as u64); for j in 0..m { self.em.u(j as u64) } self.em.u((m - 1) as u64);
+                    for j in 0..m {
+                        self.em.op(0x0B); self.stack.pop();
+                        self.em.i32c(ts[j] as i32); let bb = self.bb; self.em.lset(bb);
+                        let d = self.depth_of(Lab::Other).unwrap(); self.em.op(0x0C); self.em.u(d as u64);
+                    }
+                    return;
+                }
                 let depths: Vec<u32> = ts.iter().map(|k| self.br_depth(x, Edge::Blk(*k)).expect("switch target label")).collect();
                 self.em.lget(l); self.em.op(0x0E); self.em.u((depths.len() - 1) as u64); for d in &depths { self.em.u(*d as u64) }
             }
@@ -800,7 +870,7 @@ impl<'a> FnCtx<'a> {
     }
 }
 
-struct Opts { regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
+struct Opts { fntrace: bool, regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
 
 fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, stats: &mut Stats) -> Vec<u8> {
     let mut fixed: Option<Func> = None;
@@ -827,6 +897,14 @@ fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
     if !reducible { stats.irreducible += 1; c.dispatch = true; if std::env::var("TIRU_IRR").is_ok() { eprintln!("IRR {:x} blocks={}", f.entry, f.blocks.len()) } }
     if c.dispatch { stats.dispatch_funcs += 1 }
     if p.setjmp_sites.contains(&f.entry) { let l = c.em.new_local(I64); c.em.sget(31); c.em.lset(l); c.catch = Some(l) }
+    if opts.fntrace {
+        // debug: ring buffer of (entry, x30) at 0x1000..0x21000, cursor at 0xFF8
+        let e = &mut c.em; let t = e.new_local(I32);
+        e.i32c(0xFF8); e.op(0x28); e.op(2); e.op(0); e.ltee(t);
+        e.i32c(4); e.op(0x74); e.i32c(0x1000); e.op(0x6A); e.i64c(f.entry as i64); e.op(0x37); e.op(3); e.op(0);
+        e.lget(t); e.i32c(4); e.op(0x74); e.i32c(0x1008); e.op(0x6A); e.sget(30); e.op(0x37); e.op(3); e.op(0);
+        e.i32c(0xFF8); e.lget(t); e.i32c(1); e.op(0x6A); e.i32c(0x1FFF); e.op(0x71); e.op(0x36); e.op(2); e.op(0);
+    }
     let el = c.entry_load; c.reload_regs(el, &mut Stats::default());
     if el & TEMPS != 0 && p.true_entries.contains(&f.entry) { stats.temp_livein_true += 1 }
     if el & TEMPS != 0 { stats.temp_livein_funcs += 1; if std::env::var("TIRU_IRR").is_ok() { eprintln!("TEMPIN {:x} {:x}", f.entry, el & TEMPS) } }
@@ -865,12 +943,12 @@ fn helper_umulh(signed: bool) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--dispatch] [--no-fuse] [--no-tailcalls] [--syms] [--stats-only] [--eager-flush]"); std::process::exit(2) }
-    let mut opts = Opts { regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
+    let mut opts = Opts { fntrace: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
     let mut outp: Option<String> = None;
     let mut k = 2;
     while k < args.len() {
         match args[k].as_str() { "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false,
-            "--syms" => opts.syms = true, "--stats-only" => opts.stats_only = true, "--eager-flush" => opts.eager_flush = true, x => { eprintln!("unknown arg {}", x); std::process::exit(2) } }
+            "--syms" => opts.syms = true, "--fntrace" => opts.fntrace = true, "--stats-only" => opts.stats_only = true, "--eager-flush" => opts.eager_flush = true, x => { eprintln!("unknown arg {}", x); std::process::exit(2) } }
         k += 1;
     }
     let t0 = std::time::Instant::now();
@@ -938,6 +1016,7 @@ fn main() {
     let in_abs_table = |loc: u64| p.tables.values().any(|t| t.absolute && loc >= t.tbl && loc < t.tbl + 8 * t.targets.len() as u64);
     for &(wher, add) in &data_taken { if !in_abs_table(wher) && !label_targets.contains(&add) { if seeds.insert(add) { n_data_taken += 1 } } }
     if p.elf.etype == 3 || p.elf.has_dynamic { for &v in &p.elf.dynfuncs { if p.intext(v) && p.info(v).ok { seeds.insert(v); } } }
+    for &v in &p.elf.irel { if p.intext(v) && p.info(v).ok { seeds.insert(v); } }
     if opts.syms { for &v in &p.elf.funcsyms { if p.intext(v) && p.info(v).ok { seeds.insert(v); } } }
     // PLT stubs: adrp x16 ; ldr x17,[x16,#off] ; add x16,x16,#off ; br x17
     const NORET_NAMES: &[&str] = &["abort", "exit", "_exit", "_Exit", "__stack_chk_fail", "__assert_fail", "longjmp", "siglongjmp", "_longjmp", "err", "errx", "verr", "verrx", "pthread_exit", "__cxa_throw", "__cxa_rethrow", "_Unwind_Resume", "_ZSt9terminatev", "__fortify_fail", "__chk_fail", "quick_exit", "__libc_fatal", "__cxa_bad_cast", "__cxa_bad_typeid", "_ZSt17__throw_bad_allocv", "_ZSt20__throw_length_errorPKc", "_ZSt20__throw_out_of_rangePKc", "__cxa_pure_virtual", "__assert", "__stack_chk_fail_local"];
@@ -1051,4 +1130,18 @@ fn main() {
         let mut v: Vec<(u32, u32)> = reach_bad.into_iter().collect(); v.sort_by(|a, b| b.1.cmp(&a.1));
         for (w, c) in v.iter().take(400) { eprintln!("BAD {:08x} x{}", w, c) }
     }
+}
+
+// does code at t read the condition flags before writing them (straight-line scan)?
+fn flags_live_at(p: &Prog, t: u64) -> bool {
+    let mut a = t;
+    for _ in 0..256 {
+        if !p.intext(a) { return false }
+        let i = p.info(a);
+        if !i.ok { return false }
+        if i.uses & FLAGS != 0 { return true }
+        if i.defs & FLAGS != 0 { return false }
+        match i.ctl { Ctl::Next => a += 4, _ => return false }
+    }
+    false
 }

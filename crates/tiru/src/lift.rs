@@ -411,7 +411,7 @@ pub fn lift(e: &mut Em, pc: u64, i: u32) -> Result<Ctl, String> {
             if i & 0xFFFF_F01F == 0xD503_201F || i & 0xFFFF_F01F == 0xD503_301F { return Ok(Ctl::Next) }
             if i & 0xFFF0_0000 == 0xD530_0000 {
                 match (i >> 5) & 0x7FFF {
-                    0x5E82 => e.gget(G_TPIDR), 0x5A20 => e.gget(G_FPCR), 0x5A21 => e.gget(G_FPSR), 0x5807 => e.i64c(0x10),
+                    0x5E82 => e.gget(G_TPIDR), 0x5A20 => e.gget(G_FPCR), 0x5A21 => e.gget(G_FPSR), 0x5807 => e.i64c(0x10), 0x5801 => e.i64c(0x8444_C004), 0x4000 => e.i64c(0x610F_0000),
                     0x5A10 => { e.getflag(R_N); e.i32c(31); e.op(0x74); e.getflag(R_Z); e.i32c(30); e.op(0x74); e.op(0x72); e.getflag(R_C); e.i32c(29); e.op(0x74); e.op(0x72); e.getflag(R_V); e.i32c(28); e.op(0x74); e.op(0x72); e.op(0xAD) }
                     _ => return bad(),
                 }
@@ -541,9 +541,11 @@ fn simd_ldst(e: &mut Em, i: u32) -> Result<(), String> {
     let nbytes: i64;
     if (i >> 24) & 1 == 0 {
         // multiple structures: only LD1/ST1 with one register (opcode 0111)
-        if (i >> 12) & 0xF != 7 { return bad() }
-        nbytes = if q { 16 } else { 8 };
-        if l { e.load_v(if q { 4 } else { 3 }, ta, 0, rt) } else { e.store_v(if q { 4 } else { 3 }, ta, 0, rt) }
+        // LD1/ST1 with 1-4 consecutive registers (opcodes 0111, 1010, 0110, 0010)
+        let nreg = match (i >> 12) & 0xF { 7 => 1, 10 => 2, 6 => 3, 2 => 4, _ => return bad() };
+        let w: i32 = if q { 16 } else { 8 };
+        nbytes = (w * nreg) as i64;
+        for k in 0..nreg { let r = (rt + k as usize) % 32; if l { e.load_v(if q { 4 } else { 3 }, ta, w * k, r) } else { e.store_v(if q { 4 } else { 3 }, ta, w * k, r) } }
     } else {
         // single structure; support LD1R only (opcode 110, S=0, R=0)
         if (i >> 13) & 7 != 6 || !l || (i >> 21) & 1 != 0 { return bad() }
@@ -875,7 +877,14 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     if i & 0x9FF8_0C00 == 0x0F00_0400 {
         let cmode = (i >> 12) & 0xF; let imm8 = (((i >> 16) & 7) << 5 | ((i >> 5) & 31)) as u64;
         // ORR/BIC immediate forms (cmode xxx1 for 32/16 bit) are not handled
-        if (cmode & 1 == 1) && cmode < 12 { return bad() }
+        if (cmode & 1 == 1) && cmode < 12 {
+            // ORR (op=0) / BIC (op=1) vector immediate, 32- and 16-bit lanes
+            let Some(v) = simd_imm(0, cmode & !1, imm8) else { return bad() };
+            let (k, opc) = if u == 1 { (!v, 0x83) } else { (v, 0x84) };
+            e.dbits(rd); e.i64c(k as i64); e.op(opc); e.op(0xBF); e.rset(R_VLO + rd);
+            if q { e.rget(R_VHI + rd); e.i64c(k as i64); e.op(opc); e.rset(R_VHI + rd) } else { e.zero_hi(rd) }
+            return Ok(());
+        }
         let Some(v) = simd_imm(u, cmode, imm8) else { return bad() };
         e.i64c(v as i64); e.op(0xBF); e.rset(R_VLO + rd); e.i64c(if q { v as i64 } else { 0 }); e.rset(R_VHI + rd);
         return Ok(());
@@ -905,6 +914,26 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
             let idx2 = imm4 >> sz;
             e.v(rd); e.v(rn); e.simd(extract_u); e.op(idx2 as u8); e.simd(replace); e.op(idx as u8); e.setv(rd);
         }
+        return Ok(());
+    }
+    // permute UZP1/TRN1/ZIP1/UZP2/TRN2/ZIP2: 0 Q 001110 size 0 Rm 0 opcode 10 Rn Rd
+    if i & 0xBF20_8C00 == 0x0E00_0800 {
+        let op = (i >> 12) & 7; let es = 1usize << size; let n = (if q { 16 } else { 8 }) / es;
+        if size == 3 && !q { return bad() }
+        let src = |k: usize| -> (bool, usize) { // output element k -> (from rm, element index)
+            match op {
+                1 | 5 => { let j = 2 * k + (op == 5) as usize; if j < n { (false, j) } else { (true, j - n) } }
+                3 | 7 => { let base = if op == 7 { n / 2 } else { 0 }; (k & 1 == 1, base + k / 2) }
+                2 | 6 => { let j = (k & !1) + (op == 6) as usize; (k & 1 == 1, j) }
+                _ => (false, 0),
+            }
+        };
+        if !matches!(op, 1 | 2 | 3 | 5 | 6 | 7) { return bad() }
+        e.v(rn); e.v(rm); e.simd(0x0D);
+        let mut cnt = 0;
+        for k in 0..n { let (m, j) = src(k); for b in 0..es { e.op(((if m { 16 } else { 0 }) + j * es + b) as u8); cnt += 1 } }
+        while cnt < 16 { e.op(0); cnt += 1 }
+        e.setvq(q, rd);
         return Ok(());
     }
     // EXT: 0 Q 101110 00 0 Rm 0 imm4 0 Rn Rd
@@ -952,6 +981,16 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
             (0, 26) => { e.simd(if size & 1 == 1 { if size & 2 == 0 { 0xF0 } else { 0xF1 } } else if size & 2 == 0 { 0xE4 } else { 0xE5 }) } // fadd / fsub
             (1, 27) => { if size & 2 != 0 { return bad() } e.simd(if size & 1 == 1 { 0xF2 } else { 0xE6 }) } // fmul
             (1, 31) => { if size & 2 != 0 { return bad() } e.simd(if size & 1 == 1 { 0xF3 } else { 0xE7 }) } // fdiv
+            (1, 20) | (1, 21) | (0, 20) | (0, 21) | (0, 23) => { // umaxp uminp smaxp sminp addp
+                if size == 3 && opcode != 23 { return bad() }
+                let tb = e.tmp(V128); e.lset(tb); let ta = e.tmp(V128); e.lset(ta);
+                let es = 1usize << size; let n = 16 / es; let m = 8 / es;
+                for odd in 0..2usize {
+                    e.lget(ta); e.lget(tb); e.simd(0x0D);
+                    for k in 0..n { let s = if q { 2 * k + odd } else if k < m / 2 { 2 * k + odd } else if k < m { n + 2 * (k - m / 2) + odd } else { 0 }; for bi in 0..es { e.op((s * es + bi) as u8) } }
+                }
+                e.simd(match (u, opcode) { (1, 20) => [0x79, 0x99, 0xB9, 0][size as usize], (1, 21) => [0x77, 0x97, 0xB7, 0][size as usize], (0, 20) => [0x78, 0x98, 0xB8, 0][size as usize], (0, 21) => [0x76, 0x96, 0xB6, 0][size as usize], _ => [0x6E, 0x8E, 0xAE, 0xCE][size as usize] });
+            }
             _ => return bad(),
         }
         e.setvq(q, rd);
@@ -962,6 +1001,12 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
         let opcode = (i >> 12) & 31;
         match (u, opcode) {
             (0, 5) => { if size != 0 { return bad() } e.v(rn); e.simd(0x62); e.setvq(q, rd) } // cnt
+            (0, 0) | (1, 0) | (0, 1) => { // rev64 rev32 rev16
+                let g: usize = match (u, opcode) { (0, 0) => 8, (1, 0) => 4, _ => 2 }; let es = 1usize << size; if es >= g { return bad() }
+                e.v(rn); e.v(rn); e.simd(0x0D);
+                for b in 0..16usize { let gb = b / g * g; let o = b % g; let el = o / es; let bi = o % es; e.op((gb + (g / es - 1 - el) * es + bi) as u8) }
+                e.setvq(q, rd)
+            }
             (1, 5) => { if size != 0 { return bad() } e.v(rn); e.simd(0x4D); e.setvq(q, rd) } // not
             (1, 11) => { e.i64c(0); e.simd(0x12); e.v(rn); e.simd([0x71, 0x91, 0xB1, 0xD1][size as usize]); e.setvq(q, rd) } // neg
             (0, 11) => { e.v(rn); e.simd([0x60, 0x80, 0xA0, 0xC0][size as usize]); e.setvq(q, rd) } // abs
@@ -1032,6 +1077,13 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
         let esize = 8u32 << sz; let imm = (immh << 3) | immb;
         match opcode {
             10 => { let s = imm - esize; e.v(rn); e.i32c(s as i32); e.simd([0x6B, 0x8B, 0xAB, 0xCB][sz as usize]); e.setvq(q, rd) } // shl
+            16 if u == 0 && sz < 3 => { // shrn / shrn2: shift the wide lanes right, keep the low half of each
+                let s = 2 * esize - imm; let t = e.tmp(V128);
+                e.v(rn); e.i32c(s as i32); e.simd([0x8D, 0xAD, 0xCD][sz as usize]); e.lset(t);
+                e.lget(t); e.lget(t); e.simd(0x0D);
+                let es = 1usize << sz; let mut k = 0; for el in 0..(8 >> sz) { for b in 0..es { e.op((el * es * 2 + b) as u8); k += 1 } } while k < 16 { e.op(0); k += 1 }
+                if q { e.simd(0x1D); e.op(0); e.rset(R_VHI + rd) } else { e.simd(0x1D); e.op(0); e.setdbits(rd) }
+            }
             0 => { let s = 2 * esize - imm; if s >= esize { return bad() } e.v(rn); e.i32c(s as i32); e.simd(if u == 1 { [0x6D, 0x8D, 0xAD, 0xCD][sz as usize] } else { [0x6C, 0x8C, 0xAC, 0xCC][sz as usize] }); e.setvq(q, rd) } // sshr/ushr
             20 => { // sshll/ushll (sxtl/uxtl)
                 if sz == 3 { return bad() }
@@ -1077,6 +1129,26 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
         }
         if u == 0 && opcode == 27 && size == 3 { e.dbits(rn); e.rget(R_VHI + rn); e.op(0x7C); e.setdbits(rd); return Ok(()) }
         return bad();
+    }
+    // scalar shift by immediate (64-bit lanes only): 01 U 111110 immh immb opcode 1 Rn Rd
+    if i & 0xDF80_0400 == 0x5F00_0400 && (i >> 22) & 1 == 1 {
+        let imm = (i >> 16) & 127; let opcode = (i >> 11) & 31;
+        match (u, opcode) {
+            (0, 10) => { e.dbits(rn); e.i64c((imm - 64) as i64); e.op(0x86) }
+            (_, 0) => { let s = 128 - imm; if s >= 64 { if u == 1 { e.i64c(0) } else { e.dbits(rn); e.i64c(63); e.op(0x87) } } else { e.dbits(rn); e.i64c(s as i64); e.op(if u == 1 { 0x88 } else { 0x87 }) } }
+            _ => return bad(),
+        }
+        e.setdbits(rd); return Ok(());
+    }
+    // scalar compare against zero, 64-bit: 01 U 11110 11 10000 opcode 10 Rn Rd
+    if i & 0xDF3E_0C00 == 0x5E20_0800 && size == 3 && matches!((u, (i >> 12) & 31), (0, 8) | (1, 8) | (0, 9) | (1, 9) | (0, 10)) {
+        let opcode = (i >> 12) & 31;
+        let cmp = match (u, opcode) { (0, 8) => 0x55, (1, 8) => 0x59, (0, 9) => 0x51, (1, 9) => 0x57, (0, 10) => 0x53, _ => return bad() };
+        e.i64c(0); e.dbits(rn); e.i64c(0); e.op(cmp); e.op(0xAD); e.op(0x7D); e.setdbits(rd); return Ok(());
+    }
+    // fabd (scalar): 01 1 11110 1 sz 1 Rm 11010 1 Rn Rd
+    if i & 0xFFA0_FC00 == 0x7EA0_D400 {
+        let dbl = (i >> 22) & 1 == 1; e.fp(dbl, rn); e.fp(dbl, rm); e.fop(dbl, 0x93); e.fop(dbl, 0x8B); e.setfp(dbl, rd); return Ok(());
     }
     // scalar two-reg misc / three-same for d registers (a few integer forms)
     if i & 0xDF20_0400 == 0x5E20_0400 && size == 3 {
