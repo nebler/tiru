@@ -148,6 +148,7 @@ impl Elf {
             a = next;
         }
     }
+    fn readonly(&self, a: u64, n: u64) -> bool { self.segs.iter().any(|s| a >= s.vaddr && a + n <= s.vaddr + s.filesz && s.flags & 2 == 0) }
     fn file_off(&self, a: u64, n: u64) -> Option<usize> {
         for s in &self.segs { if a >= s.vaddr && a + n <= s.vaddr + s.filesz { return Some((s.off + a - s.vaddr) as usize) } }
         None
@@ -185,7 +186,8 @@ impl Prog {
 }
 
 #[derive(Clone, Copy)]
-enum Sym { Unk, Const(u64, u64), Load { tbl: u64, esize: u8, signed: bool, hoisted: bool }, Target { anchor: u64, tbl: u64, esize: u8, signed: bool, shift: u8, hoisted: bool, anchor_insn: u64 } }
+enum Sym { Unk, Const(u64, u64), /// a code address loaded from one fixed slot of a read-only table
+    Slot { addr: u64, hoisted: bool }, Load { tbl: u64, esize: u8, signed: bool, hoisted: bool }, Target { anchor: u64, tbl: u64, esize: u8, signed: bool, shift: u8, hoisted: bool, anchor_insn: u64 } }
 
 fn nearest_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Option<u64> {
     let mut a = from;
@@ -240,6 +242,13 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
                     _ => Sym::Unk }; continue;
             }
             if w & 0xFFE0_FFE0 == 0xAA00_03E0 && rd != 31 { st[rd] = if rm == 31 { Sym::Unk } else { st[rm] }; continue }
+            // ldr xd, [xn, #imm]: `goto *tbl[k]` with a constant k loads one slot of a label table
+            if w & 0xFFC0_0000 == 0xF940_0000 && rd != 31 {
+                let addr = (((w >> 10) & 0xFFF) as u64) * 8;
+                let (base, hoisted) = match st[rn] { Sym::Const(c, ai) => (Some(c), ai == 0), _ if rn != 31 => (ncd(p, p.lo + 4 * s as u64, rn, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1)), true), _ => (None, false) };
+                st[rd] = match base { Some(c) if p.elf.readonly(c + addr, 8) => Sym::Slot { addr: c + addr, hoisted }, _ => Sym::Unk };
+                continue;
+            }
             if w & 0x3F20_0C00 == 0x3820_0800 && (w >> 26) & 1 == 0 && rd != 31 {
                 let size = w >> 30; let opc = (w >> 22) & 3; let sbit = (w >> 12) & 1;
                 let scaled_ok = (sbit == 1) || size == 0;
@@ -270,10 +279,12 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
     for (a, s, bound) in found {
         let (tbl, esize, signed, absolute, anchor, shift, hoisted, anchor_insn) = match s {
             Sym::Load { tbl, esize: 8, hoisted, .. } => (tbl, 8u8, false, true, 0u64, 0u8, hoisted, 0u64),
+            Sym::Slot { addr, hoisted } => (addr, 8u8, false, true, 0u64, 0u8, hoisted, 0u64),
             Sym::Target { anchor, tbl, esize, signed, shift, hoisted, anchor_insn } => (tbl, esize, signed, false, anchor, shift, hoisted, anchor_insn),
             _ => continue,
         };
         let next_tbl = starts.range(tbl + 1..).next().copied().unwrap_or(u64::MAX);
+        let bound = if matches!(s, Sym::Slot { .. }) { Some(1) } else { bound };
         let mut targets = Vec::new(); let mut k = 0u64; let mut okay = true;
         loop {
             if let Some(b) = bound { if k >= b { break } } else if k >= 1024 || tbl + k * esize as u64 >= next_tbl { break }
