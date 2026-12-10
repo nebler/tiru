@@ -210,8 +210,33 @@ fn nearest_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> O
     None
 }
 
+// Range check in a predecessor that branches to the table code (window start `s`) only when the index register
+// `ir` is in range: `cmp wI, #m ; b.ls` (bound m+1), `cmp wI, #m ; b.lo` (m), or GCC's biased form
+// `adds wI, wI, #m ; b.hs` (index = old + m, in range when it carried: bound m). The largest bound over all such
+// branches wins; any other kind of predecessor is ignored, so this only ever replaces the 1024-entry guess.
+fn pred_bound(p: &Prog, cond_to: &HashMap<u64, Vec<usize>>, s: usize, ir: usize) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for &b in cond_to.get(&(p.lo + 4 * s as u64))? {
+        let cc = p.infos[b].word & 15;
+        for j in 1..=12usize {
+            if j > b { break }
+            let k = b - j; let pi = &p.infos[k]; if !pi.ok || !matches!(pi.ctl, Ctl::Next) { break }
+            let w = pi.word; let rn = ((w >> 5) & 31) as usize; let imm = ((w >> 10) & 0xFFF) as u64;
+            let bnd = if w & 0x7FC0_001F == 0x7100_001F && rn == ir { match cc { 9 => Some(imm + 1), 3 => Some(imm), _ => None } }
+                else if w & 0xFFC0_0000 == 0x3100_0000 && rn == ir && (w & 31) as usize == ir && cc == 2 { Some(imm) }
+                else { None };
+            if let Some(v) = bnd { best = Some(best.map_or(v, |x: u64| x.max(v))); break }
+            if pi.defs & (FLAGS | (1 << ir)) != 0 { break }
+        }
+    }
+    best
+}
+
 fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
     let n = p.infos.len();
+    // conditional branches by target (GCC places the range check `cmp wI, #max ; b.ls table_code` away from the table code)
+    let mut cond_to: HashMap<u64, Vec<usize>> = HashMap::new();
+    for k in 0..n { if let Ctl::Cond(t) = p.infos[k].ctl { if p.infos[k].ok && p.infos[k].word & 0xFF00_0010 == 0x5400_0000 { cond_to.entry(t).or_default().push(k) } } }
     let mut found: Vec<(u64, Sym, Option<u64>)> = Vec::new();
     for idx in 0..n {
         let Ctl::JumpReg(reg) = p.infos[idx].ctl else { continue };
@@ -226,12 +251,19 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
         let mut st = [Sym::Unk; 32];
         let memo: std::cell::RefCell<[Option<Option<u64>>; 32]> = std::cell::RefCell::new([None; 32]);
         let ncd = |p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>| -> Option<u64> { let mut m = memo.borrow_mut(); if m[reg].is_none() { m[reg] = Some(nearest_const_def(p, from, reg, calls)) } m[reg].unwrap() };
-        let mut bound: Option<u64> = None; let mut last_cmp: Option<(usize, u64)> = None;
+        let mut bound: Option<u64> = None; let mut last_cmp: Option<(usize, u64)> = None; let mut idx_reg: Option<usize> = None;
         for k in s..idx {
             let inf = &p.infos[k]; let w = inf.word; let a = p.lo + 4 * k as u64;
             let rd = (w & 31) as usize; let rn = ((w >> 5) & 31) as usize; let rm = ((w >> 16) & 31) as usize;
             if w & 0x7F80_001F == 0x7100_001F { last_cmp = Some((k, ((w >> 10) & 0xFFF) as u64)); continue }
-            if w & 0xFF00_0010 == 0x5400_0000 { if let Some((ck, imm)) = last_cmp { if k - ck <= 4 { match w & 15 { 8 => bound = Some(imm + 1), 2 => bound = Some(imm), _ => {} } } } continue }
+            if w & 0xFF00_0010 == 0x5400_0000 {
+                if let Some((ck, imm)) = last_cmp { if k - ck <= 4 {
+                    // b.hi/b.hs skip the table code when out of range; b.ls/b.lo jump forward to it when in range
+                    let fwd = matches!(inf.ctl, Ctl::Cond(t) if t > a && t <= p.lo + 4 * idx as u64);
+                    match w & 15 { 8 => bound = Some(imm + 1), 2 => bound = Some(imm), 9 if fwd => bound = Some(imm + 1), 3 if fwd => bound = Some(imm), _ => {} }
+                } }
+                continue
+            }
             if let Some((r, v)) = inf.konst { st[r as usize] = Sym::Const(v, a); continue }
             if w & 0xFFC0_0000 == 0x9100_0000 && rd != 31 {
                 let imm = ((w >> 10) & 0xFFF) as u64;
@@ -245,6 +277,8 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
                 let scaled_ok = (sbit == 1) || size == 0;
                 let (base, hoisted) = match st[rn] { Sym::Const(c, ai) => (Some(c), ai == 0), _ => (ncd(p, p.lo + 4 * s as u64, rn, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1)), true) };
                 st[rd] = match base { Some(c) if scaled_ok && (opc == 1 || opc == 2) => Sym::Load { tbl: c, esize: 1 << size, signed: opc == 2, hoisted }, _ => Sym::Unk };
+                // the index register, if it still holds its value from the window start (for pred_bound)
+                if matches!(st[rd], Sym::Load { .. }) { idx_reg = (!(s..k).any(|j| (p.infos[j].defs >> rm) & 1 == 1)).then_some(rm) }
                 continue;
             }
             if (w & 0xFF20_0000 == 0x8B00_0000 || w & 0xFFE0_0000 == 0x8B20_0000) && rd != 31 {
@@ -262,6 +296,7 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
             if matches!(inf.ctl, Ctl::Call(_) | Ctl::CallReg(_)) { dm |= 0x4007_FFFF }
             for r in 0..31 { if (dm >> r) & 1 == 1 { st[r] = Sym::Unk } }
         }
+        if bound.is_none() { if let Some(ir) = idx_reg { bound = pred_bound(p, &cond_to, s, ir) } }
         let a = p.lo + 4 * idx as u64;
         found.push((a, st[reg as usize], bound));
     }
@@ -468,11 +503,14 @@ fn discover_once(p: &Prog, seeds: &BTreeSet<u64>, noret: &HashSet<u64>, stats: &
                     Ctl::Jump(t) => (Term::Jump(edge(t)), true),
                     Ctl::Cond(t) => (Term::Cond(edge(t), edge(b.end)), true),
                     Ctl::JumpReg(r) => match p.tables.get(&last) {
-                        Some(tb) => { let lo = *tb.targets.iter().min().unwrap(); let hi = *tb.targets.iter().max().unwrap();
+                        // slots span only the targets that stay in this function (others go to the default arm)
+                        Some(tb) if tb.targets.iter().any(|&t| matches!(edge(t), Edge::Blk(_))) => {
+                            let inner = || tb.targets.iter().copied().filter(|&t| matches!(edge(t), Edge::Blk(_)));
+                            let lo = inner().min().unwrap(); let hi = inner().max().unwrap();
                             let mut slots = vec![None; ((hi - lo) / 4 + 1) as usize];
                             for &t in &tb.targets { if let Edge::Blk(k) = edge(t) { slots[((t - lo) / 4) as usize] = Some(k) } }
                             (Term::Table { reg: r, lo, slots }, true) }
-                        None => (Term::IndTail(r), true),
+                        _ => (Term::IndTail(r), true),
                     },
                     Ctl::Ret(r) => (Term::Ret(r), true),
                     Ctl::Trap => (Term::Trap, true),
