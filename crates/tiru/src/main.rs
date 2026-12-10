@@ -856,9 +856,11 @@ impl<'a> FnCtx<'a> {
     fn reload_regs(&mut self, set: u128, stats: &mut Stats) {
         for r in 0..NREG { if (set >> r) & 1 == 1 { let l = self.em.local_of(r); self.em.sget(r as u32); self.em.lset(l); stats.reload_regs += 1 } }
     }
-    fn pc_check(&mut self, ret: u64) {
-        let catch = self.catch; let lo = self.p.lo; let tc = self.opts.tailcalls;
-        let e = &mut self.em; e.sget(G_PC); e.i64c(ret as i64); e.op(0x52); e.op(0x04); e.op(0x40);
+    // after a call: if the callee did not return to `ret` (a longjmp unwinds), return too. At a call the x30 local
+    // still holds the return address, which is shorter to compare against than the constant.
+    fn pc_check(&mut self, ret: u64, x30_is_ret: bool) {
+        let catch = self.catch; let lo = self.p.lo; let tc = self.opts.tailcalls; let l30 = self.em.local_of(30);
+        let e = &mut self.em; e.sget(G_PC); if x30_is_ret { e.lget(l30) } else { e.i64c(ret as i64) } e.op(0x52); e.op(0x04); e.op(0x40);
         if let Some(sp0) = catch {
             // this activation called setjmp: a longjmp that restores our stack pointer re-enters at the saved pc
             e.sget(31); e.lget(sp0); e.op(0x51); e.op(0x04); e.op(0x40);
@@ -899,7 +901,7 @@ impl<'a> FnCtx<'a> {
                     self.em.i64c((a + 4) as i64); self.em.rset(30);
                     let fl = self.flush[&a]; self.flush_regs(fl, stats);
                     match self.fidx.get(&t) { Some(&fi) => self.em.call(fi), None => { self.em.i64c(t as i64); self.em.call(F_TRAP) } }
-                    self.pc_check(a + 4);
+                    self.pc_check(a + 4, true);
                     let rl = self.reload[&a]; self.reload_regs(rl, stats); self.em.fsrc = FSrc::None;
                 }
                 Ctl::CallReg(r) => {
@@ -908,7 +910,7 @@ impl<'a> FnCtx<'a> {
                     self.em.i64c((a + 4) as i64); self.em.rset(30);
                     let fl = self.flush[&a]; self.flush_regs(fl, stats);
                     self.table_index(t); self.em.op(0x11); self.em.u(0); self.em.u(0);
-                    self.pc_check(a + 4);
+                    self.pc_check(a + 4, true);
                     let rl = self.reload[&a]; self.reload_regs(rl, stats); self.em.fsrc = FSrc::None;
                 }
                 Ctl::Svc => {
@@ -916,7 +918,7 @@ impl<'a> FnCtx<'a> {
                     self.em.sset_pre(G_PC); self.em.i64c((a + 4) as i64); self.em.sset_post(G_PC); self.em.sset_pre(0);
                     for r in [8usize, 0, 1, 2, 3, 4, 5] { let l = self.em.local_of(r); self.em.lget(l) }
                     self.em.call(F_SYS); self.em.sset_post(0);
-                    self.pc_check(a + 4);
+                    self.pc_check(a + 4, false);
                     let rl = self.reload[&a]; self.reload_regs(rl, stats); self.em.fsrc = FSrc::None;
                 }
                 _ => {
@@ -1255,10 +1257,25 @@ fn summarize(p: &Prog, units: &[&Unit], fidx: &HashMap<u64, u32>, opts: &Opts) -
 /// a loop function's emitted body: its guest entry (for names), body and address marks
 struct LoopFn { entry: u64, body: Vec<u8>, marks: Vec<(u64, u32)> }
 
-/// emit the Wasm function body of a unit
+/// emit the Wasm function body of a unit. Emission runs twice: the first pass counts accesses per local, the second
+/// numbers the locals so that the 127 most used ones get one-byte indices and the declarations group by type.
 fn emit_unit(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, summ: Option<&[Summ]>, stats: &mut Stats, marks: &mut Vec<(u64, u32)>) -> Vec<u8> {
+    let (_, ltypes, counts) = emit_unit_pass(p, u, fidx, opts, summ, &mut Stats::default(), &mut Vec::new(), None);
+    let n = ltypes.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(counts[i]), i));
+    let (hot, cold) = order.split_at_mut(n.min(127));
+    hot.sort_by_key(|&i| (ltypes[i], i)); cold.sort_by_key(|&i| (ltypes[i], i));
+    let mut remap = vec![0u32; n]; for (k, &i) in order.iter().enumerate() { remap[i] = k as u32 }
+    let (body, _, _) = emit_unit_pass(p, u, fidx, opts, summ, stats, marks, Some(remap));
+    body
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_unit_pass(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, summ: Option<&[Summ]>, stats: &mut Stats, marks: &mut Vec<(u64, u32)>, remap: Option<Vec<u32>>) -> (Vec<u8>, Vec<u8>, Vec<u32>) {
     let f = &u.f;
     let mut c = unit_ctx(p, u, fidx, opts, summ);
+    let ordered = remap.is_some(); c.em.remap = remap;
     c.dataflow();
     if opts.eager_flush {
         // ablation: flush and reload every register the function touches at every call
@@ -1286,17 +1303,23 @@ fn emit_unit(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, summ: Op
     if c.reenter.is_some() { c.fuel = c.em.new_local(I32); c.em.i32c(opts.reentry_period); c.em.lset(c.fuel) }
     if el & TEMPS != 0 && p.true_entries.contains(&f.entry) && !u.is_loop { stats.temp_livein_true += 1 }
     if el & TEMPS != 0 { stats.temp_livein_funcs += 1; if std::env::var("TIRU_IRR").is_ok() { eprintln!("TEMPIN {:x} {:x}", f.entry, el & TEMPS) } }
-    if opts.stats_only { stats.insns += f.blocks.iter().map(|b| ((b.end - b.start) / 4) as u32).sum::<u32>(); return Vec::new() }
+    if opts.stats_only { if ordered { stats.insns += f.blocks.iter().map(|b| ((b.end - b.start) / 4) as u32).sum::<u32>() } return (Vec::new(), Vec::new(), Vec::new()) }
     if c.dispatch { c.emit_dispatch(stats) } else { c.do_tree(0, stats) }
     c.em.op(0x0B);
+    // local declarations in final order, as runs of one type
+    let mut decl: Vec<u8> = vec![0; c.em.ltypes.len()];
+    for (i, &t) in c.em.ltypes.iter().enumerate() { decl[c.em.remap.as_ref().map_or(i, |m| m[i] as usize)] = t }
+    let mut runs: Vec<(u32, u8)> = Vec::new();
+    for &t in &decl { match runs.last_mut() { Some((k, rt)) if *rt == t => *k += 1, _ => runs.push((1, t)) } }
     let mut out = Em::new();
-    out.u(c.em.ltypes.len() as u64);
-    for t in &c.em.ltypes { out.u(1); out.op(*t) }
+    out.u(runs.len() as u64);
+    for (k, t) in &runs { out.u(*k as u64); out.op(*t) }
     // address map: guest pc -> byte offset inside this function body (locals header included)
     let hdr = out.c.len() as u32;
     marks.extend(c.em.marks.iter().map(|&(a, o)| (a, o + hdr)));
     out.c.extend_from_slice(&c.em.c);
-    out.c
+    let lt = std::mem::take(&mut c.em.ltypes); let lc = std::mem::take(&mut c.em.lcount);
+    (out.c, lt, lc)
 }
 
 // ------------------------------------------------------------------ module assembly

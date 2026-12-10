@@ -56,6 +56,11 @@ pub struct Em {
     pub fuse: bool,
     pub regmem: bool,
     pub marks: Vec<(u64, u32)>,
+    /// the last `local.set`: (end offset, local, opcode offset), for the set+get -> tee peephole
+    last_set: (usize, u32, usize),
+    /// final index of each local (creation order -> declaration order), and per local its number of accesses
+    pub remap: Option<Vec<u32>>,
+    pub lcount: Vec<u32>,
 }
 
 fn tyidx(t: u8) -> usize { (0x7F - t) as usize }
@@ -64,7 +69,7 @@ impl Em {
     pub fn new() -> Em {
         Em { c: Vec::new(), uses: 0, defs: 0, cond_uses: 0, raw_flags: false, konst: None, lmap: [u32::MAX; NREG], ltypes: Vec::new(),
              tmps: Default::default(), tcur: [0; 5], fsrc: FSrc::None, mat: true, future_conds: 0,
-             fa: u32::MAX, fb: u32::MAX, ffa: u32::MAX, ffb: u32::MAX, fuse: true, regmem: false, marks: Vec::new() }
+             fa: u32::MAX, fb: u32::MAX, ffa: u32::MAX, ffb: u32::MAX, fuse: true, regmem: false, marks: Vec::new(), last_set: (usize::MAX, 0, 0), remap: None, lcount: Vec::new() }
     }
     pub fn mark(&mut self, a: u64) { self.marks.push((a, self.c.len() as u32)) }
     pub fn begin_insn(&mut self) { self.uses = 0; self.defs = 0; self.cond_uses = 0; self.raw_flags = false; self.konst = None; self.tcur = [0; 5]; }
@@ -74,9 +79,14 @@ impl Em {
     pub fn ops(&mut self, b: &[u8]) { self.c.extend_from_slice(b) }
     pub fn i64c(&mut self, v: i64) { self.op(0x42); self.s(v) }
     pub fn i32c(&mut self, v: i32) { self.op(0x41); self.s(v as i64) }
-    pub fn lget(&mut self, i: u32) { self.op(0x20); self.u(i as u64) }
-    pub fn lset(&mut self, i: u32) { self.op(0x21); self.u(i as u64) }
-    pub fn ltee(&mut self, i: u32) { self.op(0x22); self.u(i as u64) }
+    fn lidx(&mut self, i: u32) { if let Some(c) = self.lcount.get_mut(i as usize) { *c += 1 } let j = self.remap.as_ref().map_or(i, |m| m[i as usize]); self.u(j as u64) }
+    pub fn lget(&mut self, i: u32) {
+        // `local.set i; local.get i` is `local.tee i`
+        if self.last_set.0 == self.c.len() && self.last_set.1 == i { let o = self.last_set.2; self.c[o] = 0x22; self.last_set.0 = usize::MAX; return }
+        self.op(0x20); self.lidx(i)
+    }
+    pub fn lset(&mut self, i: u32) { let o = self.c.len(); self.op(0x21); self.lidx(i); self.last_set = (self.c.len(), i, o) }
+    pub fn ltee(&mut self, i: u32) { self.op(0x22); self.lidx(i) }
     pub fn gget(&mut self, i: u32) { self.op(0x23); self.u(i as u64) }
     pub fn gset(&mut self, i: u32) { self.op(0x24); self.u(i as u64) }
     // guest register file: Wasm globals, or fixed slots in linear memory (REGBASE + 8*n)
@@ -85,7 +95,7 @@ impl Em {
     pub fn sset_post(&mut self, g: u32) { if self.regmem { let f = (g as usize) < NREG && regtype(g as usize) == F64; self.op(if f { 0x39 } else { 0x37 }); self.op(0); self.op(0) } else { self.gset(g) } }
     pub fn call(&mut self, f: u32) { self.op(0x10); self.u(f as u64) }
     pub fn simd(&mut self, o: u32) { self.op(0xFD); self.u(o as u64) }
-    pub fn new_local(&mut self, t: u8) -> u32 { self.ltypes.push(t); (self.ltypes.len() - 1) as u32 }
+    pub fn new_local(&mut self, t: u8) -> u32 { self.ltypes.push(t); self.lcount.push(0); (self.ltypes.len() - 1) as u32 }
     pub fn local_of(&mut self, r: usize) -> u32 { if self.lmap[r] == u32::MAX { self.lmap[r] = self.new_local(regtype(r)); } self.lmap[r] }
     pub fn rget(&mut self, r: usize) { if (self.defs >> r) & 1 == 0 { self.uses |= 1 << r } let l = self.local_of(r); self.lget(l) }
     pub fn rset(&mut self, r: usize) { self.defs |= 1 << r; let l = self.local_of(r); self.lset(l) }
@@ -175,8 +185,8 @@ impl Em {
         let t = Self::ity(sf);
         let tb = self.tmp(t); let ta = self.tmp(t); let tr = self.tmp(t);
         self.lset(tb); self.lset(ta);
-        self.lget(ta); self.lget(tb); self.ar(sf, if sub { 0x6B } else { 0x6A }); self.ltee(tr);
-        self.setreg(sf, rd);
+        self.lget(ta); self.lget(tb); self.ar(sf, if sub { 0x6B } else { 0x6A });
+        if rd == 31 { self.lset(tr) } else { self.ltee(tr); self.setreg(sf, rd) } // cmp/cmn: no destination
         self.defs |= FLAGS;
         let (fa, fb) = (self.fa(), self.fb());
         if sub {
@@ -465,7 +475,7 @@ fn loadstore(e: &mut Em, pc: u64, i: u32) -> Result<(), String> {
         if size == 3 || (!v && size == 1 && !l) { return bad() }
         let off = sext((i >> 15) & 0x7F, 7) << scale;
         let tn = e.tmp(I64);
-        e.xs(rn); if ty != 1 && off != 0 { e.i64c(off); e.op(0x7C) } e.ltee(tn); e.op(0xA7); e.lset(ta);
+        e.xs(rn); if ty != 1 && off != 0 { e.i64c(off); e.op(0x7C) } if ty == 1 || ty == 3 { e.ltee(tn) } e.op(0xA7); e.lset(ta);
         let step = 1i32 << scale;
         if v {
             if l { e.load_v(scale, ta, 0, rt); e.load_v(scale, ta, step, rt2) } else { e.store_v(scale, ta, 0, rt); e.store_v(scale, ta, step, rt2) }
@@ -510,15 +520,18 @@ fn loadstore(e: &mut Em, pc: u64, i: u32) -> Result<(), String> {
             e.lget(told); e.setx(rt);
             return Ok(());
         } else { return bad() }
-        e.ltee(tn); e.op(0xA7); e.lset(ta);
+        if wb != 0 { e.ltee(tn) }
+        e.op(0xA7);
         if v {
+            e.lset(ta);
             if opc & 1 == 1 { e.load_v(scale, ta, 0, rt) } else { e.store_v(scale, ta, 0, rt) }
         } else {
+            // one access: the address stays on the operand stack
             match opc {
-                0 => { e.lget(ta); e.x(rt); e.store_x(size) }
-                1 => { e.lget(ta); e.load_x(size, false, true); e.setx(rt) }
-                2 => { if size == 3 { /* prfm */ } else { e.lget(ta); e.load_x(size, true, true); e.setx(rt) } }
-                _ => { if size >= 2 { return bad() } e.lget(ta); e.load_x(size, true, false); e.setx(rt) }
+                0 => { e.x(rt); e.store_x(size) }
+                1 => { e.load_x(size, false, true); e.setx(rt) }
+                2 => { if size == 3 { e.op(0x1A) /* prfm */ } else { e.load_x(size, true, true); e.setx(rt) } }
+                _ => { if size >= 2 { return bad() } e.load_x(size, true, false); e.setx(rt) }
             }
         }
         if wb == 1 { e.lget(tn); e.i64c(off); e.op(0x7C); e.setxs(rn) } else if wb == 3 { e.lget(tn); e.setxs(rn) }
