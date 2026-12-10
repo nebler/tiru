@@ -76,7 +76,11 @@ const recipes: Record<string, Recipe> = {
   qjs() {
     const src = unpack(download("https://bellard.org/quickjs/quickjs-2025-04-26.tar.xz", "2f20074c25166ef6f781f381c50d57b502cb85d470d639abccebbef7954c83bf"), "quickjs-2025-04-26");
     const flags = ["-O2", "-fwrapv", "-funsigned-char", "-D_GNU_SOURCE", '-DCONFIG_VERSION="2025-04-26"'];
-    const files = ["qjs.c", "quickjs.c", "dtoa.c", "libregexp.c", "libunicode.c", "cutils.c", "quickjs-libc.c", "repl.c"];
+    const lib = ["quickjs.c", "dtoa.c", "libregexp.c", "libunicode.c", "cutils.c", "quickjs-libc.c"];
+    // repl.c is generated from repl.js by a host qjsc, as in the Makefile
+    sh(nativeCC, [...flags, '-DCONFIG_CC="cc"', '-DCONFIG_PREFIX="/usr/local"', "-o", "host-qjsc", "qjsc.c", ...lib, "-lm"], src);
+    sh("./host-qjsc", ["-s", "-c", "-o", "repl.c", "-m", "repl.js"], src);
+    const files = ["qjs.c", ...lib, "repl.c"];
     sh(zig, [...guestCC, ...flags, "-o", path.join(bin, "qjs.guest"), ...files, "-lm"], src);
     sh(nativeCC, [...flags, "-o", path.join(bin, "qjs.native"), ...files, "-lm"], src);
   },
