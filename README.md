@@ -68,7 +68,7 @@ All **1650 / 1650** checks pass. A failure prints where the output first differs
 ## Performance baseline
 
 `node tests/bench.ts --write` records `tests/bench-baseline.md`. Numbers are CPU time on a shared, loaded Mac;
-compare ratios. In short: translated code runs **about 3–6× native** in steady state, and V8's tier-up and compile
+compare ratios. In short: translated code runs **3.8–5.9× native** in steady state (5.4–12.9× for a whole cold process), and V8's tier-up and compile
 of large translated modules add a lot for short runs (jq is the worst case).
 
 ## Current limits
