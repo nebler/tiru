@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/tiru"]
+exclude = ["tests/neon"]
 
 [profile.release]
 opt-level = 2
