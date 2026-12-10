@@ -167,7 +167,7 @@ impl Elf {
 #[derive(Clone)]
 struct Info { ok: bool, ctl: Ctl, uses: u128, defs: u128, cond_uses: u16, raw: bool, konst: Option<(u8, u64)>, word: u32 }
 
-struct Table { labelset: bool, targets: Vec<u64>, tbl: u64, esize: u8, absolute: bool, bounded: bool, hoisted: bool, anchor_insn: u64 }
+struct Table { labelset: bool, targets: Vec<u64>, tbl: u64, esize: u8, absolute: bool, bounded: bool, hoisted: bool, anchor_insn: u64, index: Option<(u8, u8, u64)> }
 
 struct Prog {
     elf: Elf,
@@ -185,7 +185,8 @@ impl Prog {
 }
 
 #[derive(Clone, Copy)]
-enum Sym { Unk, Const(u64, u64), Load { tbl: u64, esize: u8, signed: bool, hoisted: bool }, Target { anchor: u64, tbl: u64, esize: u8, signed: bool, shift: u8, hoisted: bool, anchor_insn: u64 } }
+// `ix`: the table load's index register, its extension (see Table::index) and the load's position
+enum Sym { Unk, Const(u64, u64), Load { tbl: u64, esize: u8, signed: bool, hoisted: bool, ix: Option<(u8, u8, usize)> }, Target { anchor: u64, tbl: u64, esize: u8, signed: bool, shift: u8, hoisted: bool, anchor_insn: u64, ix: Option<(u8, u8, usize)> } }
 
 fn nearest_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Option<u64> {
     let mut a = from;
@@ -276,7 +277,9 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
                 let size = w >> 30; let opc = (w >> 22) & 3; let sbit = (w >> 12) & 1;
                 let scaled_ok = (sbit == 1) || size == 0;
                 let (base, hoisted) = match st[rn] { Sym::Const(c, ai) => (Some(c), ai == 0), _ => (ncd(p, p.lo + 4 * s as u64, rn, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1)), true) };
-                st[rd] = match base { Some(c) if scaled_ok && (opc == 1 || opc == 2) => Sym::Load { tbl: c, esize: 1 << size, signed: opc == 2, hoisted }, _ => Sym::Unk };
+                // index extension: uxtw -> 0 (u32), sxtw -> 1 (i32), lsl/uxtx -> 2 (u64), sxtx -> 3 (i64)
+                let ix = match (w >> 13) & 7 { 2 => Some(0u8), 6 => Some(1), 3 => Some(2), 7 => Some(3), _ => None }.filter(|_| rm != 31).map(|x| (rm as u8, x, k));
+                st[rd] = match base { Some(c) if scaled_ok && (opc == 1 || opc == 2) => Sym::Load { tbl: c, esize: 1 << size, signed: opc == 2, hoisted, ix }, _ => Sym::Unk };
                 // the index register, if it still holds its value from the window start (for pred_bound)
                 if matches!(st[rd], Sym::Load { .. }) { idx_reg = (!(s..k).any(|j| (p.infos[j].defs >> rm) & 1 == 1)).then_some(rm) }
                 continue;
@@ -286,8 +289,8 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
                 let (shift, sign_override) = if ext { let opt = (w >> 13) & 7; (((w >> 10) & 7) as u8, if opt == 3 || opt == 7 { None } else { Some(opt >= 4) }) } else { if (w >> 22) & 3 != 0 { st[rd] = Sym::Unk; continue } (((w >> 10) & 63) as u8, None) };
                 let anchor_of = |p: &Prog, r: usize, st: &[Sym; 32]| -> Option<(u64, u64)> { match st[r] { Sym::Const(c, ai) => Some((c, ai)), _ => ncd(p, p.lo + 4 * s as u64, r, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> r) & 1 == 1)).map(|c| (c, 0)) } };
                 st[rd] = match (st[rn], st[rm]) {
-                    (_, Sym::Load { tbl, esize, signed, hoisted }) => match anchor_of(p, rn, &st) { Some((c, ai)) => Sym::Target { anchor: c, tbl, esize, signed: sign_override.unwrap_or(signed), shift, hoisted, anchor_insn: ai }, None => Sym::Unk },
-                    (Sym::Load { tbl, esize, signed, hoisted }, Sym::Const(c, ai)) if shift == 0 && !ext => Sym::Target { anchor: c, tbl, esize, signed, shift: 0, hoisted, anchor_insn: ai },
+                    (_, Sym::Load { tbl, esize, signed, hoisted, ix }) => match anchor_of(p, rn, &st) { Some((c, ai)) => Sym::Target { anchor: c, tbl, esize, signed: sign_override.unwrap_or(signed), shift, hoisted, anchor_insn: ai, ix }, None => Sym::Unk },
+                    (Sym::Load { tbl, esize, signed, hoisted, ix }, Sym::Const(c, ai)) if shift == 0 && !ext => Sym::Target { anchor: c, tbl, esize, signed, shift: 0, hoisted, anchor_insn: ai, ix },
                     _ => Sym::Unk,
                 };
                 continue;
@@ -303,11 +306,13 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
     let mut starts: BTreeSet<u64> = BTreeSet::new();
     for (_, s, _) in &found { match s { Sym::Load { tbl, .. } | Sym::Target { tbl, .. } => { starts.insert(*tbl); } _ => {} } }
     for (a, s, bound) in found {
-        let (tbl, esize, signed, absolute, anchor, shift, hoisted, anchor_insn) = match s {
-            Sym::Load { tbl, esize: 8, hoisted, .. } => (tbl, 8u8, false, true, 0u64, 0u8, hoisted, 0u64),
-            Sym::Target { anchor, tbl, esize, signed, shift, hoisted, anchor_insn } => (tbl, esize, signed, false, anchor, shift, hoisted, anchor_insn),
+        let (tbl, esize, signed, absolute, anchor, shift, hoisted, anchor_insn, ix) = match s {
+            Sym::Load { tbl, esize: 8, hoisted, ix, .. } => (tbl, 8u8, false, true, 0u64, 0u8, hoisted, 0u64, ix),
+            Sym::Target { anchor, tbl, esize, signed, shift, hoisted, anchor_insn, ix } => (tbl, esize, signed, false, anchor, shift, hoisted, anchor_insn, ix),
             _ => continue,
         };
+        // the table load's index register: dispatch saves it at the load and switches on it
+        let index = ix.map(|(r, x, k)| (r, x, p.lo + 4 * k as u64));
         let next_tbl = starts.range(tbl + 1..).next().copied().unwrap_or(u64::MAX);
         let mut targets = Vec::new(); let mut k = 0u64; let mut okay = true;
         loop {
@@ -321,7 +326,7 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
             targets.push(t); k += 1;
         }
         if !okay || targets.is_empty() { p.unresolved_tablelike.push(a); continue }
-        p.tables.insert(a, Table { labelset: false, targets, tbl, esize, absolute, bounded: bound.is_some(), hoisted, anchor_insn });
+        p.tables.insert(a, Table { labelset: false, targets, tbl, esize, absolute, bounded: bound.is_some(), hoisted, anchor_insn, index });
     }
 }
 
@@ -329,9 +334,17 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Edge { Blk(usize), Tail(u64), Via(usize, u32) }
 #[derive(Clone, Debug)]
-enum Term { Jump(Edge), Cond(Edge, Edge), Resume(Edge), Table { reg: u8, lo: u64, slots: Vec<Option<usize>> }, IndTail(u8), Ret(u8), Trap, Halt, Switch(Vec<usize>), TableJump(u8, Edge) }
+enum Term { Jump(Edge), Cond(Edge, Edge), Resume(Edge), Table { reg: u8, lo: u64, slots: Vec<Option<usize>>, ix: Option<Ix> }, IndTail(u8), Ret(u8), Trap, Halt, Switch(Vec<usize>), TableJump(u8, Edge) }
+/// a jump table's guest index: where it is (JK: the local the table load's index register is saved to, at the
+/// load, which is in the same block), its extension (0 u32, 1 i32, 2 u64, 3 i64) and the target block per index
+/// (None: a target outside the function). Dispatch switches on it, so the br_table has one entry per table entry
+/// instead of one per 4 bytes of the code the targets span (V8's compile time grows faster than linearly in that).
+#[derive(Clone, Debug)]
+struct Ix { reg: u8, ext: u8, slots: Vec<Option<usize>> }
 // reg value for a shared dispatch Table that reads the function's jump-target local instead of a guest register
 const JT: u8 = 255;
+/// Ix::reg value: the function's saved-table-index local
+const JK: u8 = 254;
 #[derive(Clone)]
 struct Block { start: u64, end: u64, term: Term, has_term_insn: bool, succs: Vec<usize> }
 #[derive(Clone)]
@@ -406,7 +419,7 @@ fn fix_irreducible(f: &mut Func) -> u32 {
             let mut term = f.blocks[bi].term.clone();
             match &mut term {
                 Term::Jump(e) | Term::TableJump(_, e) => fixe(e), Term::Cond(a, c) => { fixe(a); fixe(c) }
-                Term::Table { slots, .. } => { for s in slots.iter_mut() { if let Some(k) = *s { if let Some(i) = idx_of(k) { let t = *tramp.entry(k).or_insert_with(|| { f.blocks.push(Block { start: 0, end: 0, term: Term::Jump(Edge::Via(d, i)), has_term_insn: false, succs: Vec::new() }); f.blocks.len() - 1 }); *s = Some(t) } } } }
+                Term::Table { slots, ix, .. } => { for s in slots.iter_mut().chain(ix.iter_mut().flat_map(|x| x.slots.iter_mut())) { if let Some(k) = *s { if let Some(i) = idx_of(k) { let t = *tramp.entry(k).or_insert_with(|| { f.blocks.push(Block { start: 0, end: 0, term: Term::Jump(Edge::Via(d, i)), has_term_insn: false, succs: Vec::new() }); f.blocks.len() - 1 }); *s = Some(t) } } } }
                 Term::Switch(ts) => { for s in ts.iter_mut() { if let Some(i) = idx_of(*s) { let k = *s; let t = *tramp.entry(k).or_insert_with(|| { f.blocks.push(Block { start: 0, end: 0, term: Term::Jump(Edge::Via(d, i)), has_term_insn: false, succs: Vec::new() }); f.blocks.len() - 1 }); *s = t } } }
                 _ => {}
             }
@@ -426,6 +439,7 @@ fn fix_irreducible(f: &mut Func) -> u32 {
 const REENTRY_MIN_BLOCKS: usize = 40;
 const REENTRY_PERIOD: i32 = 4096;
 const G_JTSAVE: u32 = NGLOBAL + 1;
+const G_JKSAVE: u32 = NGLOBAL + 2;
 /// pseudo guest address of the loop function in the outer function's function-index map
 const LOOP_FN: u64 = u64::MAX - 3;
 
@@ -490,7 +504,7 @@ fn restrict(f: &Func, root: usize, loop_entry: bool) -> Func {
         let mut b = f.blocks[k].clone();
         match &mut b.term {
             Term::Jump(e) | Term::TableJump(_, e) | Term::Resume(e) => me(e), Term::Cond(a, c) => { me(a); me(c) }
-            Term::Table { slots, .. } => { for x in slots.iter_mut().flatten() { *x = map[*x] } }
+            Term::Table { slots, ix, .. } => { for x in slots.iter_mut().chain(ix.iter_mut().flat_map(|x| x.slots.iter_mut())).flatten() { *x = map[*x] } }
             Term::Switch(ts) => { for x in ts.iter_mut() { *x = map[*x] } }
             _ => {}
         }
@@ -509,7 +523,7 @@ fn cut_loop(f: &Func, h: usize) -> Option<Func> {
     for b in g.blocks.iter_mut() {
         match &mut b.term {
             Term::Jump(e) | Term::TableJump(_, e) => to(e), Term::Cond(a, c) => { to(a); to(c) }
-            Term::Table { slots, .. } => { if slots.contains(&Some(h)) { return None } }
+            Term::Table { slots, ix, .. } => { if slots.contains(&Some(h)) || ix.as_ref().is_some_and(|x| x.slots.contains(&Some(h))) { return None } }
             Term::Switch(ts) => { if ts.contains(&h) { return None } }
             _ => {}
         }
@@ -612,7 +626,8 @@ fn discover_once(p: &Prog, seeds: &BTreeSet<u64>, noret: &HashSet<u64>, stats: &
                             let lo = inner().min().unwrap(); let hi = inner().max().unwrap();
                             let mut slots = vec![None; ((hi - lo) / 4 + 1) as usize];
                             for &t in &tb.targets { if let Edge::Blk(k) = edge(t) { slots[((t - lo) / 4) as usize] = Some(k) } }
-                            (Term::Table { reg: r, lo, slots }, true) }
+                            let ix = tb.index.filter(|&(_, _, ld)| ld >= b.start && ld < last).map(|(_, ext, _)| Ix { reg: JK, ext, slots: tb.targets.iter().map(|&t| match edge(t) { Edge::Blk(k) => Some(k), _ => None }).collect() });
+                            (Term::Table { reg: r, lo, slots, ix }, true) }
                         _ => (Term::IndTail(r), true),
                     },
                     Ctl::Ret(r) => (Term::Ret(r), true),
@@ -639,7 +654,7 @@ fn discover_once(p: &Prog, seeds: &BTreeSet<u64>, noret: &HashSet<u64>, stats: &
 #[derive(Default)]
 struct Stats {
     discovery_rounds: u32, irr_fixed: u32, irr_dispatch_blocks: u32, noret_rounds: u32, noreturn_funcs: u32, temp_livein_true: u32, plt_stubs: u32, temp_livein_funcs: u32, funcs: u32, blocks: u32, insns: u32, bad_insns: u32, irreducible: u32, dispatch_funcs: u32,
-    shared_tables: u32, reentry_funcs: u32, calls: u32, callregs: u32, flush_regs: u64, reload_regs: u64, max_blocks: u32, code_bytes: u64, funcs_with_br: u32,
+    shared_tables: u32, reentry_funcs: u32, max_table_slots: u32, max_body_bytes: u32, calls: u32, callregs: u32, flush_regs: u64, reload_regs: u64, max_blocks: u32, code_bytes: u64, funcs_with_br: u32,
     bad_words: BTreeMap<u32, u32>,
 }
 
@@ -655,6 +670,8 @@ struct FnCtx<'a> {
     /// the function index behind the LOOP_FN pseudo tail target, and the register summaries of all guest and loop
     /// functions (indexed by Wasm function index - FBASE), see `Summ`
     loop_fn: Option<u32>, summ: Option<&'a [Summ]>,
+    /// the saved-table-index local, and the table loads (address -> index register) that save their index into it
+    jk: u32, stash: HashMap<u64, u8>,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Lab { Loop(usize), Blk(usize), Other }
@@ -671,7 +688,7 @@ impl<'a> FnCtx<'a> {
     fn new(p: &'a Prog, f: &'a Func, fidx: &'a HashMap<u64, u32>, opts: &'a Opts) -> FnCtx<'a> {
         FnCtx { p, f, fidx, em: Em::new(), flush: HashMap::new(), reload: HashMap::new(), term_flush: Vec::new(), end_flush: Vec::new(), live_out: Vec::new(), entry_load: 0,
             rpo: Vec::new(), idom: Vec::new(), kids: Vec::new(), is_merge: Vec::new(), is_loop: Vec::new(), stack: Vec::new(), dispatch: false, bb: 0, opts, catch: None, labs: HashMap::new(), jt: u32::MAX,
-            reenter: None, loop_idx: 0, resume: false, fuel: u32::MAX, reentry_flush: Vec::new(), loop_fn: None, summ: None }
+            reenter: None, loop_idx: 0, resume: false, fuel: u32::MAX, reentry_flush: Vec::new(), loop_fn: None, summ: None, jk: u32::MAX, stash: HashMap::new() }
     }
     /// registers a direct call to guest address `t` may read from / write to the register globals
     fn callee(&self, t: u64) -> Summ {
@@ -750,7 +767,7 @@ impl<'a> FnCtx<'a> {
                 let tf = self.term_flush[bi];
                 let mut live = match &b.term {
                     Term::Ret(r) | Term::IndTail(r) => tf | (1 << *r),
-                    Term::Table { reg, .. } => lo | tf | if *reg == JT { 0 } else { 1 << *reg },
+                    Term::Table { reg, ix, .. } => lo | tf | (if *reg == JT { 0 } else { 1 << *reg }) | ix.as_ref().filter(|x| (x.reg as usize) < NREG).map_or(0, |x| 1 << x.reg),
                     Term::TableJump(reg, e) => lo | (1 << *reg) | if matches!(e, Edge::Tail(_)) { tf } else { 0 },
                     Term::Jump(Edge::Tail(_)) => tf,
                     Term::Jump(_) => lo,
@@ -895,6 +912,7 @@ impl<'a> FnCtx<'a> {
                 if !killed && self.live_out[bi] & FLAGS != 0 { need = true }
                 self.em.mat = need; self.em.future_conds = fut;
             }
+            if let Some(&r) = self.stash.get(&a) { let l = self.em.local_of(r as usize); let k = self.reg_local(JK); self.em.lget(l); self.em.lset(k) }
             match inf.ctl {
                 Ctl::Call(t) => {
                     stats.calls += 1;
@@ -941,7 +959,10 @@ impl<'a> FnCtx<'a> {
     }
     fn tail_jump(&mut self, x: usize, t: u64, stats: &mut Stats) {
         let fl = self.term_flush[x]; self.flush_regs(fl, stats);
-        if t == LOOP_FN && matches!(self.f.blocks[x].term, Term::TableJump(..)) { let j = self.reg_local(JT); self.em.lget(j); self.em.gset(G_JTSAVE) }
+        if t == LOOP_FN && matches!(self.f.blocks[x].term, Term::TableJump(..)) {
+            let j = self.reg_local(JT); self.em.lget(j); self.em.gset(G_JTSAVE);
+            if self.jk != u32::MAX { let k = self.reg_local(JK); self.em.lget(k); self.em.gset(G_JKSAVE) }
+        }
         let fi = if t == LOOP_FN { self.loop_fn } else { self.fidx.get(&t).copied() };
         match fi.as_ref() {
             Some(&fi) if self.opts.tailcalls => { self.em.op(0x12); self.em.u(fi as u64) }
@@ -970,14 +991,26 @@ impl<'a> FnCtx<'a> {
         let fuel = self.fuel; let me = self.loop_idx;
         let e = &mut self.em; e.lget(fuel); e.i32c(1); e.op(0x6B); e.ltee(fuel); e.op(0x45); e.op(0x04); e.op(0x40);
         self.flush_regs(fl, stats);
-        if matches!(self.f.blocks[h].term, Term::Table { reg: JT, .. }) { let j = self.reg_local(JT); self.em.lget(j); self.em.gset(G_JTSAVE) }
+        self.save_dispatch(h);
         self.em.op(0x12); self.em.u(me as u64); self.em.op(0x0B);
         let d = self.depth_of(Lab::Loop(h)).expect("re-entry loop label"); self.em.op(0x0C); self.em.u(d as u64);
     }
     fn lab(&mut self, d: usize) -> u32 { if let Some(&l) = self.labs.get(&d) { return l } let l = self.em.new_local(I32); self.labs.insert(d, l); l }
     fn pre_edge(&mut self, e: Edge) { if let Edge::Via(d, i) = e { let l = self.lab(d); self.em.i32c(i as i32); self.em.lset(l) } }
     fn ind_tail(&mut self, x: usize, r: u8, stats: &mut Stats) { let l = self.reg_local(r); self.ind_tail_l(x, l, stats) }
-    fn reg_local(&mut self, r: u8) -> u32 { if r == JT { if self.jt == u32::MAX { self.jt = self.em.new_local(I64) } self.jt } else { self.em.local_of(r as usize) } }
+    fn reg_local(&mut self, r: u8) -> u32 {
+        if r == JT { if self.jt == u32::MAX { self.jt = self.em.new_local(I64) } self.jt }
+        else if r == JK { if self.jk == u32::MAX { self.jk = self.em.new_local(I64) } self.jk }
+        else { self.em.local_of(r as usize) }
+    }
+    /// the dispatch state a jump into block `h` carries besides registers: the jump target (JT) and, for an indexed
+    /// shared dispatch, the saved index (JK)
+    fn dispatch_state(&self, h: usize) -> (bool, bool) { match &self.f.blocks[h].term { Term::Table { reg: JT, ix, .. } => (true, ix.is_some()), _ => (false, false) } }
+    fn save_dispatch(&mut self, h: usize) {
+        let (jt, jk) = self.dispatch_state(h);
+        if jt { let j = self.reg_local(JT); self.em.lget(j); self.em.gset(G_JTSAVE) }
+        if jk { let j = self.reg_local(JK); self.em.lget(j); self.em.gset(G_JKSAVE) }
+    }
     fn ind_tail_l(&mut self, x: usize, l: u32, stats: &mut Stats) {
         let fl = self.term_flush[x]; self.flush_regs(fl, stats); self.em.sset_pre(G_PC); self.em.lget(l); self.em.sset_post(G_PC);
         self.table_index(l);
@@ -1008,7 +1041,11 @@ impl<'a> FnCtx<'a> {
             }
             Term::Resume(e) => {
                 // entry of a loop function: the dispatch target, if the header is a shared dispatch block
-                if let Some(t) = edge_tgt(&e) { if matches!(self.f.blocks[t].term, Term::Table { reg: JT, .. }) { let j = self.reg_local(JT); self.em.gget(G_JTSAVE); self.em.lset(j) } }
+                if let Some(t) = edge_tgt(&e) {
+                    let (jt, jk) = self.dispatch_state(t);
+                    if jt { let j = self.reg_local(JT); self.em.gget(G_JTSAVE); self.em.lset(j) }
+                    if jk { let j = self.reg_local(JK); self.em.gget(G_JKSAVE); self.em.lset(j) }
+                }
                 self.do_edge(x, e, stats);
             }
             Term::Ret(r) => {
@@ -1018,10 +1055,26 @@ impl<'a> FnCtx<'a> {
             }
             Term::IndTail(r) => { stats.insns += 1; self.ind_tail(x, r, stats) }
             Term::TableJump(reg, e) => { stats.insns += 1; let l = self.em.local_of(reg as usize); let j = self.reg_local(JT); self.em.lget(l); self.em.lset(j); self.do_edge(x, e, stats) }
-            Term::Table { reg, lo, slots } => {
+            Term::Table { reg, lo, slots, ix } => {
                 let l = self.reg_local(reg);
                 let n = slots.len();
                 let t = self.em.tmp(I64);
+                if let (Some(ix), false) = (&ix, self.dispatch) {
+                    // switch on the guest's table index; anything out of range takes the address-based way out
+                    let n = ix.slots.len(); stats.max_table_slots = stats.max_table_slots.max(n as u32);
+                    self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX));
+                    let depths: Vec<u32> = ix.slots.iter().map(|s| match s { Some(k) => self.br_depth(x, Edge::Blk(*k)).expect("table target label"), None => 0 }).collect();
+                    let il = self.reg_local(ix.reg);
+                    let e = &mut self.em;
+                    if ix.ext < 2 { e.lget(il); e.op(0xA7) } else { e.lget(il); e.op(0xA7); e.i32c(n as i32); e.lget(il); e.i64c(n as i64); e.op(0x54); e.op(0x1B) }
+                    e.op(0x0E); e.u(n as u64);
+                    for d in &depths { e.u(*d as u64) }
+                    e.u(0);
+                    self.stack.pop(); self.em.op(0x0B);
+                    self.ind_tail(x, reg, stats);
+                    return;
+                }
+                stats.max_table_slots = stats.max_table_slots.max(n as u32);
                 if self.dispatch {
                     let mut distinct: Vec<usize> = Vec::new();
                     for s in slots.iter().flatten() { if !distinct.contains(s) { distinct.push(*s) } }
@@ -1108,7 +1161,7 @@ struct Opts { summaries: bool, reentry: bool, reentry_period: i32, fntrace: bool
 // through the same table: an all-to-all mesh with one entry per handler, which is irreducible. Route every such site
 // through one shared dispatch block (copy the target into a local, jump to the block, br_table there). The block
 // then dominates every handler and becomes the single loop header.
-fn share_tables(f: &Func) -> Option<Func> {
+fn share_tables(p: &Prog, f: &Func) -> Option<Func> {
     // group Table sites whose target blocks overlap (union-find); a merged dispatch block covers the union of the
     // address->block maps, which is sound because the br_table selects by the actual target address
     let sites: Vec<usize> = f.blocks.iter().enumerate().filter(|(_, b)| matches!(b.term, Term::Table { .. })).map(|(k, _)| k).collect();
@@ -1129,8 +1182,11 @@ fn share_tables(f: &Func) -> Option<Func> {
         for &s in &members { let Term::Table { lo, slots, .. } = &f.blocks[s].term else { unreachable!() }; for (k, b) in slots.iter().enumerate() { if let Some(b) = b { map.insert(lo + 4 * k as u64, *b); } } }
         let lo = *map.keys().next().unwrap(); let hi = *map.keys().last().unwrap();
         let mut slots = vec![None; ((hi - lo) / 4 + 1) as usize]; for (a, b) in &map { slots[((a - lo) / 4) as usize] = Some(*b) }
+        // indexed when every member indexes the same table (the usual computed goto: `goto *tbl[op]` everywhere)
+        let ixs: Vec<Option<(&Ix, u64)>> = members.iter().map(|&s| match &f.blocks[s].term { Term::Table { ix: Some(x), .. } => p.tables.get(&(f.blocks[s].end - 4)).map(|t| (x, t.tbl)), _ => None }).collect();
+        let ix = match ixs.first() { Some(Some((x0, t0))) if ixs.iter().all(|y| matches!(y, Some((x, t)) if t == t0 && x.ext == x0.ext && x.slots == x0.slots)) => Some((*x0).clone()), _ => None };
         let d = g.blocks.len();
-        g.blocks.push(Block { start: 0, end: 0, term: Term::Table { reg: JT, lo, slots }, has_term_insn: false, succs: Vec::new() });
+        g.blocks.push(Block { start: 0, end: 0, term: Term::Table { reg: JT, lo, slots, ix }, has_term_insn: false, succs: Vec::new() });
         for s in members { let Term::Table { reg, .. } = g.blocks[s].term else { unreachable!() }; g.blocks[s].term = Term::TableJump(reg, Edge::Blk(d)) }
     }
     recompute_succs(&mut g);
@@ -1157,7 +1213,7 @@ struct Unit { f: Func, idx: u32, reenter: Option<(usize, u32)>, loop_fn: Option<
 fn plan_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, stats: &mut Stats, loop_base: u32, nloops: &mut u32) -> (Unit, Option<Unit>) {
     let idx = fidx[&f0.entry];
     let mut fixed: Option<Func> = None;
-    if !opts.no_share_tables { if let Some(g) = share_tables(f0) { stats.shared_tables += 1; fixed = Some(g) } }
+    if !opts.no_share_tables { if let Some(g) = share_tables(p, f0) { stats.shared_tables += 1; fixed = Some(g) } }
     let f0: &Func = fixed.as_ref().unwrap_or(f0);
     let mut fixed: Option<Func> = None;
     if !opts.dispatch && !opts.no_irr_fix {
@@ -1192,6 +1248,12 @@ fn unit_ctx<'a>(p: &'a Prog, u: &'a Unit, fidx: &'a HashMap<u64, u32>, opts: &'a
     let mut c = FnCtx::new(p, &u.f, fidx, opts);
     c.dispatch = opts.dispatch; c.em.fuse = opts.fuse; c.em.regmem = opts.regmem; c.loop_fn = u.loop_fn; c.summ = summ;
     if let Some((h, i)) = u.reenter { c.reenter = Some(h); c.loop_idx = i; c.resume = true }
+    // indexed dispatch: the table loads of blocks that end in an indexed table or jump to an indexed shared one
+    let indexed_d: HashSet<usize> = u.f.blocks.iter().enumerate().filter(|(_, b)| matches!(b.term, Term::Table { reg: JT, ix: Some(_), .. })).map(|(k, _)| k).collect();
+    for b in &u.f.blocks {
+        let want = match &b.term { Term::Table { ix: Some(_), .. } => true, Term::TableJump(_, Edge::Blk(d)) => indexed_d.contains(d), Term::TableJump(_, Edge::Tail(LOOP_FN)) => true, _ => false };
+        if want && b.start != 0 { if let Some(&(r, _, ld)) = p.tables.get(&(b.end - 4)).and_then(|t| t.index.as_ref()) { if ld >= b.start && ld < b.end { c.stash.insert(ld, r); } } }
+    }
     c
 }
 
@@ -1377,7 +1439,7 @@ fn main() {
         p.infos.push(inf); if incode { total_words += 1 } a += 4;
     }
     resolve_tables(&mut p, &calls);
-    if std::env::var("TIRU_TABLES").is_ok() { let mut v: Vec<_> = p.tables.iter().collect(); v.sort_by_key(|x| *x.0); for (a, t) in v { eprintln!("TABLE site={:x} labelset={} tbl={:x} esize={} n={} bounded={} abs={} hoisted={} first={:x} last={:x}", a, t.labelset, t.tbl, t.esize, t.targets.len(), t.bounded, t.absolute, t.hoisted, t.targets[0], t.targets[t.targets.len() - 1]) } }
+    if std::env::var("TIRU_TABLES").is_ok() { let mut v: Vec<_> = p.tables.iter().collect(); v.sort_by_key(|x| *x.0); for (a, t) in v { eprintln!("TABLE site={:x} labelset={} tbl={:x} esize={} n={} bounded={} abs={} hoisted={} first={:x} last={:x} index={:?}", a, t.labelset, t.tbl, t.esize, t.targets.len(), t.bounded, t.absolute, t.hoisted, t.targets[0], t.targets[t.targets.len() - 1], t.index) } }
     let use_fde = std::env::var("TIRU_NO_FDE").is_err() && !p.elf.fdes.is_empty();
     if use_fde {
         for k in 0..p.infos.len() {
@@ -1416,7 +1478,7 @@ fn main() {
             let targets: Vec<u64> = taken.range(fs + 4..fe).copied().filter(|t| !fde_starts.contains(t) && !calls.contains(t)).collect();
             if targets.len() < 2 { continue }
             label_targets.extend(targets.iter().copied()); n_labelset += 1;
-            p.tables.insert(a, Table { labelset: true, targets, tbl: 0, esize: 8, absolute: false, bounded: false, hoisted: false, anchor_insn: 0 });
+            p.tables.insert(a, Table { labelset: true, targets, tbl: 0, esize: 8, absolute: false, bounded: false, hoisted: false, anchor_insn: 0, index: None });
         }
     }
     // address-taken candidates
@@ -1490,7 +1552,7 @@ fn main() {
             for u in &all {
                 let mut m = Vec::new();
                 let b = emit_unit(pref, u, fidxr, optr, summ.as_deref(), &mut stats, &mut m);
-                stats.code_bytes += b.len() as u64;
+                stats.code_bytes += b.len() as u64; stats.max_body_bytes = stats.max_body_bytes.max(b.len() as u32);
                 if u.is_loop { loops.push(LoopFn { entry: u.f.entry, body: b, marks: m }) } else { bodies.push(b); fmarks.push(m) }
             }
             (bodies, stats, fmarks, loops)
@@ -1517,11 +1579,11 @@ fn main() {
         section(&mut module, 4, &e.c);
         let mut e = Em::new(); e.u(1); e.op(1); e.u(4096); e.u(65536);
         section(&mut module, 5, &e.c);
-        let mut e = Em::new(); e.u(NGLOBAL as u64 + 2);
+        let mut e = Em::new(); e.u(NGLOBAL as u64 + 3);
         for g in 0..NGLOBAL as usize { let t = if g < NREG { regtype(g) } else { I64 }; e.op(t); e.op(1);
             match t { I32 => e.i32c(0), F64 => { e.op(0x44); e.ops(&0f64.to_le_bytes()) } _ => e.i64c(0) } e.op(0x0B); }
         e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); // extra global: guest call counter (--count-calls)
-        e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); // G_JTSAVE
+        e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); // G_JTSAVE, G_JKSAVE
         section(&mut module, 6, &e.c);
         let mut e = Em::new(); e.u(4 + NGLOBAL as u64);
         name(&mut e, "mem"); e.op(2); e.u(0); name(&mut e, "tbl"); e.op(1); e.u(0); name(&mut e, "run"); e.op(0); e.u(4);
@@ -1589,7 +1651,7 @@ fn main() {
     println!("  \"text_words\": {}, \"undecodable_words_linear\": {}, \"reachable_insns\": {}, \"reachable_unsupported\": {}, \"reachable_unsupported_distinct\": {},", total_words, stats.bad_insns, reach_insns, reach_bad.values().sum::<u32>(), reach_bad.len());
     println!("  \"funcs\": {}, \"blocks\": {}, \"max_blocks_in_func\": {}, \"discovery_rounds\": {}, \"seeds_code_taken\": {}, \"seeds_data_taken\": {}, \"direct_call_targets\": {},", stats.funcs, stats.blocks, stats.max_blocks, stats.discovery_rounds, n_code_taken, n_data_taken, calls.len());
     println!("  \"br_total\": {}, \"br_jump_table\": {}, \"tables_labelset\": {}, \"fdes\": {}, \"fde_unreferenced\": {}, \"halt_after_calls\": {}, \"br_plt\": {}, \"noreturn_funcs\": {}, \"br_tail_or_unknown\": {}, \"br_tablelike_unresolved\": {}, \"tables_bounded\": {}, \"tables_hoisted_base\": {}, \"tables_absolute\": {}, \"funcs_with_br\": {}, \"funcs_with_table\": {}, \"blr_total\": {}, \"funcs_with_blr\": {},", br_total, br_table, n_labelset, p.elf.fdes.len(), fde_unreferenced, p.halt_after.len(), br_plt, stats.noreturn_funcs, br_tail, br_tablelike_unres, tbl_bounded, tbl_hoisted, tbl_abs, stats.funcs_with_br, fn_with_table, blr_total, fn_with_blr);
-    println!("  \"irreducible_funcs\": {}, \"irreducible_repaired\": {}, \"irr_dispatch_blocks\": {}, \"dispatch_funcs\": {}, \"calls\": {}, \"callregs\": {}, \"flush_regs\": {}, \"reload_regs\": {}, \"temp_livein_funcs\": {}, \"temp_livein_true_entries\": {}, \"plt_stubs\": {}, \"noret_rounds\": {}, \"shared_table_funcs\": {}, \"reentry_funcs\": {},", stats.irreducible + stats.irr_fixed, stats.irr_fixed, stats.irr_dispatch_blocks, stats.dispatch_funcs, stats.calls, stats.callregs, stats.flush_regs, stats.reload_regs, stats.temp_livein_funcs, stats.temp_livein_true, stats.plt_stubs, stats.noret_rounds, stats.shared_tables, stats.reentry_funcs);
+    println!("  \"irreducible_funcs\": {}, \"irreducible_repaired\": {}, \"irr_dispatch_blocks\": {}, \"dispatch_funcs\": {}, \"calls\": {}, \"callregs\": {}, \"flush_regs\": {}, \"reload_regs\": {}, \"temp_livein_funcs\": {}, \"temp_livein_true_entries\": {}, \"plt_stubs\": {}, \"noret_rounds\": {}, \"shared_table_funcs\": {}, \"reentry_funcs\": {}, \"max_table_slots\": {}, \"max_body_bytes\": {},", stats.irreducible + stats.irr_fixed, stats.irr_fixed, stats.irr_dispatch_blocks, stats.dispatch_funcs, stats.calls, stats.callregs, stats.flush_regs, stats.reload_regs, stats.temp_livein_funcs, stats.temp_livein_true, stats.plt_stubs, stats.noret_rounds, stats.shared_tables, stats.reentry_funcs, stats.max_table_slots, stats.max_body_bytes);
     println!("  \"wasm_bytes\": {}, \"code_bytes\": {}, \"text_bytes\": {}, \"ms_analysis\": {:.1}, \"ms_emit\": {:.1}, \"ms_total\": {:.1}", module.len(), stats.code_bytes, hi - lo, t_analysis.as_secs_f64() * 1e3, (t_emit - t_analysis).as_secs_f64() * 1e3, t_total.as_secs_f64() * 1e3);
     println!("}}");
     if std::env::var("TIRU_BAD").is_ok() {
