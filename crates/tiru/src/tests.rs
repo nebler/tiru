@@ -158,3 +158,15 @@ fn analysis_records_uses_and_defs() {
     assert_eq!(e.uses & 0b111, 0b110);
     assert_eq!(e.defs & 0b111, 0b001);
 }
+
+/// PIC mode: pc-relative forms add the imported load base (global.get G_BASE); static mode emits a bare constant
+#[test]
+fn pic_adds_load_base() {
+    use crate::lift::G_BASE;
+    let gget_base = { let mut e = Em::new(); e.gget(G_BASE); e.c };
+    for (word, what) in [(0x9000_0001u32, "adrp x1, 0"), (0x1000_0001, "adr x1, 0"), (0x5800_0001, "ldr x1, #0")] {
+        let has = |pic: bool| { let mut e = Em::new(); e.pic = pic; e.begin_insn(); lift(&mut e, 0x1000, word).unwrap(); e.c.windows(gget_base.len()).any(|w| w == gget_base.as_slice()) };
+        assert!(has(true), "{what}: PIC output lacks the load base");
+        assert!(!has(false), "{what}: static output reads the load base");
+    }
+}
