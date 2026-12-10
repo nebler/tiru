@@ -113,9 +113,11 @@
  "/usr/lib/python3.12/lib-dynload/xxlimited_35.cpython-312-aarch64-linux-musl.so": "7ca33ee9aed20a69cf71f6880f13708def6b23ba56304941ca499f8244e5bf5e",
  "/usr/lib/python3.12/lib-dynload/xxsubtype.cpython-312-aarch64-linux-musl.so": "b44d0d8260af1006afaa310418cb557b0f545935633ba6b983969b52112ac2e9",
  "/usr/lib/python3.12/lib-dynload/zlib.cpython-312-aarch64-linux-musl.so": "8895f957ea2560b34ffe774f681f8dbb9a3b0753ab969330b0125247b1dc1d01",
+ "/usr/local/bin/cxxdemo": "a1738922882bd58aece2d7f1519adf7e88d92225bd1772a427e0b6edbc99de94",
  "/usr/local/bin/demo": "2275c02bfa8d0b5a8aaead0b55e100589abd632564b64a5811b92714d3defd9b",
  "/usr/local/bin/demo-nopie": "e20f882037144051557e7200c3d3d6e0ea3e0b7627b073bf40feb48e11e553c1",
  "/usr/local/bin/demo-static-pie": "cd390de371c2451444ccd69516c3da9eabc5eea53bc716b7818a6fde1bfc8aa8",
  "/usr/local/lib/libdemo.so": "bbaa2ba8b773aad05481c8a745aaa98568b90de37f0cb17cd3c42a13e3d08284",
- "/usr/local/lib/libplugin.so": "8c68470fc842905462f8cb3afb843b2457599f67f43b74238fc915fee4c3fa0e"
+ "/usr/local/lib/libplugin.so": "8c68470fc842905462f8cb3afb843b2457599f67f43b74238fc915fee4c3fa0e",
+ "/usr/local/lib/libshapes.so": "75951a49ec7352a6ecf0ee218dafe5d302b8d04f918c78079a5e8b469dd70082"
 }

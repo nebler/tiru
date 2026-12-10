@@ -10,6 +10,11 @@
    "out": "libdemo: constructor (counter=40)\nargc=1 argv1=-\ncounter=40 names=alpha,beta,gamma\napply=135 op0=42 op1=144 tls=10\nhook=1021\nsorted=9 7 5 3 1\nlongjmp rounds=3 r=3\nerrno: No such file or directory\nparse=37.500\nmain_tls=6 tls_buf=tls-init+main\nplugin: constructor (demo_counter=42)\nplugin_entry=120 146\ndlsym missing: null\ndlopen missing: null\ncounter=42 tls=12\nlibdemo: destructor (tls_calls=12)\n",
    "err": ""
   },
+  "cxxdemo (libstdc++, exceptions across libshapes.so)": {
+   "code": 0,
+   "out": "rect 6\ncircle 29.25 (circle)\nrect 0.75\nexception: unknown shape: triangle\ninvalid_argument: negative size for circle\ncircle total 29.25\nrect total 6.75\nunwound depth 0\nunwound depth 1\nunwound depth 2\nunwound depth 3\nnested: unknown shape: hexagon\n3.143\nint 42\n",
+   "err": ""
+  },
   "demo-static-pie": {
    "code": 0,
    "out": "libdemo: constructor (counter=40)\nstatic-pie: apply=20 op=8,16 tls=10 hook=998 names=gamma\nsorted=8 4 2 jumps=2 errno=No such file or directory parse=6.00\nlibdemo: destructor (tls_calls=10)\n",
@@ -17,7 +22,7 @@
   },
   "lua5.4 t1.lua": {
    "code": 0,
-   "out": " 3.14 1.234568e+04 1e-07 0x1.999999999999ap-4\t0.33333333333333\t9.007199254741e+15\t3\t2\t1.5\n0.8414709848079\t0.54030230586814\t2.718281828459\t2.302585092994\t1.4142135623731\t1.4142135623731\t1\t3\n9223372036854775807\t-9223372036854775808\ttrue\tinf\ttrue\tinf\nHELLO WORLD\tabc-abc-abc\tx=42\t2\t104\t101\t108\t108\t111\n7\t0\t0\t0\t0\t0\t0\t0\t0\t0\t248\t63\n1e+15\t1e+16\t0.3\t-0.0\t255\t7\t6\t-1\t4611686018427387904\t-9223372036854775808\t0\n1\t105\t210\t50\neht kciuq nworb xof\t4\nfalse\ttable: 0xffffa344b680\nfalse\tt1.lua:13: attempt to index a nil value (local 'x')\nfalse\tbad argument #1 to 'string.rep' (string expected, got no value)\nfalse\touter\n1\t3\t6\t10\nfalse\tbottom\nfalse\thandled: attempt to perform arithmetic on a nil value\n1.2345678901235e+19\t9223372036854775807\t9.2233720368548e+18\ttrue\t0x1.5555555555555p-2\n16.0\t12\t10.0\t35\t9223372036854775807\tinf\n356\t1577836800\n",
+   "out": " 3.14 1.234568e+04 1e-07 0x1.999999999999ap-4\t0.33333333333333\t9.007199254741e+15\t3\t2\t1.5\n0.8414709848079\t0.54030230586814\t2.718281828459\t2.302585092994\t1.4142135623731\t1.4142135623731\t1\t3\n9223372036854775807\t-9223372036854775808\ttrue\tinf\ttrue\tinf\nHELLO WORLD\tabc-abc-abc\tx=42\t2\t104\t101\t108\t108\t111\n7\t0\t0\t0\t0\t0\t0\t0\t0\t0\t248\t63\n1e+15\t1e+16\t0.3\t-0.0\t255\t7\t6\t-1\t4611686018427387904\t-9223372036854775808\t0\n1\t105\t210\t50\neht kciuq nworb xof\t4\nfalse\ttable: 0xffff82a6d680\nfalse\tt1.lua:13: attempt to index a nil value (local 'x')\nfalse\tbad argument #1 to 'string.rep' (string expected, got no value)\nfalse\touter\n1\t3\t6\t10\nfalse\tbottom\nfalse\thandled: attempt to perform arithmetic on a nil value\n1.2345678901235e+19\t9223372036854775807\t9.2233720368548e+18\ttrue\t0x1.5555555555555p-2\n16.0\t12\t10.0\t35\t9223372036854775807\tinf\n356\t1577836800\n",
    "err": ""
   },
   "lua5.4 -v": {

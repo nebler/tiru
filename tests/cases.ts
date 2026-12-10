@@ -63,6 +63,7 @@ export function alpineCases(): AlpineCase[] {
   // tests/shlib/src built with Alpine's gcc: PIE + libdemo.so + dlopen(libplugin.so), the same as non-PIE, a static PIE
   out.push({ name: "demo (PIE, libdemo.so, dlopen)", group: "alpine", prog: "/usr/local/bin/demo", args: ["hello"], cwd: aw() });
   out.push({ name: "demo-nopie", group: "alpine", prog: "/usr/local/bin/demo-nopie", args: [], cwd: aw() });
+  out.push({ name: "cxxdemo (libstdc++, exceptions across libshapes.so)", group: "alpine", prog: "/usr/local/bin/cxxdemo", args: [], cwd: aw() });
   out.push({ name: "demo-static-pie", group: "alpine", prog: "/usr/local/bin/demo-static-pie", args: [], cwd: aw() });
   // t1.lua prints one heap pointer (`table: 0x...`), masked on both sides as in the static lua group
   out.push({ name: "lua5.4 t1.lua", group: "alpine", prog: "/usr/bin/lua5.4", args: ["t1.lua"], cwd: aw(), maskHeap: true });

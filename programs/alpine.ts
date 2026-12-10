@@ -52,13 +52,15 @@ function main() {
   ].join("\n"));
   // 2. test programs, built with the distribution's own compiler (PIE by default)
   docker(["-v", `${root}:/out`, "-v", `${src}:/src:ro`], [
-    "apk add --no-cache gcc musl-dev >/dev/null",
+    "apk add --no-cache gcc g++ musl-dev >/dev/null",
     "mkdir -p /out/usr/local/bin /out/usr/local/lib && cd /src",
     "gcc -O2 -fPIC -shared -o /out/usr/local/lib/libdemo.so libdemo.c",
     "gcc -O2 -fPIC -shared -o /out/usr/local/lib/libplugin.so plugin.c -L/out/usr/local/lib -ldemo",
     "gcc -O2 -o /out/usr/local/bin/demo main.c -L/out/usr/local/lib -ldemo",
     "gcc -O2 -static-pie -o /out/usr/local/bin/demo-static-pie spie.c libdemo.c",
     "gcc -O2 -no-pie -o /out/usr/local/bin/demo-nopie main.c -L/out/usr/local/lib -ldemo",
+    "g++ -O2 -fPIC -shared -o /out/usr/local/lib/libshapes.so shapes.cc",
+    "g++ -O2 -o /out/usr/local/bin/cxxdemo cxxmain.cc -L/out/usr/local/lib -lshapes",
   ].join("\n"));
   fs.mkdirSync(path.join(root, "etc"), { recursive: true });
   const files = Object.fromEntries(elfFiles(root).map((f) => ["/" + path.relative(root, f), crypto.createHash("sha256").update(fs.readFileSync(f)).digest("hex")]));

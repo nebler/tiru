@@ -119,7 +119,8 @@ impl Elf {
     fn uleb(&self, a: &mut u64) -> u64 { let mut v = 0u64; let mut s = 0; loop { let b = self.u8at(*a).unwrap_or(0); *a += 1; v |= (b & 0x7F) << s; s += 7; if b & 0x80 == 0 || s > 63 { return v } } }
     fn enc_ptr(&self, a: &mut u64, enc: u8, pcrel_ok: bool) -> Option<u64> {
         let at = *a;
-        let raw = match enc & 0x0F { 0x0 | 0x4 | 0xC => { *a += 8; self.u64at(at)? } 0x3 => { *a += 4; self.u32at(at)? } 0xB => { *a += 4; self.u32at(at)? as u32 as i32 as i64 as u64 } 0x2 => { *a += 2; self.u16at(at)? } 0xA => { *a += 2; self.u16at(at)? as u16 as i16 as i64 as u64 } _ => return None };
+        let raw = match enc & 0x0F { 0x1 => self.uleb(a), 0x9 => { let mut v = 0i64; let mut sh = 0; loop { let b = self.u8at(*a).unwrap_or(0); *a += 1; v |= ((b & 0x7F) as i64) << sh; sh += 7; if b & 0x80 == 0 { if sh < 64 && b & 0x40 != 0 { v |= -1i64 << sh } break } if sh > 63 { break } } v as u64 }
+            0x0 | 0x4 | 0xC => { *a += 8; self.u64at(at)? } 0x3 => { *a += 4; self.u32at(at)? } 0xB => { *a += 4; self.u32at(at)? as u32 as i32 as i64 as u64 } 0x2 => { *a += 2; self.u16at(at)? } 0xA => { *a += 2; self.u16at(at)? as u16 as i16 as i64 as u64 } _ => return None };
         Some(if pcrel_ok && enc & 0x70 == 0x10 { at.wrapping_add(raw) } else { raw })
     }
     fn parse_eh_frame(&mut self, start: u64, end: u64) {
@@ -148,6 +149,63 @@ impl Elf {
             }
             a = next;
         }
+    }
+    /// C++ landing pads: walk .eh_frame, and for every FDE with an LSDA (augmentation 'L') read its call-site table.
+    /// An unwinder enters a landing pad with an indirect branch, so each one must be an entry point.
+    fn landing_pads(&self) -> Vec<u64> {
+        let Some((start, end)) = self.eh_frame_range() else { return Vec::new() };
+        let mut out = Vec::new(); let mut cies: HashMap<u64, (u8, Option<u8>)> = HashMap::new();
+        let mut a = start;
+        while a + 8 <= end {
+            let Some(len) = self.u32at(a) else { break };
+            if len == 0 || len == 0xFFFF_FFFF { break }
+            let idpos = a + 4; let next = idpos + len; let id = self.u32at(idpos).unwrap_or(0);
+            if id == 0 {
+                let mut q = idpos + 4; let ver = self.u8at(q).unwrap_or(1); q += 1;
+                let mut aug = String::new(); while let Some(c) = self.u8at(q) { q += 1; if c == 0 { break } aug.push(c as u8 as char) }
+                self.uleb(&mut q); self.uleb(&mut q); if ver == 1 { q += 1 } else { self.uleb(&mut q); }
+                let (mut renc, mut lenc) = (0u8, None);
+                if aug.starts_with('z') {
+                    self.uleb(&mut q);
+                    for ch in aug.chars().skip(1) { match ch { 'R' => { renc = self.u8at(q).unwrap_or(0) as u8; q += 1 } 'L' => { lenc = Some(self.u8at(q).unwrap_or(0) as u8); q += 1 } 'P' => { let pe = self.u8at(q).unwrap_or(0) as u8; q += 1; let _ = self.enc_ptr(&mut q, pe & 0x7F, false); } _ => {} } }
+                }
+                cies.insert(a, (renc, lenc));
+            } else if let Some(&(renc, Some(lenc))) = cies.get(&(idpos - id)) {
+                let mut q = idpos + 4;
+                if let (Some(begin), Some(_)) = (self.enc_ptr(&mut q, renc, true), self.enc_ptr(&mut q, renc & 0x0F, false)) {
+                    self.uleb(&mut q);
+                    if let Some(lsda) = self.enc_ptr(&mut q, lenc & 0x7F, true).filter(|&l| l != 0) { self.lsda_pads(lsda, begin, &mut out) }
+                }
+            }
+            a = next;
+        }
+        out
+    }
+    fn lsda_pads(&self, lsda: u64, func: u64, out: &mut Vec<u64>) {
+        let mut q = lsda;
+        let lpenc = self.u8at(q).unwrap_or(0xFF) as u8; q += 1;
+        let lpstart = if lpenc != 0xFF { self.enc_ptr(&mut q, lpenc, true).unwrap_or(func) } else { func };
+        let tenc = self.u8at(q).unwrap_or(0xFF) as u8; q += 1; if tenc != 0xFF { self.uleb(&mut q); }
+        let csenc = self.u8at(q).unwrap_or(0xFF) as u8; q += 1; let cslen = self.uleb(&mut q); let csend = q + cslen;
+        while q < csend {
+            let (Some(_), Some(_), Some(lp)) = (self.enc_ptr(&mut q, csenc, false), self.enc_ptr(&mut q, csenc, false), self.enc_ptr(&mut q, csenc, false)) else { break };
+            self.uleb(&mut q);
+            if lp != 0 { out.push(lpstart.wrapping_add(lp)) }
+        }
+    }
+    /// .eh_frame from its section header, or through .eh_frame_hdr's eh_frame_ptr (end: the segment's end)
+    fn eh_frame_range(&self) -> Option<(u64, u64)> {
+        let (shoff, shnum, shent) = (r64(&self.d, 40) as usize, r16(&self.d, 60) as usize, r16(&self.d, 58) as usize);
+        if shoff != 0 && shoff + shnum * shent <= self.d.len() {
+            let shstr = r16(&self.d, 62) as usize;
+            let stro = if shstr < shnum { r64(&self.d, shoff + shstr * shent + 24) as usize } else { 0 };
+            for k in 0..shnum {
+                let o = shoff + k * shent;
+                let mut q = stro + r32(&self.d, o) as usize; let mut nm = String::new(); while q < self.d.len() && self.d[q] != 0 { nm.push(self.d[q] as char); q += 1 }
+                if nm == ".eh_frame" { let a = r64(&self.d, o + 16); return Some((a, a + r64(&self.d, o + 32))) }
+            }
+        }
+        None
     }
     fn file_off(&self, a: u64, n: u64) -> Option<usize> {
         for s in &self.segs { if a >= s.vaddr && a + n <= s.vaddr + s.filesz { return Some((s.off + a - s.vaddr) as usize) } }
@@ -1155,6 +1213,9 @@ fn main() {
         let mut j = k;
         while j > 0 && k - j < 8 { j -= 1; let i = &p.infos[j]; if !i.ok || !matches!(i.ctl, Ctl::Next) { break } if (i.defs >> 8) & 1 == 1 { if i.word & 0x7FFF_FFFF == 0x5280_1B88 { let r = lo + 4 * k as u64 + 4; if p.intext(r) { seeds.insert(r); } } break } }
     }
+    // C++ landing pads (the unwinder branches to them)
+    let pads = p.elf.landing_pads(); let mut n_pads = 0;
+    for &a in &pads { if p.intext(a) && p.info(a).ok && seeds.insert(a) { n_pads += 1 } }
     let mut fde_unreferenced = 0;
     if use_fde { for f in &p.elf.fdes { if p.intext(f.0) && p.info(f.0).ok { if !true_entries.contains(&f.0) { fde_unreferenced += 1 } seeds.insert(f.0); } } }
     p.true_entries = true_entries;
@@ -1297,7 +1358,7 @@ fn main() {
     println!("  \"regmem\": {}, \"file\": \"{}\", \"etype\": {}, \"text_lo\": {}, \"text_hi\": {}, \"entry\": {}, \"brk\": {}, \"phoff\": {}, \"phnum\": {}, \"phent\": {},", opts.regmem, args[1], p.elf.etype, lo, hi, p.elf.entry, brk, p.elf.phoff, p.elf.phnum, p.elf.phent);
     println!("  \"text_words\": {}, \"undecodable_words_linear\": {}, \"reachable_insns\": {}, \"reachable_unsupported\": {}, \"reachable_unsupported_distinct\": {},", total_words, stats.bad_insns, reach_insns, reach_bad.values().sum::<u32>(), reach_bad.len());
     println!("  \"funcs\": {}, \"blocks\": {}, \"max_blocks_in_func\": {}, \"discovery_rounds\": {}, \"seeds_code_taken\": {}, \"seeds_data_taken\": {}, \"direct_call_targets\": {},", stats.funcs, stats.blocks, stats.max_blocks, stats.discovery_rounds, n_code_taken, n_data_taken, calls.len());
-    println!("  \"br_total\": {}, \"br_jump_table\": {}, \"tables_labelset\": {}, \"fdes\": {}, \"fde_unreferenced\": {}, \"halt_after_calls\": {}, \"br_plt\": {}, \"noreturn_funcs\": {}, \"br_tail_or_unknown\": {}, \"br_tablelike_unresolved\": {}, \"tables_bounded\": {}, \"tables_hoisted_base\": {}, \"tables_absolute\": {}, \"funcs_with_br\": {}, \"funcs_with_table\": {}, \"blr_total\": {}, \"funcs_with_blr\": {},", br_total, br_table, n_labelset, p.elf.fdes.len(), fde_unreferenced, p.halt_after.len(), br_plt, stats.noreturn_funcs, br_tail, br_tablelike_unres, tbl_bounded, tbl_hoisted, tbl_abs, stats.funcs_with_br, fn_with_table, blr_total, fn_with_blr);
+    println!("  \"br_total\": {}, \"br_jump_table\": {}, \"tables_labelset\": {}, \"fdes\": {}, \"fde_unreferenced\": {}, \"landing_pads\": {}, \"halt_after_calls\": {}, \"br_plt\": {}, \"noreturn_funcs\": {}, \"br_tail_or_unknown\": {}, \"br_tablelike_unresolved\": {}, \"tables_bounded\": {}, \"tables_hoisted_base\": {}, \"tables_absolute\": {}, \"funcs_with_br\": {}, \"funcs_with_table\": {}, \"blr_total\": {}, \"funcs_with_blr\": {},", br_total, br_table, n_labelset, p.elf.fdes.len(), fde_unreferenced, n_pads, p.halt_after.len(), br_plt, stats.noreturn_funcs, br_tail, br_tablelike_unres, tbl_bounded, tbl_hoisted, tbl_abs, stats.funcs_with_br, fn_with_table, blr_total, fn_with_blr);
     println!("  \"irreducible_funcs\": {}, \"irreducible_repaired\": {}, \"irr_dispatch_blocks\": {}, \"dispatch_funcs\": {}, \"calls\": {}, \"callregs\": {}, \"flush_regs\": {}, \"reload_regs\": {}, \"temp_livein_funcs\": {}, \"temp_livein_true_entries\": {}, \"plt_stubs\": {}, \"noret_rounds\": {}, \"shared_table_funcs\": {},", stats.irreducible + stats.irr_fixed, stats.irr_fixed, stats.irr_dispatch_blocks, stats.dispatch_funcs, stats.calls, stats.callregs, stats.flush_regs, stats.reload_regs, stats.temp_livein_funcs, stats.temp_livein_true, stats.plt_stubs, stats.noret_rounds, stats.shared_tables);
     println!("  \"wasm_bytes\": {}, \"code_bytes\": {}, \"text_bytes\": {}, \"ms_analysis\": {:.1}, \"ms_emit\": {:.1}, \"ms_total\": {:.1}", module.len(), stats.code_bytes, hi - lo, t_analysis.as_secs_f64() * 1e3, (t_emit - t_analysis).as_secs_f64() * 1e3, t_total.as_secs_f64() * 1e3);
     println!("}}");
