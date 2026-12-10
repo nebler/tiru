@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // ------------------------------------------------------------------ ELF
 struct Seg { vaddr: u64, off: u64, filesz: u64, memsz: u64, flags: u32 }
-struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool }
+struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, symnames: HashMap<u64, String>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool }
 fn r16(d: &[u8], o: usize) -> u16 { u16::from_le_bytes(d[o..o + 2].try_into().unwrap()) }
 fn r32(d: &[u8], o: usize) -> u32 { u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) }
 fn r64(d: &[u8], o: usize) -> u64 { u64::from_le_bytes(d[o..o + 8].try_into().unwrap()) }
@@ -22,7 +22,7 @@ impl Elf {
             if ty == 2 { dynamic = Some((r64(&d, o + 16), r64(&d, o + 40))) }
             if ty == 0x6474_e550 { ehhdr = Some(r64(&d, o + 16)) }
         }
-        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some() };
+        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), symnames: HashMap::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some() };
         if let Some((dv, dsz)) = dynamic {
             let mut tags: HashMap<u64, u64> = HashMap::new();
             let mut a = dv;
@@ -86,7 +86,7 @@ impl Elf {
                         let info = e.d[p + 4]; let shndx = r16(&e.d, p + 6); let val = r64(&e.d, p + 8);
                         if (info & 0xF == 2 || info & 0xF == 10) && shndx != 0 { if ty == 2 { e.funcsyms.push(val) } else { e.dynfuncs.push(val) }
                             let mut q = stroff + r32(&e.d, p) as usize; let mut nm = String::new(); while q < e.d.len() && e.d[q] != 0 { nm.push(e.d[q] as char); q += 1 }
-                            if matches!(nm.as_str(), "setjmp" | "_setjmp" | "__setjmp" | "sigsetjmp" | "__sigsetjmp") { e.setjmp_syms.push(val) } }
+                            e.symnames.entry(val).or_insert_with(|| nm.clone()); if matches!(nm.as_str(), "setjmp" | "_setjmp" | "__setjmp" | "sigsetjmp" | "__sigsetjmp") { e.setjmp_syms.push(val) } }
                         p += 24;
                     }
                 }
@@ -240,7 +240,9 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Edge { Blk(usize), Tail(u64), Via(usize, u32) }
 #[derive(Clone, Debug)]
-enum Term { Jump(Edge), Cond(Edge, Edge), Table { reg: u8, lo: u64, slots: Vec<Option<usize>> }, IndTail(u8), Ret(u8), Trap, Halt, Switch(Vec<usize>) }
+enum Term { Jump(Edge), Cond(Edge, Edge), Table { reg: u8, lo: u64, slots: Vec<Option<usize>> }, IndTail(u8), Ret(u8), Trap, Halt, Switch(Vec<usize>), TableJump(u8, Edge) }
+// reg value for a shared dispatch Table that reads the function's jump-target local instead of a guest register
+const JT: u8 = 255;
 #[derive(Clone)]
 struct Block { start: u64, end: u64, term: Term, has_term_insn: bool, succs: Vec<usize> }
 #[derive(Clone)]
@@ -250,7 +252,7 @@ fn edge_tgt(e: &Edge) -> Option<usize> { match e { Edge::Blk(k) => Some(*k), Edg
 fn recompute_succs(f: &mut Func) {
     for b in f.blocks.iter_mut() {
         let mut succs = Vec::new();
-        match &b.term { Term::Jump(e) => { if let Some(k) = edge_tgt(e) { succs.push(k) } } Term::Cond(a, c) => { if let Some(k) = edge_tgt(a) { succs.push(k) } if let Some(k) = edge_tgt(c) { succs.push(k) } }
+        match &b.term { Term::Jump(e) | Term::TableJump(_, e) => { if let Some(k) = edge_tgt(e) { succs.push(k) } } Term::Cond(a, c) => { if let Some(k) = edge_tgt(a) { succs.push(k) } if let Some(k) = edge_tgt(c) { succs.push(k) } }
             Term::Table { slots, .. } => { let mut seen = HashSet::new(); for s in slots.iter().flatten() { if seen.insert(*s) { succs.push(*s) } } }
             Term::Switch(t) => { let mut seen = HashSet::new(); for s in t { if seen.insert(*s) { succs.push(*s) } } } _ => {} }
         b.succs = succs;
@@ -313,7 +315,7 @@ fn fix_irreducible(f: &mut Func) -> u32 {
             let fixe = |e: &mut Edge| { if let Edge::Blk(k) = *e { if let Some(i) = idx_of(k) { *e = Edge::Via(d, i) } } };
             let mut term = f.blocks[bi].term.clone();
             match &mut term {
-                Term::Jump(e) => fixe(e), Term::Cond(a, c) => { fixe(a); fixe(c) }
+                Term::Jump(e) | Term::TableJump(_, e) => fixe(e), Term::Cond(a, c) => { fixe(a); fixe(c) }
                 Term::Table { slots, .. } => { for s in slots.iter_mut() { if let Some(k) = *s { if let Some(i) = idx_of(k) { let t = *tramp.entry(k).or_insert_with(|| { f.blocks.push(Block { start: 0, end: 0, term: Term::Jump(Edge::Via(d, i)), has_term_insn: false, succs: Vec::new() }); f.blocks.len() - 1 }); *s = Some(t) } } } }
                 Term::Switch(ts) => { for s in ts.iter_mut() { if let Some(i) = idx_of(*s) { let k = *s; let t = *tramp.entry(k).or_insert_with(|| { f.blocks.push(Block { start: 0, end: 0, term: Term::Jump(Edge::Via(d, i)), has_term_insn: false, succs: Vec::new() }); f.blocks.len() - 1 }); *s = t } } }
                 _ => {}
@@ -442,7 +444,7 @@ fn discover_once(p: &Prog, seeds: &BTreeSet<u64>, noret: &HashSet<u64>, stats: &
 #[derive(Default)]
 struct Stats {
     discovery_rounds: u32, irr_fixed: u32, irr_dispatch_blocks: u32, noret_rounds: u32, noreturn_funcs: u32, temp_livein_true: u32, plt_stubs: u32, temp_livein_funcs: u32, funcs: u32, blocks: u32, insns: u32, bad_insns: u32, irreducible: u32, dispatch_funcs: u32,
-    calls: u32, callregs: u32, flush_regs: u64, reload_regs: u64, max_blocks: u32, code_bytes: u64, funcs_with_br: u32,
+    shared_tables: u32, calls: u32, callregs: u32, flush_regs: u64, reload_regs: u64, max_blocks: u32, code_bytes: u64, funcs_with_br: u32,
     bad_words: BTreeMap<u32, u32>,
 }
 
@@ -450,7 +452,7 @@ struct FnCtx<'a> {
     p: &'a Prog, f: &'a Func, fidx: &'a HashMap<u64, u32>, em: Em,
     flush: HashMap<u64, u128>, reload: HashMap<u64, u128>, term_flush: Vec<u128>, end_flush: Vec<u128>, live_out: Vec<u128>, entry_load: u128,
     rpo: Vec<usize>, idom: Vec<usize>, kids: Vec<Vec<usize>>, is_merge: Vec<bool>, is_loop: Vec<bool>,
-    stack: Vec<Lab>, dispatch: bool, bb: u32, opts: &'a Opts, catch: Option<u32>, labs: HashMap<usize, u32>,
+    stack: Vec<Lab>, dispatch: bool, bb: u32, opts: &'a Opts, catch: Option<u32>, labs: HashMap<usize, u32>, jt: u32,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Lab { Loop(usize), Blk(usize), Other }
@@ -521,7 +523,8 @@ impl<'a> FnCtx<'a> {
                 let tf = self.term_flush[bi];
                 let mut live = match &b.term {
                     Term::Ret(r) | Term::IndTail(r) => tf | (1 << *r),
-                    Term::Table { reg, .. } => lo | tf | (1 << *reg),
+                    Term::Table { reg, .. } => lo | tf | if *reg == JT { 0 } else { 1 << *reg },
+                    Term::TableJump(reg, _) => lo | (1 << *reg),
                     Term::Jump(Edge::Tail(_)) => tf,
                     Term::Jump(_) => lo,
                     Term::Cond(x, y) => { let inf = self.p.info(b.end - 4); let any_tail = matches!(x, Edge::Tail(_)) || matches!(y, Edge::Tail(_)); lo | inf.uses | if any_tail { tf } else { 0 } }
@@ -700,9 +703,10 @@ impl<'a> FnCtx<'a> {
     }
     fn lab(&mut self, d: usize) -> u32 { if let Some(&l) = self.labs.get(&d) { return l } let l = self.em.new_local(I32); self.labs.insert(d, l); l }
     fn pre_edge(&mut self, e: Edge) { if let Edge::Via(d, i) = e { let l = self.lab(d); self.em.i32c(i as i32); self.em.lset(l) } }
-    fn ind_tail(&mut self, x: usize, r: u8, stats: &mut Stats) {
-        let fl = self.term_flush[x]; self.flush_regs(fl, stats);
-        let l = self.em.local_of(r as usize); self.em.sset_pre(G_PC); self.em.lget(l); self.em.sset_post(G_PC);
+    fn ind_tail(&mut self, x: usize, r: u8, stats: &mut Stats) { let l = self.reg_local(r); self.ind_tail_l(x, l, stats) }
+    fn reg_local(&mut self, r: u8) -> u32 { if r == JT { if self.jt == u32::MAX { self.jt = self.em.new_local(I64) } self.jt } else { self.em.local_of(r as usize) } }
+    fn ind_tail_l(&mut self, x: usize, l: u32, stats: &mut Stats) {
+        let fl = self.term_flush[x]; self.flush_regs(fl, stats); self.em.sset_pre(G_PC); self.em.lget(l); self.em.sset_post(G_PC);
         self.table_index(l);
         if self.opts.tailcalls { self.em.op(0x13); self.em.u(0); self.em.u(0) } else { self.em.op(0x11); self.em.u(0); self.em.u(0); self.em.op(0x0F) }
     }
@@ -728,9 +732,9 @@ impl<'a> FnCtx<'a> {
                 let l = self.em.local_of(r as usize); self.em.sset_pre(G_PC); self.em.lget(l); self.em.sset_post(G_PC); self.em.op(0x0F);
             }
             Term::IndTail(r) => { stats.insns += 1; self.ind_tail(x, r, stats) }
+            Term::TableJump(reg, e) => { stats.insns += 1; let l = self.em.local_of(reg as usize); let j = self.reg_local(JT); self.em.lget(l); self.em.lset(j); self.do_edge(x, e, stats) }
             Term::Table { reg, lo, slots } => {
-                stats.insns += 1;
-                let l = self.em.local_of(reg as usize);
+                let l = self.reg_local(reg);
                 let n = slots.len();
                 let t = self.em.tmp(I64);
                 if self.dispatch {
@@ -765,6 +769,18 @@ impl<'a> FnCtx<'a> {
             Term::Halt => { self.em.op(0x00) }
             Term::Switch(ts) => {
                 let l = self.lab(x);
+                if self.dispatch {
+                    // dispatch form: pick the target, store it in the block-index local and loop back
+                    let m = ts.len();
+                    for _ in 0..m { self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX)); }
+                    self.em.lget(l); self.em.op(0x0E); self.em.u((m - 1) as u64); for j in 0..m { self.em.u(j as u64) }
+                    for j in 0..m {
+                        self.em.op(0x0B); self.stack.pop();
+                        self.em.i32c(ts[j] as i32); let bb = self.bb; self.em.lset(bb);
+                        let d = self.depth_of(Lab::Other).unwrap(); self.em.op(0x0C); self.em.u(d as u64);
+                    }
+                    return;
+                }
                 let depths: Vec<u32> = ts.iter().map(|k| self.br_depth(x, Edge::Blk(*k)).expect("switch target label")).collect();
                 self.em.lget(l); self.em.op(0x0E); self.em.u((depths.len() - 1) as u64); for d in &depths { self.em.u(*d as u64) }
             }
@@ -800,19 +816,57 @@ impl<'a> FnCtx<'a> {
     }
 }
 
-struct Opts { regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
+struct Opts { count_calls: bool, no_share_tables: bool, regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
+
+// Computed-goto interpreters (`goto *tbl[op]` at the end of every handler) give one indirect jump per handler, all
+// through the same table: an all-to-all mesh with one entry per handler, which is irreducible. Route every such site
+// through one shared dispatch block (copy the target into a local, jump to the block, br_table there). The block
+// then dominates every handler and becomes the single loop header.
+fn share_tables(f: &Func) -> Option<Func> {
+    // group Table sites whose target blocks overlap (union-find); a merged dispatch block covers the union of the
+    // address->block maps, which is sound because the br_table selects by the actual target address
+    let sites: Vec<usize> = f.blocks.iter().enumerate().filter(|(_, b)| matches!(b.term, Term::Table { .. })).map(|(k, _)| k).collect();
+    if sites.len() < 2 { return None }
+    let mut parent: Vec<usize> = (0..sites.len()).collect();
+    fn find(p: &mut Vec<usize>, x: usize) -> usize { let mut r = x; while p[r] != r { r = p[r] } let mut y = x; while p[y] != r { let n = p[y]; p[y] = r; y = n } r }
+    let mut owner: HashMap<usize, usize> = HashMap::new();
+    for (i, &s) in sites.iter().enumerate() {
+        let Term::Table { slots, .. } = &f.blocks[s].term else { unreachable!() };
+        for blk in slots.iter().flatten() { match owner.get(blk) { Some(&j) => { let (a, b) = (find(&mut parent, i), find(&mut parent, j)); parent[a] = b } None => { owner.insert(*blk, i); } } }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..sites.len() { let r = find(&mut parent, i); groups.entry(r).or_default().push(sites[i]) }
+    if !groups.values().any(|v| v.len() >= 2) { return None }
+    let mut g = f.clone();
+    for (_, members) in groups.into_iter().filter(|(_, v)| v.len() >= 2) {
+        let mut map: BTreeMap<u64, usize> = BTreeMap::new();
+        for &s in &members { let Term::Table { lo, slots, .. } = &f.blocks[s].term else { unreachable!() }; for (k, b) in slots.iter().enumerate() { if let Some(b) = b { map.insert(lo + 4 * k as u64, *b); } } }
+        let lo = *map.keys().next().unwrap(); let hi = *map.keys().last().unwrap();
+        let mut slots = vec![None; ((hi - lo) / 4 + 1) as usize]; for (a, b) in &map { slots[((a - lo) / 4) as usize] = Some(*b) }
+        let d = g.blocks.len();
+        g.blocks.push(Block { start: 0, end: 0, term: Term::Table { reg: JT, lo, slots }, has_term_insn: false, succs: Vec::new() });
+        for s in members { let Term::Table { reg, .. } = g.blocks[s].term else { unreachable!() }; g.blocks[s].term = Term::TableJump(reg, Edge::Blk(d)) }
+    }
+    recompute_succs(&mut g);
+    Some(g)
+}
 
 fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, stats: &mut Stats) -> Vec<u8> {
+    let mut fixed: Option<Func> = None;
+    if !opts.no_share_tables { if let Some(g) = share_tables(f0) { stats.shared_tables += 1; fixed = Some(g) } }
+    let f0: &Func = fixed.as_ref().unwrap_or(f0);
+    let base = f0.clone();
     let mut fixed: Option<Func> = None;
     if !opts.dispatch && !opts.no_irr_fix {
         // cheap reducibility probe, then repair on a copy
         let mut probe = FnCtx { p, f: f0, fidx, em: Em::new(), flush: HashMap::new(), reload: HashMap::new(), term_flush: Vec::new(), end_flush: Vec::new(), live_out: Vec::new(), entry_load: 0,
-            rpo: Vec::new(), idom: Vec::new(), kids: Vec::new(), is_merge: Vec::new(), is_loop: Vec::new(), stack: Vec::new(), dispatch: false, bb: 0, opts, catch: None, labs: HashMap::new() };
+            rpo: Vec::new(), idom: Vec::new(), kids: Vec::new(), is_merge: Vec::new(), is_loop: Vec::new(), stack: Vec::new(), dispatch: false, bb: 0, opts, catch: None, labs: HashMap::new(), jt: u32::MAX };
         if !probe.structure() { let mut g = f0.clone(); let r = fix_irreducible(&mut g); recompute_succs(&mut g); stats.irr_fixed += 1; stats.irr_dispatch_blocks += r; fixed = Some(g) }
     }
     let f: &Func = fixed.as_ref().unwrap_or(f0);
+    let _ = &base;
     let mut c = FnCtx { p, f, fidx, em: Em::new(), flush: HashMap::new(), reload: HashMap::new(), term_flush: Vec::new(), end_flush: Vec::new(), live_out: Vec::new(), entry_load: 0,
-        rpo: Vec::new(), idom: Vec::new(), kids: Vec::new(), is_merge: Vec::new(), is_loop: Vec::new(), stack: Vec::new(), dispatch: opts.dispatch, bb: 0, opts, catch: None, labs: HashMap::new() };
+        rpo: Vec::new(), idom: Vec::new(), kids: Vec::new(), is_merge: Vec::new(), is_loop: Vec::new(), stack: Vec::new(), dispatch: opts.dispatch, bb: 0, opts, catch: None, labs: HashMap::new(), jt: u32::MAX };
     c.em.fuse = opts.fuse; c.em.regmem = opts.regmem;
     c.dataflow();
     if opts.eager_flush {
@@ -827,6 +881,7 @@ fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
     if !reducible { stats.irreducible += 1; c.dispatch = true; if std::env::var("TIRU_IRR").is_ok() { eprintln!("IRR {:x} blocks={}", f.entry, f.blocks.len()) } }
     if c.dispatch { stats.dispatch_funcs += 1 }
     if p.setjmp_sites.contains(&f.entry) { let l = c.em.new_local(I64); c.em.sget(31); c.em.lset(l); c.catch = Some(l) }
+    if opts.count_calls { c.em.gget(NGLOBAL); c.em.i64c(1); c.em.op(0x7C); c.em.gset(NGLOBAL) }
     let el = c.entry_load; c.reload_regs(el, &mut Stats::default());
     if el & TEMPS != 0 && p.true_entries.contains(&f.entry) { stats.temp_livein_true += 1 }
     if el & TEMPS != 0 { stats.temp_livein_funcs += 1; if std::env::var("TIRU_IRR").is_ok() { eprintln!("TEMPIN {:x} {:x}", f.entry, el & TEMPS) } }
@@ -865,12 +920,12 @@ fn helper_umulh(signed: bool) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--dispatch] [--no-fuse] [--no-tailcalls] [--syms] [--stats-only] [--eager-flush]"); std::process::exit(2) }
-    let mut opts = Opts { regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
+    let mut opts = Opts { count_calls: false, no_share_tables: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
     let mut outp: Option<String> = None;
     let mut k = 2;
     while k < args.len() {
         match args[k].as_str() { "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false,
-            "--syms" => opts.syms = true, "--stats-only" => opts.stats_only = true, "--eager-flush" => opts.eager_flush = true, x => { eprintln!("unknown arg {}", x); std::process::exit(2) } }
+            "--syms" => opts.syms = true, "--stats-only" => opts.stats_only = true, "--eager-flush" => opts.eager_flush = true, "--no-share-tables" => opts.no_share_tables = true, "--count-calls" => opts.count_calls = true, x => { eprintln!("unknown arg {}", x); std::process::exit(2) } }
         k += 1;
     }
     let t0 = std::time::Instant::now();
@@ -895,6 +950,7 @@ fn main() {
         p.infos.push(inf); if incode { total_words += 1 } a += 4;
     }
     resolve_tables(&mut p, &calls);
+    if std::env::var("TIRU_TABLES").is_ok() { let mut v: Vec<_> = p.tables.iter().collect(); v.sort_by_key(|x| *x.0); for (a, t) in v { eprintln!("TABLE site={:x} tbl={:x} esize={} n={} bounded={} abs={} hoisted={} first={:x} last={:x}", a, t.tbl, t.esize, t.targets.len(), t.bounded, t.absolute, t.hoisted, t.targets[0], t.targets[t.targets.len() - 1]) } }
     let use_fde = std::env::var("TIRU_NO_FDE").is_err() && !p.elf.fdes.is_empty();
     if use_fde {
         for k in 0..p.infos.len() {
@@ -915,7 +971,19 @@ fn main() {
             let a = lo + 4 * k as u64;
             let Ctl::JumpReg(r) = p.infos[k].ctl else { continue };
             if !p.infos[k].ok || p.tables.contains_key(&a) { continue }
-            let tl = (1..=3).any(|j| { let w = p.infos[k - j].word; w & 0x3F20_0C00 == 0x3820_0800 && w >> 30 == 3 && (w >> 22) & 3 == 1 && (w >> 26) & 1 == 0 && (w >> 12) & 1 == 1 && (w & 31) as u8 == r });
+            // the register must come from a scaled 8-byte register-offset load: search back through straight-line code
+            // for its nearest definition (clang may move the loaded target through several registers before the br)
+            let is_tload = |w: u32, r: u8| w & 0x3F20_0C00 == 0x3820_0800 && w >> 30 == 3 && (w >> 22) & 3 == 1 && (w >> 26) & 1 == 0 && (w >> 12) & 1 == 1 && (w & 31) as u8 == r;
+            let mut tl = false; let mut rr = r;
+            for j in 1..=24usize {
+                if j > k { break } let pi = &p.infos[k - j]; if !pi.ok || !matches!(pi.ctl, Ctl::Next) { break }
+                if (pi.defs >> rr) & 1 == 1 {
+                    let w = pi.word;
+                    if is_tload(w, rr) { tl = true; break }
+                    if w & 0xFFE0_FFE0 == 0xAA00_03E0 && ((w >> 16) & 31) != 31 { rr = ((w >> 16) & 31) as u8; continue } // mov rr, rm: follow the copy
+                    break;
+                }
+            }
             if !tl { continue }
             let Some((fs, fe)) = p.elf.fde_of(a) else { continue };
             let targets: Vec<u64> = taken.range(fs + 4..fe).copied().filter(|t| !fde_starts.contains(t) && !calls.contains(t)).collect();
@@ -1010,13 +1078,14 @@ fn main() {
         section(&mut module, 4, &e.c);
         let mut e = Em::new(); e.u(1); e.op(1); e.u(4096); e.u(65536);
         section(&mut module, 5, &e.c);
-        let mut e = Em::new(); e.u(NGLOBAL as u64);
+        let mut e = Em::new(); e.u(NGLOBAL as u64 + 1);
         for g in 0..NGLOBAL as usize { let t = if g < NREG { regtype(g) } else { I64 }; e.op(t); e.op(1);
             match t { I32 => e.i32c(0), F64 => { e.op(0x44); e.ops(&0f64.to_le_bytes()) } _ => e.i64c(0) } e.op(0x0B); }
-        section(&mut module, 6, &e.c);
-        let mut e = Em::new(); e.u(3 + NGLOBAL as u64);
+        e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); section(&mut module, 6, &e.c); // extra global: guest call counter (--count-calls)
+        let mut e = Em::new(); e.u(4 + NGLOBAL as u64);
         name(&mut e, "mem"); e.op(2); e.u(0); name(&mut e, "tbl"); e.op(1); e.u(0); name(&mut e, "run"); e.op(0); e.u(4);
         for g in 0..NGLOBAL { name(&mut e, &format!("g{}", g)); e.op(3); e.u(g as u64) }
+        name(&mut e, "calls"); e.op(3); e.u(NGLOBAL as u64);
         section(&mut module, 7, &e.c);
         let mut e = Em::new(); e.u(funcs.len() as u64);
         for (k, f) in funcs.iter().enumerate() { e.op(0); e.i32c(((f.entry - lo) / 4) as i32); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
@@ -1029,6 +1098,8 @@ fn main() {
         e.u(r.c.len() as u64); e.ops(&r.c);
         for b in &bodies { e.u(b.len() as u64); e.ops(b) }
         section(&mut module, 10, &e.c);
+        // name section: guest symbol per function, so V8 profiles and stack traces show C function names
+        { let mut e = Em::new(); name(&mut e, "name"); let mut sub = Em::new(); sub.u(funcs.len() as u64); for (k, f) in funcs.iter().enumerate() { sub.u(fbase as u64 + k as u64); let nm = p.elf.symnames.get(&f.entry).cloned().unwrap_or_else(|| format!("sub_{:x}", f.entry)); name(&mut sub, &nm) } e.op(1); e.u(sub.c.len() as u64); e.ops(&sub.c); section(&mut module, 0, &e.c); }
         if let Some(o) = &outp { std::fs::write(o, &module).expect("write"); }
     }
     let t_total = t0.elapsed();
@@ -1044,7 +1115,7 @@ fn main() {
     println!("  \"text_words\": {}, \"undecodable_words_linear\": {}, \"reachable_insns\": {}, \"reachable_unsupported\": {}, \"reachable_unsupported_distinct\": {},", total_words, stats.bad_insns, reach_insns, reach_bad.values().sum::<u32>(), reach_bad.len());
     println!("  \"funcs\": {}, \"blocks\": {}, \"max_blocks_in_func\": {}, \"discovery_rounds\": {}, \"seeds_code_taken\": {}, \"seeds_data_taken\": {}, \"direct_call_targets\": {},", stats.funcs, stats.blocks, stats.max_blocks, stats.discovery_rounds, n_code_taken, n_data_taken, calls.len());
     println!("  \"br_total\": {}, \"br_jump_table\": {}, \"tables_labelset\": {}, \"fdes\": {}, \"fde_unreferenced\": {}, \"halt_after_calls\": {}, \"br_plt\": {}, \"noreturn_funcs\": {}, \"br_tail_or_unknown\": {}, \"br_tablelike_unresolved\": {}, \"tables_bounded\": {}, \"tables_hoisted_base\": {}, \"tables_absolute\": {}, \"funcs_with_br\": {}, \"funcs_with_table\": {}, \"blr_total\": {}, \"funcs_with_blr\": {},", br_total, br_table, n_labelset, p.elf.fdes.len(), fde_unreferenced, p.halt_after.len(), br_plt, stats.noreturn_funcs, br_tail, br_tablelike_unres, tbl_bounded, tbl_hoisted, tbl_abs, stats.funcs_with_br, fn_with_table, blr_total, fn_with_blr);
-    println!("  \"irreducible_funcs\": {}, \"irreducible_repaired\": {}, \"irr_dispatch_blocks\": {}, \"dispatch_funcs\": {}, \"calls\": {}, \"callregs\": {}, \"flush_regs\": {}, \"reload_regs\": {}, \"temp_livein_funcs\": {}, \"temp_livein_true_entries\": {}, \"plt_stubs\": {}, \"noret_rounds\": {},", stats.irreducible + stats.irr_fixed, stats.irr_fixed, stats.irr_dispatch_blocks, stats.dispatch_funcs, stats.calls, stats.callregs, stats.flush_regs, stats.reload_regs, stats.temp_livein_funcs, stats.temp_livein_true, stats.plt_stubs, stats.noret_rounds);
+    println!("  \"irreducible_funcs\": {}, \"irreducible_repaired\": {}, \"irr_dispatch_blocks\": {}, \"dispatch_funcs\": {}, \"calls\": {}, \"callregs\": {}, \"flush_regs\": {}, \"reload_regs\": {}, \"temp_livein_funcs\": {}, \"temp_livein_true_entries\": {}, \"plt_stubs\": {}, \"noret_rounds\": {}, \"shared_table_funcs\": {},", stats.irreducible + stats.irr_fixed, stats.irr_fixed, stats.irr_dispatch_blocks, stats.dispatch_funcs, stats.calls, stats.callregs, stats.flush_regs, stats.reload_regs, stats.temp_livein_funcs, stats.temp_livein_true, stats.plt_stubs, stats.noret_rounds, stats.shared_tables);
     println!("  \"wasm_bytes\": {}, \"code_bytes\": {}, \"text_bytes\": {}, \"ms_analysis\": {:.1}, \"ms_emit\": {:.1}, \"ms_total\": {:.1}", module.len(), stats.code_bytes, hi - lo, t_analysis.as_secs_f64() * 1e3, (t_emit - t_analysis).as_secs_f64() * 1e3, t_total.as_secs_f64() * 1e3);
     println!("}}");
     if std::env::var("TIRU_BAD").is_ok() {
