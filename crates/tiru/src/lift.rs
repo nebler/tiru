@@ -13,6 +13,10 @@ pub const G_TPIDR: u32 = 101;
 pub const G_FPCR: u32 = 102;
 pub const G_FPSR: u32 = 103;
 pub const NGLOBAL: u32 = 104;
+// position-independent (shared-object / PIE) modules import two more immutable globals after the register file:
+// the load base (added to every pc-relative address) and the table offset of the module's first instruction word
+pub const G_BASE: u32 = NGLOBAL;
+pub const G_TOFF: u32 = NGLOBAL + 1;
 pub const REGBASE: u32 = 0x200;
 pub const FLAGS: u128 = 0xF << 32;
 
@@ -55,6 +59,8 @@ pub struct Em {
     fa: u32, fb: u32, ffa: u32, ffb: u32,
     pub fuse: bool,
     pub regmem: bool,
+    /// position-independent output: pc-relative values are link addresses plus the imported load base
+    pub pic: bool,
     pub marks: Vec<(u64, u32)>,
 }
 
@@ -64,7 +70,7 @@ impl Em {
     pub fn new() -> Em {
         Em { c: Vec::new(), uses: 0, defs: 0, cond_uses: 0, raw_flags: false, konst: None, lmap: [u32::MAX; NREG], ltypes: Vec::new(),
              tmps: Default::default(), tcur: [0; 5], fsrc: FSrc::None, mat: true, future_conds: 0,
-             fa: u32::MAX, fb: u32::MAX, ffa: u32::MAX, ffb: u32::MAX, fuse: true, regmem: false, marks: Vec::new() }
+             fa: u32::MAX, fb: u32::MAX, ffa: u32::MAX, ffb: u32::MAX, fuse: true, regmem: false, pic: false, marks: Vec::new() }
     }
     pub fn mark(&mut self, a: u64) { self.marks.push((a, self.c.len() as u32)) }
     pub fn begin_insn(&mut self) { self.uses = 0; self.defs = 0; self.cond_uses = 0; self.raw_flags = false; self.konst = None; self.tcur = [0; 5]; }
@@ -83,6 +89,10 @@ impl Em {
     pub fn sget(&mut self, g: u32) { if self.regmem { self.i32c((REGBASE + 8 * g) as i32); let f = (g as usize) < NREG && regtype(g as usize) == F64; self.op(if f { 0x2B } else { 0x29 }); self.op(0); self.op(0) } else { self.gget(g) } }
     pub fn sset_pre(&mut self, g: u32) { if self.regmem { self.i32c((REGBASE + 8 * g) as i32) } }
     pub fn sset_post(&mut self, g: u32) { if self.regmem { let f = (g as usize) < NREG && regtype(g as usize) == F64; self.op(if f { 0x39 } else { 0x37 }); self.op(0); self.op(0) } else { self.gset(g) } }
+    /// push the run-time value of link-time address `v` (i64)
+    pub fn addr64(&mut self, v: i64) { self.i64c(v); if self.pic { self.gget(G_BASE); self.op(0x7C) } }
+    /// push the run-time value of link-time address `v`, wrapped to a 32-bit memory address
+    pub fn addr32(&mut self, v: i64) { self.i32c(v as i32); if self.pic { self.gget(G_BASE); self.op(0xA7); self.op(0x6A) } }
     pub fn call(&mut self, f: u32) { self.op(0x10); self.u(f as u64) }
     pub fn simd(&mut self, o: u32) { self.op(0xFD); self.u(o as u64) }
     pub fn new_local(&mut self, t: u8) -> u32 { self.ltypes.push(t); (self.ltypes.len() - 1) as u32 }
@@ -320,7 +330,7 @@ pub fn lift(e: &mut Em, pc: u64, i: u32) -> Result<Ctl, String> {
                 0 | 1 => {
                     let imm = sext((((i >> 5) & 0x7FFFF) << 2) | ((i >> 29) & 3), 21);
                     let v = if sf { ((pc & !0xFFF) as i64).wrapping_add(imm << 12) } else { (pc as i64).wrapping_add(imm) };
-                    e.i64c(v); e.setx(rd); e.konst = Some((rd as u8, v as u64));
+                    e.addr64(v); e.setx(rd); e.konst = Some((rd as u8, v as u64));
                 }
                 2 => {
                     let sub = (i >> 30) & 1 == 1; let s = (i >> 29) & 1 == 1;
@@ -454,7 +464,7 @@ fn loadstore(e: &mut Em, pc: u64, i: u32) -> Result<(), String> {
     }
     if i & 0x3B00_0000 == 0x1800_0000 {
         let a = (pc as i64).wrapping_add(sext((i >> 5) & 0x7FFFF, 19) << 2);
-        e.i32c(a as i32); e.lset(ta);
+        e.addr32(a); e.lset(ta);
         if v { if size > 2 { return bad() } e.load_v(size + 2, ta, 0, rt); }
         else { match size { 0 => { e.lget(ta); e.load_x(2, false, true); e.setx(rt) } 1 => { e.lget(ta); e.load_x(3, false, true); e.setx(rt) } 2 => { e.lget(ta); e.load_x(2, true, true); e.setx(rt) } _ => {} } }
         return Ok(());

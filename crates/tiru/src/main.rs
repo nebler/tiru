@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // ------------------------------------------------------------------ ELF
 struct Seg { vaddr: u64, off: u64, filesz: u64, memsz: u64, flags: u32 }
-struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, symnames: HashMap<u64, String>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool, irel: Vec<u64> }
+struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, symnames: HashMap<u64, String>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool, interp: bool, irel: Vec<u64> }
 fn r16(d: &[u8], o: usize) -> u16 { u16::from_le_bytes(d[o..o + 2].try_into().unwrap()) }
 fn r32(d: &[u8], o: usize) -> u32 { u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) }
 fn r64(d: &[u8], o: usize) -> u64 { u64::from_le_bytes(d[o..o + 8].try_into().unwrap()) }
@@ -18,15 +18,16 @@ impl Elf {
         if d.len() < 64 || &d[0..4] != b"\x7fELF" || d[4] != 2 || r16(&d, 18) != 183 { return Err("not an aarch64 ELF64".into()) }
         let etype = r16(&d, 16); let entry = r64(&d, 24); let phoff = r64(&d, 32); let shoff = r64(&d, 40) as usize;
         let phent = r16(&d, 54); let phnum = r16(&d, 56); let shent = r16(&d, 58) as usize; let shnum = r16(&d, 60) as usize;
-        let mut segs = Vec::new(); let mut dynamic = None; let mut ehhdr = None;
+        let mut segs = Vec::new(); let mut dynamic = None; let mut ehhdr = None; let mut interp = false;
         for k in 0..phnum as usize {
             let o = phoff as usize + k * phent as usize;
             let ty = r32(&d, o);
             if ty == 1 { segs.push(Seg { flags: r32(&d, o + 4), off: r64(&d, o + 8), vaddr: r64(&d, o + 16), filesz: r64(&d, o + 32), memsz: r64(&d, o + 40) }) }
             if ty == 2 { dynamic = Some((r64(&d, o + 16), r64(&d, o + 40))) }
             if ty == 0x6474_e550 { ehhdr = Some(r64(&d, o + 16)) }
+            if ty == 3 { interp = true }
         }
-        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), symnames: HashMap::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some(), irel: Vec::new() };
+        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), symnames: HashMap::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some(), interp, irel: Vec::new() };
         if let Some((dv, dsz)) = dynamic {
             let mut tags: HashMap<u64, u64> = HashMap::new();
             let mut a = dv;
@@ -203,9 +204,39 @@ fn nearest_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> O
             if w & 0xFFC0_0000 == 0x9100_0000 && ((w >> 5) & 31) as usize == reg && a >= p.lo + 4 {
                 let prev = p.info(a - 4);
                 if let Some((r, v)) = prev.konst { if r as usize == reg && prev.word >> 31 == 1 { return Some(v + ((w >> 10) & 0xFFF) as u64) } }
+                // adrp and its add scheduled apart: look further back for the page (adrp only)
+                if let Some(pa) = nearest_adrp(p, a, reg, calls) { return Some(pa + ((w >> 10) & 0xFFF) as u64) }
             }
             return None;
         }
+    }
+    None
+}
+
+// a constant spilled to a stack slot: the nearest `str xS, [sp, #off]` before `from`, and xS's constant there
+// (GCC keeps jump-table bases in the frame across a switch inside a loop)
+fn slot_const(p: &Prog, from: u64, off: u32, calls: &HashSet<u64>) -> Option<u64> {
+    let mut a = from;
+    for _ in 0..512 {
+        if a <= p.lo || calls.contains(&a) { return None }
+        a -= 4;
+        let inf = p.info(a);
+        if !inf.ok || matches!(inf.ctl, Ctl::Jump(_) | Ctl::JumpReg(_) | Ctl::Ret(_) | Ctl::Trap) { return None }
+        let w = inf.word;
+        if w & 0xFFC0_03E0 == 0xF900_03E0 && (w >> 10) & 0xFFF == off { let r = (w & 31) as usize; return if r == 31 { None } else { nearest_const_def(p, a, r, calls) } }
+        if (inf.defs >> 31) & 1 == 1 { return None }
+    }
+    None
+}
+
+fn nearest_adrp(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Option<u64> {
+    let mut a = from;
+    for _ in 0..64 {
+        if a <= p.lo || calls.contains(&a) { return None }
+        a -= 4;
+        let inf = p.info(a);
+        if !inf.ok { return None }
+        if (inf.defs >> reg) & 1 == 1 { return match inf.konst { Some((r, v)) if r as usize == reg && inf.word >> 31 == 1 => Some(v), _ => None } }
     }
     None
 }
@@ -233,6 +264,7 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
             if w & 0x7F80_001F == 0x7100_001F { last_cmp = Some((k, ((w >> 10) & 0xFFF) as u64)); continue }
             if w & 0xFF00_0010 == 0x5400_0000 { if let Some((ck, imm)) = last_cmp { if k - ck <= 4 { match w & 15 { 8 => bound = Some(imm + 1), 2 => bound = Some(imm), _ => {} } } } continue }
             if let Some((r, v)) = inf.konst { st[r as usize] = Sym::Const(v, a); continue }
+            if w & 0xFFC0_03E0 == 0xF940_03E0 && rd != 31 { st[rd] = match slot_const(p, a, (w >> 10) & 0xFFF, calls) { Some(c) => Sym::Const(c, 0), None => Sym::Unk }; continue }
             if w & 0xFFC0_0000 == 0x9100_0000 && rd != 31 {
                 let imm = ((w >> 10) & 0xFFF) as u64;
                 st[rd] = match st[rn] { Sym::Const(c, ai) => Sym::Const(c + imm, ai),
@@ -670,8 +702,8 @@ impl FnCtx<'_> {
         for r in 0..NREG { if (set >> r) & 1 == 1 { let l = self.em.local_of(r); self.em.sget(r as u32); self.em.lset(l); stats.reload_regs += 1 } }
     }
     fn pc_check(&mut self, ret: u64) {
-        let catch = self.catch; let lo = self.p.lo; let tc = self.opts.tailcalls;
-        let e = &mut self.em; e.sget(G_PC); e.i64c(ret as i64); e.op(0x52); e.op(0x04); e.op(0x40);
+        let catch = self.catch; let lo = self.tlo(); let tc = self.opts.tailcalls;
+        let e = &mut self.em; e.sget(G_PC); e.addr64(ret as i64); e.op(0x52); e.op(0x04); e.op(0x40);
         if let Some(sp0) = catch {
             // this activation called setjmp: a longjmp that restores our stack pointer re-enters at the saved pc
             e.sget(31); e.lget(sp0); e.op(0x51); e.op(0x04); e.op(0x40);
@@ -681,7 +713,9 @@ impl FnCtx<'_> {
         }
         e.op(0x0F); e.op(0x0B);
     }
-    fn table_index(&mut self, l: u32) { let e = &mut self.em; e.lget(l); e.i64c(self.p.lo as i64); e.op(0x7D); e.i64c(2); e.op(0x88); e.op(0xA7); }
+    /// guest address that table slot 0 stands for: the module's text start, or the shared code arena (PIC)
+    fn tlo(&self) -> u64 { if self.opts.pic { TBASE } else { self.p.lo } }
+    fn table_index(&mut self, l: u32) { let lo = self.tlo(); let e = &mut self.em; e.lget(l); e.i64c(lo as i64); e.op(0x7D); e.i64c(2); e.op(0x88); e.op(0xA7); }
 
     fn emit_body(&mut self, bi: usize, stats: &mut Stats) {
         let b = &self.f.blocks[bi]; let (s, e) = self.body_range(b);
@@ -709,16 +743,16 @@ impl FnCtx<'_> {
             match inf.ctl {
                 Ctl::Call(t) => {
                     stats.calls += 1;
-                    self.em.i64c((a + 4) as i64); self.em.rset(30);
+                    self.em.addr64((a + 4) as i64); self.em.rset(30);
                     let fl = self.flush[&a]; self.flush_regs(fl, stats);
-                    match self.fidx.get(&t) { Some(&fi) => self.em.call(fi), None => { self.em.i64c(t as i64); self.em.call(F_TRAP) } }
+                    match self.fidx.get(&t) { Some(&fi) => self.em.call(fi), None => { self.em.addr64(t as i64); self.em.call(F_TRAP) } }
                     self.pc_check(a + 4);
                     let rl = self.reload[&a]; self.reload_regs(rl, stats); self.em.fsrc = FSrc::None;
                 }
                 Ctl::CallReg(r) => {
                     stats.callregs += 1;
                     let t = self.em.tmp(I64); let l = self.em.local_of(r as usize); self.em.lget(l); self.em.lset(t);
-                    self.em.i64c((a + 4) as i64); self.em.rset(30);
+                    self.em.addr64((a + 4) as i64); self.em.rset(30);
                     let fl = self.flush[&a]; self.flush_regs(fl, stats);
                     self.table_index(t); self.em.op(0x11); self.em.u(0); self.em.u(0);
                     self.pc_check(a + 4);
@@ -726,7 +760,7 @@ impl FnCtx<'_> {
                 }
                 Ctl::Svc => {
                     let fl = self.flush[&a]; self.flush_regs(fl, stats);
-                    self.em.sset_pre(G_PC); self.em.i64c((a + 4) as i64); self.em.sset_post(G_PC); self.em.sset_pre(0);
+                    self.em.sset_pre(G_PC); self.em.addr64((a + 4) as i64); self.em.sset_post(G_PC); self.em.sset_pre(0);
                     for r in [8usize, 0, 1, 2, 3, 4, 5] { let l = self.em.local_of(r); self.em.lget(l) }
                     self.em.call(F_SYS); self.em.sset_post(0);
                     self.pc_check(a + 4);
@@ -755,7 +789,7 @@ impl FnCtx<'_> {
         match self.fidx.get(&t) {
             Some(&fi) if self.opts.tailcalls => { self.em.op(0x12); self.em.u(fi as u64) }
             Some(&fi) => { self.em.call(fi); self.em.op(0x0F) }
-            None => { self.em.sset_pre(G_PC); self.em.i64c(t as i64); self.em.sset_post(G_PC); self.em.op(0x0F) }
+            None => { self.em.sset_pre(G_PC); self.em.addr64(t as i64); self.em.sset_post(G_PC); self.em.op(0x0F) }
         }
     }
     fn do_edge(&mut self, x: usize, e: Edge, stats: &mut Stats) {
@@ -812,7 +846,7 @@ impl FnCtx<'_> {
                     let m = distinct.len();
                     for _ in 0..=m { self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX)); }
                     let e = &mut self.em;
-                    e.lget(l); e.i64c(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
+                    e.lget(l); e.addr64(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
                     e.op(0x0E); e.u(n as u64);
                     for s in &slots { let d = match s { Some(k) => distinct.iter().position(|q| q == k).unwrap(), None => m }; e.u(d as u64) }
                     e.u(m as u64);
@@ -826,7 +860,7 @@ impl FnCtx<'_> {
                     self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX));
                     let depths: Vec<u32> = slots.iter().map(|s| match s { Some(k) => self.br_depth(x, Edge::Blk(*k)).expect("table target label"), None => 0 }).collect();
                     let e = &mut self.em;
-                    e.lget(l); e.i64c(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
+                    e.lget(l); e.addr64(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
                     e.op(0x0E); e.u(n as u64);
                     for d in &depths { e.u(*d as u64) }
                     e.u(0);
@@ -834,7 +868,7 @@ impl FnCtx<'_> {
                 }
                 self.ind_tail(x, reg, stats);
             }
-            Term::Trap => { self.em.i64c(last as i64); self.em.call(F_TRAP); self.em.op(0x00) }
+            Term::Trap => { self.em.addr64(last as i64); self.em.call(F_TRAP); self.em.op(0x00) }
             Term::Halt => { self.em.op(0x00) }
             Term::Switch(ts) => {
                 let l = self.lab(x);
@@ -886,7 +920,13 @@ impl FnCtx<'_> {
 }
 
 
-struct Opts { fntrace: bool, count_calls: bool, no_share_tables: bool, regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
+/// PIC modules: table slot k stands for guest address TBASE + 4k (one table shared by every loaded module; the host
+/// places position-independent files in a code arena starting here)
+const TBASE: u64 = 0x0010_0000;
+/// index of the --count-calls counter global (after the imported globals in PIC modules)
+fn g_calls(o: &Opts) -> u32 { if o.pic { NGLOBAL + 2 } else { NGLOBAL } }
+
+struct Opts { pic: bool, fntrace: bool, count_calls: bool, no_share_tables: bool, regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
 
 // Computed-goto interpreters (`goto *tbl[op]` at the end of every handler) give one indirect jump per handler, all
 // through the same table: an all-to-all mesh with one entry per handler, which is irreducible. Route every such site
@@ -937,7 +977,7 @@ fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
     let _ = &base;
     let mut c = FnCtx { p, f, fidx, em: Em::new(), flush: HashMap::new(), reload: HashMap::new(), term_flush: Vec::new(), end_flush: Vec::new(), live_out: Vec::new(), entry_load: 0,
         rpo: Vec::new(), idom: Vec::new(), kids: Vec::new(), is_merge: Vec::new(), is_loop: Vec::new(), stack: Vec::new(), dispatch: opts.dispatch, bb: 0, opts, catch: None, labs: HashMap::new(), jt: u32::MAX };
-    c.em.fuse = opts.fuse; c.em.regmem = opts.regmem;
+    c.em.fuse = opts.fuse; c.em.regmem = opts.regmem; c.em.pic = opts.pic;
     c.dataflow();
     if opts.eager_flush {
         // ablation: flush and reload every register the function touches at every call
@@ -959,7 +999,7 @@ fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
         e.lget(t); e.i32c(4); e.op(0x74); e.i32c(0x1008); e.op(0x6A); e.sget(30); e.op(0x37); e.op(3); e.op(0);
         e.i32c(0xFF8); e.lget(t); e.i32c(1); e.op(0x6A); e.i32c(0x1FFF); e.op(0x71); e.op(0x36); e.op(2); e.op(0);
     }
-    if opts.count_calls { c.em.gget(NGLOBAL); c.em.i64c(1); c.em.op(0x7C); c.em.gset(NGLOBAL) }
+    if opts.count_calls { let g = g_calls(opts); c.em.gget(g); c.em.i64c(1); c.em.op(0x7C); c.em.gset(g) }
     let el = c.entry_load; c.reload_regs(el, &mut Stats::default());
     if el & TEMPS != 0 && p.true_entries.contains(&f.entry) { stats.temp_livein_true += 1 }
     if el & TEMPS != 0 { stats.temp_livein_funcs += 1; if std::env::var("TIRU_IRR").is_ok() { eprintln!("TEMPIN {:x} {:x}", f.entry, el & TEMPS) } }
@@ -1001,16 +1041,19 @@ fn helper_umulh(signed: bool) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--map map.json] [--no-names] [--stats-only] [--syms] [--count-calls] [--fntrace]\n       ablations: [--trust-abi] [--lazy-flush] [--eager-flush] [--dispatch] [--no-irr-fix] [--no-share-tables] [--no-fuse] [--no-tailcalls] [--regmem]\n       prints translation statistics as JSON on stdout (the host needs its entry and brk)"); std::process::exit(2) }
-    let mut opts = Opts { fntrace: false, count_calls: false, no_share_tables: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
-    let mut outp: Option<String> = None; let mut mapp: Option<String> = None; let mut names = true;
+    let mut opts = Opts { pic: false, fntrace: false, count_calls: false, no_share_tables: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
+    let mut outp: Option<String> = None; let mut mapp: Option<String> = None; let mut names = true; let mut no_pic = false;
     let mut k = 2;
     while k < args.len() {
-        match args[k].as_str() { "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--map" => { mapp = Some(args[k + 1].clone()); k += 1 } "--names" => names = true, "--no-names" => names = false, "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false,
+        match args[k].as_str() { "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--map" => { mapp = Some(args[k + 1].clone()); k += 1 } "--names" => names = true, "--no-pic" => no_pic = true, "--no-names" => names = false, "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false,
             "--syms" => opts.syms = true, "--fntrace" => opts.fntrace = true, "--stats-only" => opts.stats_only = true, "--eager-flush" => opts.eager_flush = true, "--no-share-tables" => opts.no_share_tables = true, "--count-calls" => opts.count_calls = true, x => { eprintln!("unknown arg {}", x); std::process::exit(2) } }
         k += 1;
     }
     let t0 = std::time::Instant::now();
     let elf = Elf::parse(std::fs::read(&args[1]).expect("read")).expect("parse");
+    // position-independent files (shared objects, PIEs) and dynamically linked executables are loaded by the guest's
+    // own dynamic linker at a base chosen at run time: translate them in PIC mode
+    if !no_pic && (elf.etype == 3 || elf.interp) { opts.pic = true }
     let lo = elf.segs.iter().filter(|s| s.flags & 1 != 0).map(|s| s.vaddr).min().expect("no exec segment");
     let hi = elf.segs.iter().filter(|s| s.flags & 1 != 0).map(|s| s.vaddr + s.filesz).max().unwrap();
     let lo = lo & !3; let hi = (hi + 3) & !3;
@@ -1054,7 +1097,9 @@ fn main() {
             if !p.infos[k].ok || p.tables.contains_key(&a) { continue }
             // the register must come from a scaled 8-byte register-offset load: search back through straight-line code
             // for its nearest definition (clang may move the loaded target through several registers before the br)
-            let is_tload = |w: u32, r: u8| w & 0x3F20_0C00 == 0x3820_0800 && w >> 30 == 3 && (w >> 22) & 3 == 1 && (w >> 26) & 1 == 0 && (w >> 12) & 1 == 1 && (w & 31) as u8 == r;
+            // (or a plain 8-byte load: direct-threaded interpreters such as oniguruma's keep label addresses in their
+            // compiled program and jump through `ldr x0, [xN]`)
+            let is_tload = |w: u32, r: u8| (w & 0x3F20_0C00 == 0x3820_0800 && w >> 30 == 3 && (w >> 22) & 3 == 1 && (w >> 26) & 1 == 0 && (w >> 12) & 1 == 1 && (w & 31) as u8 == r) || (w & 0xFFC0_0000 == 0xF940_0000 && (w & 31) as u8 == r);
             let mut tl = false; let mut rr = r;
             for j in 1..=24usize {
                 if j > k { break } let pi = &p.infos[k - j]; if !pi.ok || !matches!(pi.ctl, Ctl::Next) { break }
@@ -1152,31 +1197,56 @@ fn main() {
         e.op(0x60); e.u(1); e.op(I64); e.u(0);
         e.op(0x60); e.u(2); e.op(I64); e.op(I64); e.u(1); e.op(I64);
         section(&mut module, 1, &e.c);
-        let mut e = Em::new(); e.u(2); name(&mut e, "env"); name(&mut e, "sys"); e.op(0); e.u(1); name(&mut e, "env"); name(&mut e, "trap"); e.op(0); e.u(2);
-        section(&mut module, 2, &e.c);
+        let gtype = |g: u32| if (g as usize) < NREG { regtype(g as usize) } else { I64 };
+        if !opts.pic {
+            let mut e = Em::new(); e.u(2); name(&mut e, "env"); name(&mut e, "sys"); e.op(0); e.u(1); name(&mut e, "env"); name(&mut e, "trap"); e.op(0); e.u(2);
+            section(&mut module, 2, &e.c);
+        } else {
+            // PIC: memory, the indirect-call table and the guest register file are shared by every module of the
+            // process, so they are imports; `base` and `toff` say where the loader placed this file
+            let mut e = Em::new(); e.u(2 + 2 + NGLOBAL as u64 + 2);
+            name(&mut e, "env"); name(&mut e, "sys"); e.op(0); e.u(1); name(&mut e, "env"); name(&mut e, "trap"); e.op(0); e.u(2);
+            name(&mut e, "env"); name(&mut e, "mem"); e.op(2); e.op(0); e.u(0);
+            name(&mut e, "env"); name(&mut e, "tbl"); e.op(1); e.op(0x70); e.op(0); e.u(0);
+            for g in 0..NGLOBAL { name(&mut e, "env"); name(&mut e, &format!("g{}", g)); e.op(3); e.op(gtype(g)); e.op(1) }
+            name(&mut e, "env"); name(&mut e, "base"); e.op(3); e.op(I64); e.op(0);
+            name(&mut e, "env"); name(&mut e, "toff"); e.op(3); e.op(I32); e.op(0);
+            section(&mut module, 2, &e.c);
+        }
         let mut e = Em::new(); e.u(3 + funcs.len() as u64); e.u(3); e.u(3); e.u(0); for _ in 0..funcs.len() { e.u(0) }
         section(&mut module, 3, &e.c);
-        let mut e = Em::new(); e.u(1); e.op(0x70); e.op(0); e.u(ntab);
-        section(&mut module, 4, &e.c);
-        let mut e = Em::new(); e.u(1); e.op(1); e.u(4096); e.u(65536);
-        section(&mut module, 5, &e.c);
-        let mut e = Em::new(); e.u(NGLOBAL as u64 + 1);
-        for g in 0..NGLOBAL as usize { let t = if g < NREG { regtype(g) } else { I64 }; e.op(t); e.op(1);
-            match t { I32 => e.i32c(0), F64 => { e.op(0x44); e.ops(&0f64.to_le_bytes()) } _ => e.i64c(0) } e.op(0x0B); }
-        e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); section(&mut module, 6, &e.c); // extra global: guest call counter (--count-calls)
-        let mut e = Em::new(); e.u(4 + NGLOBAL as u64);
-        name(&mut e, "mem"); e.op(2); e.u(0); name(&mut e, "tbl"); e.op(1); e.u(0); name(&mut e, "run"); e.op(0); e.u(4);
-        for g in 0..NGLOBAL { name(&mut e, &format!("g{}", g)); e.op(3); e.u(g as u64) }
-        name(&mut e, "calls"); e.op(3); e.u(NGLOBAL as u64);
-        section(&mut module, 7, &e.c);
-        let mut e = Em::new(); e.u(funcs.len() as u64);
-        for (k, f) in funcs.iter().enumerate() { e.op(0); e.i32c(((f.entry - lo) / 4) as i32); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
-        section(&mut module, 9, &e.c);
+        if !opts.pic {
+            let mut e = Em::new(); e.u(1); e.op(0x70); e.op(0); e.u(ntab);
+            section(&mut module, 4, &e.c);
+            let mut e = Em::new(); e.u(1); e.op(1); e.u(4096); e.u(65536);
+            section(&mut module, 5, &e.c);
+            let mut e = Em::new(); e.u(NGLOBAL as u64 + 1);
+            for g in 0..NGLOBAL { let t = gtype(g); e.op(t); e.op(1);
+                match t { I32 => e.i32c(0), F64 => { e.op(0x44); e.ops(&0f64.to_le_bytes()) } _ => e.i64c(0) } e.op(0x0B); }
+            e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); section(&mut module, 6, &e.c); // extra global: guest call counter (--count-calls)
+            let mut e = Em::new(); e.u(4 + NGLOBAL as u64);
+            name(&mut e, "mem"); e.op(2); e.u(0); name(&mut e, "tbl"); e.op(1); e.u(0); name(&mut e, "run"); e.op(0); e.u(4);
+            for g in 0..NGLOBAL { name(&mut e, &format!("g{}", g)); e.op(3); e.u(g as u64) }
+            name(&mut e, "calls"); e.op(3); e.u(NGLOBAL as u64);
+            section(&mut module, 7, &e.c);
+            let mut e = Em::new(); e.u(funcs.len() as u64);
+            for (k, f) in funcs.iter().enumerate() { e.op(0); e.i32c(((f.entry - lo) / 4) as i32); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
+            section(&mut module, 9, &e.c);
+        } else {
+            let mut e = Em::new(); e.u(1); e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); section(&mut module, 6, &e.c);
+            let mut e = Em::new(); e.u(2);
+            name(&mut e, "run"); e.op(0); e.u(4); name(&mut e, "calls"); e.op(3); e.u(g_calls(&opts) as u64);
+            section(&mut module, 7, &e.c);
+            // one active segment per function at toff + entry/4 (extended constant expression)
+            let mut e = Em::new(); e.u(funcs.len() as u64);
+            for (k, f) in funcs.iter().enumerate() { e.op(0); e.gget(G_TOFF); e.i32c((f.entry / 4) as i32); e.op(0x6A); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
+            section(&mut module, 9, &e.c);
+        }
         // code
         let mut e = Em::new(); e.u(3 + funcs.len() as u64);
         for b in [helper_umulh(false), helper_umulh(true)] { e.u(b.len() as u64); e.ops(&b) }
         let mut r = Em::new(); r.u(0);
-        r.regmem = opts.regmem; r.op(0x03); r.op(0x40); r.sget(G_PC); r.i64c(lo as i64); r.op(0x7D); r.i64c(2); r.op(0x88); r.op(0xA7); r.op(0x11); r.u(0); r.u(0); r.op(0x0C); r.u(0); r.op(0x0B); r.op(0x0B);
+        r.regmem = opts.regmem; r.op(0x03); r.op(0x40); r.sget(G_PC); r.i64c(if opts.pic { TBASE } else { lo } as i64); r.op(0x7D); r.i64c(2); r.op(0x88); r.op(0xA7); r.op(0x11); r.u(0); r.u(0); r.op(0x0C); r.u(0); r.op(0x0B); r.op(0x0B);
         e.u(r.c.len() as u64); e.ops(&r.c);
         let mut body_at: Vec<usize> = Vec::new(); // offset of each guest function body inside the code section payload
         for b in &bodies { e.u(b.len() as u64); body_at.push(e.c.len()); e.ops(b) }
@@ -1217,6 +1287,7 @@ fn main() {
     for f in &funcs { for b in &f.blocks { let mut a = b.start; while a < b.end { reach_insns += 1; let i = p.info(a); if !i.ok { *reach_bad.entry(i.word).or_insert(0) += 1 } a += 4 } } }
     let brk = p.elf.segs.iter().map(|s| s.vaddr + s.memsz).max().unwrap();
     println!("{{");
+    println!("  \"pic\": {}, \"tbase\": {}, \"interp\": {},", opts.pic, TBASE, p.elf.interp);
     println!("  \"regmem\": {}, \"file\": \"{}\", \"etype\": {}, \"text_lo\": {}, \"text_hi\": {}, \"entry\": {}, \"brk\": {}, \"phoff\": {}, \"phnum\": {}, \"phent\": {},", opts.regmem, args[1], p.elf.etype, lo, hi, p.elf.entry, brk, p.elf.phoff, p.elf.phnum, p.elf.phent);
     println!("  \"text_words\": {}, \"undecodable_words_linear\": {}, \"reachable_insns\": {}, \"reachable_unsupported\": {}, \"reachable_unsupported_distinct\": {},", total_words, stats.bad_insns, reach_insns, reach_bad.values().sum::<u32>(), reach_bad.len());
     println!("  \"funcs\": {}, \"blocks\": {}, \"max_blocks_in_func\": {}, \"discovery_rounds\": {}, \"seeds_code_taken\": {}, \"seeds_data_taken\": {}, \"direct_call_targets\": {},", stats.funcs, stats.blocks, stats.max_blocks, stats.discovery_rounds, n_code_taken, n_data_taken, calls.len());
