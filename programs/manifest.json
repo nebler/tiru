@@ -1,0 +1,11 @@
+{
+  "comment": "sha256 of the guest ELFs used in round 6, against which the expected outputs in tests/ were recorded. Rebuilt binaries may differ (debug-info paths); outputs must not.",
+  "guests": {
+    "lua": { "round6": "a01984c13c65006fc433c9505967a8d5a85dd79c18b5abfc7175ac07a53f882b", "note": "Lua 5.4.7, zig cc 0.16 -O2 -DLUA_USE_POSIX, static musl" },
+    "sqlite3": { "round6": "cae64c6df6926689432b39cb6293e43924237bb9d67b17a3700a768232df6696", "note": "sqlite 3.54.1 shell, zig cc -O2 THREADSAFE=0, static musl" },
+    "jq": { "round6": "6bc62f25981328edd3cfcfe6fe51b073f2d7e7710d7ef7fcdac28d4e384fc3d4", "note": "official jq-linux-arm64 1.8.1 release (static glibc, stripped)" },
+    "qjs": { "round6": "d01ff56ecd696e8a01d9e92655f9a8b5d2c63452502ca76bc9de63000d5c1887", "note": "Bellard QuickJS 2025-04-26, zig cc -O2, static musl" },
+    "ngqjs": { "round6": "6743d0965dce4574d0c8d190a4b0ef67086db85d95b561d93b4b0701ac393426", "note": "quickjs-ng 0.10.1, zig cc -O2, static musl" },
+    "neontest": { "round6": "", "note": "tests/neon, Rust 1.85 aarch64-unknown-linux-musl; extended in round 7, so always rebuilt" }
+  }
+}

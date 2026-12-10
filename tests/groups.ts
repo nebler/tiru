@@ -1,0 +1,131 @@
+// Test groups of the differential suite. Each group runs translated guests in-process (one compiled module,
+// a fresh instance per guest process) and compares against recorded reference outputs.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { loadProgram, runNode, type Program } from "../host/node.ts";
+import { DEFAULT_ENV, T, jqDiffCases, jqTestFiles, outDir, programsBin, quickjsCases, workDir, type Run } from "./cases.ts";
+
+export interface Failure { name: string; msg: string }
+export interface GroupResult { group: string; passed: number; total: number; failures: Failure[]; notes: string[]; cpuMs: number }
+
+const md5 = (b: Uint8Array) => crypto.createHash("md5").update(b).digest("hex");
+const sha256 = (b: Uint8Array) => crypto.createHash("sha256").update(b).digest("hex");
+const progs = new Map<string, Program>();
+function prog(name: string): Program {
+  if (!progs.has(name)) progs.set(name, loadProgram(path.join(outDir, `${name}.wasm`), path.join(outDir, `${name}.json`), path.join(programsBin, `${name}.guest`)));
+  return progs.get(name)!;
+}
+function run(name: string, r: Run) {
+  return runNode(prog(name), {
+    argv: [r.argv0 ?? name, ...r.args], cwd: r.cwd, env: r.env ?? DEFAULT_ENV, tty: r.tty,
+    stdin: r.stdinFile ? { path: r.stdinFile } : { bytes: new Uint8Array(0) },
+  });
+}
+/** where two outputs first differ, for the failure message */
+function firstDiff(got: string, want: string): string {
+  let i = 0; while (i < got.length && i < want.length && got[i] === want[i]) i++;
+  const line = want.slice(0, i).split("\n").length;
+  return `differs at byte ${i} (line ${line}): got ${JSON.stringify(got.slice(Math.max(0, i - 30), i + 60))}, want ${JSON.stringify(want.slice(Math.max(0, i - 30), i + 60))}`;
+}
+type Expect = string | { sha256: string; bytes: number };
+function same(got: Buffer, want: Expect): string | null {
+  if (typeof want === "string") { const g = got.toString(); return g === want ? null : firstDiff(g, want); }
+  return sha256(got) === want.sha256 ? null : `sha256 differs (got ${got.length} bytes, want ${want.bytes})`;
+}
+
+class Group {
+  r: GroupResult;
+  constructor(group: string) { this.r = { group, passed: 0, total: 0, failures: [], notes: [], cpuMs: 0 }; }
+  check(name: string, err: string | null) { this.r.total++; if (err) this.r.failures.push({ name, msg: err }); else this.r.passed++; }
+}
+
+const groups: Record<string, (g: Group) => void> = {
+  lua(g) {
+    const r = run("lua", { args: ["t1.lua"], cwd: T("lua") });
+    const want = fs.readFileSync(T("lua", "t1.expected"), "utf8"), got = r.stdout.toString();
+    // the one heap pointer the script prints depends on the exact build; round 5 masked it too
+    const mask = (s: string) => s.replace(/table: 0x[0-9a-f]+/g, "table: 0x?");
+    if (got !== want && mask(got) === mask(want)) g.r.notes.push("t1.lua: identical after masking the printed heap pointer (different Lua build)");
+    g.check("t1.lua", r.code !== 0 ? `exit ${r.code}: ${r.stderr}` : r.stderr.length ? `stderr: ${r.stderr}` : mask(got) === mask(want) ? null : firstDiff(got, want));
+  },
+
+  sqlite(g) {
+    const dir = path.join(workDir, "sqlite"); fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true });
+    const E = (f: string) => fs.readFileSync(T("sqlite", "expected", f), "utf8");
+    const codes: number[] = [];
+    for (const [k, db] of [["t1", ":memory:"], ["t2a", "fdb.db"], ["t2b", "fdb.db"]]) {
+      const r = run("sqlite3", { args: [db], cwd: dir, stdinFile: T("sqlite", `${k}.sql`) }); codes.push(r.code);
+      g.check(`${k}.sql stdout`, same(r.stdout, E(`${k}.out`)));
+      g.check(`${k}.sql stderr`, same(r.stderr, E(`${k}.err`)));
+    }
+    g.check("exit codes", codes.join(" ") === E("codes").trim() ? null : `exit codes ${codes.join(" ")}, want ${E("codes")}`);
+    const files = fs.readdirSync(dir).sort().map((f) => `${f}:${fs.statSync(path.join(dir, f)).size}`).join(" ");
+    g.check("database files", files === E("files").trim() ? null : `files ${files}, want ${E("files")}`);
+    // md5 of the database files, as computed inside unkernel running the same ELF
+    const kw = new Map(E("unkernel-md5.txt").split("\n").map((l) => l.trim().split(/\s+/)).filter((p) => p.length === 2 && /^[0-9a-f]{32}$/.test(p[0])).map(([h, f]) => [f, h]));
+    for (const f of ["fdb.db", "fdb2.db"]) { const p = path.join(dir, f); g.check(`${f} md5 = unkernel`, !fs.existsSync(p) ? "missing" : md5(fs.readFileSync(p)) === kw.get(f) ? null : `md5 ${md5(fs.readFileSync(p))}, unkernel ${kw.get(f)}`); }
+  },
+
+  "jq-upstream"(g) {
+    for (const [file, n] of jqTestFiles) {
+      const env = [...DEFAULT_ENV, ...(file.startsWith("man") ? ["PAGER=less"] : [])];
+      const r = run("jq", { argv0: "jq", args: ["-L", "modules", "--run-tests", file], cwd: T("jq", "upstream"), tty: true, env });
+      const m = /(\d+) of (\d+) tests passed \((\d+) malformed, (\d+) skipped\)/.exec(r.stdout.toString());
+      const passed = m ? +m[1] : 0;
+      // count individual tests, so the group total is the upstream test count (838)
+      g.r.total += n; g.r.passed += Math.min(passed, n);
+      if (!m) g.r.failures.push({ name: file, msg: `no summary line (exit ${r.code}): ${r.stderr.toString().slice(-300)}` });
+      else if (passed !== n || +m[2] !== n) g.r.failures.push({ name: file, msg: `${m[0]}, want ${n} of ${n}` });
+    }
+  },
+
+  "jq-diff"(g) {
+    const data = path.join(workDir, "jq-data");
+    fs.mkdirSync(data, { recursive: true });
+    for (const f of fs.readdirSync(T("jq", "data"))) fs.writeFileSync(path.join(data, f.replace(/\.gz$/, "")), zlib.gunzipSync(fs.readFileSync(T("jq", "data", f))));
+    const want: Record<string, { code: number; out: Expect; err: Expect }> = JSON.parse(fs.readFileSync(T("jq", "expected-native.json"), "utf8"));
+    let bytes = 0;
+    for (const c of jqDiffCases()) {
+      const r = run("jq", { argv0: "jq", args: c.args, cwd: data }); bytes += r.stdout.length;
+      const w = want[c.name];
+      g.check(c.name, r.code !== w.code ? `exit ${r.code}, want ${w.code}: ${r.stderr.toString().slice(0, 200)}` : same(r.stdout, w.out) ?? same(r.stderr, w.err));
+    }
+    g.r.notes.push(`${(bytes / 1e6).toFixed(2)} MB of stdout compared`);
+  },
+
+  "quickjs-bellard"(g) { quickjs(g, "bellard"); },
+  "quickjs-ng"(g) { quickjs(g, "ng"); },
+
+  neon(g) {
+    const r = run("neontest", { args: [], cwd: outDir });
+    const want = fs.readFileSync(T("neon", "expected.txt"), "utf8").split("\n"), got = r.stdout.toString().split("\n");
+    if (r.code !== 0) g.r.failures.push({ name: "neontest", msg: `exit ${r.code}: ${r.stderr}` });
+    // one check per (instruction, input) line; the first 510 are the round 6 recording
+    for (let i = 0; i < want.length - 1; i++) g.check(want[i].split(" #")[0].trim() + ` #${i % 6}`, got[i] === want[i] ? null : `got ${got[i]}\n  want ${want[i]}`);
+  },
+};
+
+function quickjs(g: Group, dir: "bellard" | "ng") {
+  const want: Record<string, { code: number; out: string; err: string }> = JSON.parse(fs.readFileSync(T("quickjs", "expected.json"), "utf8"));
+  const w = path.join(workDir, "quickjs"); fs.mkdirSync(w, { recursive: true });
+  fs.cpSync(T("quickjs", dir), path.join(w, dir), { recursive: true });
+  for (const f of ["t1.js", "bench.js"]) fs.copyFileSync(T("quickjs", f), path.join(w, f));
+  for (const c of quickjsCases().filter((c) => c.name.startsWith(dir + "/"))) {
+    const r = run(c.prog, c.run); const x = want[c.name];
+    if (!x) { g.check(c.name, "no recorded native output (run tests/record-native.ts quickjs)"); continue; }
+    g.check(c.name, r.code !== x.code ? `exit ${r.code}, want ${x.code}: ${r.stderr.toString().slice(0, 300)}` : same(r.stdout, x.out) ?? same(r.stderr, x.err));
+  }
+}
+
+export const groupNames = Object.keys(groups);
+/** which translated programs a group needs */
+export const groupPrograms: Record<string, string[]> = { lua: ["lua"], sqlite: ["sqlite3"], "jq-upstream": ["jq"], "jq-diff": ["jq"], "quickjs-bellard": ["qjs"], "quickjs-ng": ["ngqjs"], neon: ["neontest"] };
+
+export function runGroup(name: string): GroupResult {
+  const g = new Group(name); const c0 = process.threadCpuUsage();
+  try { groups[name](g); } catch (e) { g.r.failures.push({ name: "(group)", msg: String((e as Error).stack ?? e) }); g.r.total++; }
+  const c = process.threadCpuUsage(c0); g.r.cpuMs = Math.round((c.user + c.system) / 1000);
+  return g.r;
+}

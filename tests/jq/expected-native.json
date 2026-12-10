@@ -1,0 +1,362 @@
+{
+ "first": {
+  "code": 0,
+  "out": "{\n  \"id\": \"2489651045\",\n  \"type\": \"CreateEvent\",\n  \"actor\": {\n    \"id\": 665991,\n    \"login\": \"petroav\",\n    \"gravatar_id\": \"\",\n    \"url\": \"https://api.github.com/users/petroav\",\n    \"avatar_url\": \"https://avatars.githubusercontent.com/u/665991?\"\n  },\n  \"repo\": {\n    \"id\": 28688495,\n    \"name\": \"petroav/6.828\",\n    \"url\": \"https://api.github.com/repos/petroav/6.828\"\n  },\n  \"payload\": {\n    \"ref\": \"master\",\n    \"ref_type\": \"branch\",\n    \"master_branch\": \"master\",\n    \"description\": \"Solution to homework and assignments from MIT's 6.828 (Operating Systems Engineering). Done in my spare time.\",\n    \"pusher_type\": \"user\"\n  },\n  \"public\": true,\n  \"created_at\": \"2015-01-01T15:00:00Z\"\n}\n",
+  "err": ""
+ },
+ "paths-count": {
+  "code": 0,
+  "out": "52684\n",
+  "err": ""
+ },
+ "paths-num": {
+  "code": 0,
+  "out": "[[0,\"actor\",\"id\"],[0,\"repo\",\"id\"],[1,\"actor\",\"id\"],[1,\"repo\",\"id\"],[1,\"payload\",\"push_id\"],[1,\"payload\",\"size\"],[1,\"payload\",\"distinct_size\"],[2,\"actor\",\"id\"],[2,\"repo\",\"id\"],[2,\"payload\",\"push_id\"],[2,\"payload\",\"size\"],[2,\"payload\",\"distinct_size\"],[3,\"actor\",\"id\"],[3,\"repo\",\"id\"],[3,\"org\",\"id\"],[4,\"actor\",\"id\"],[4,\"repo\",\"id\"],[4,\"payload\",\"push_id\"],[4,\"payload\",\"size\"],[4,\"payload\",\"distinct_size\"],[5,\"actor\",\"id\"],[5,\"repo\",\"id\"],[5,\"payload\",\"push_id\"],[5,\"payload\",\"size\"],[5,\"payload\",\"distinct_size\"],[6,\"actor\",\"id\"],[6,\"repo\",\"id\"],[6,\"payload\",\"push_id\"],[6,\"payload\",\"size\"],[6,\"payload\",\"distinct_size\"],[7,\"actor\",\"id\"],[7,\"repo\",\"id\"],[7,\"payload\",\"push_id\"],[7,\"payload\",\"size\"],[7,\"payload\",\"distinct_size\"],[8,\"actor\",\"id\"],[8,\"repo\",\"id\"],[8,\"payload\",\"push_id\"],[8,\"payload\",\"size\"],[8,\"payload\",\"distinct_size\"]]\n",
+  "err": ""
+ },
+ "leaf-paths": {
+  "code": 0,
+  "out": "[[\"id\"],[\"type\"],[\"actor\",\"id\"],[\"actor\",\"login\"],[\"actor\",\"gravatar_id\"],[\"actor\",\"url\"],[\"actor\",\"avatar_url\"],[\"repo\",\"id\"],[\"repo\",\"name\"],[\"repo\",\"url\"],[\"payload\",\"ref\"],[\"payload\",\"ref_type\"],[\"payload\",\"master_branch\"],[\"payload\",\"description\"],[\"payload\",\"pusher_type\"],[\"public\"],[\"created_at\"]]\n",
+  "err": ""
+ },
+ "getpath-setpath": {
+  "code": 0,
+  "out": "[\"petroav\",\"rspt\",\"izuzero\",\"SametSisartenep\",\"winterbe\",\"hermanwahyudi\",\"jdilt\",\"sundaymtn\",\"zhouzhi2015\",\"petrkutalek\",\"caleb-eades\",\"comcxx11\",\"Soufien\",\"hcremers\",\"Dmitry-Me\",\"chrisndodge\",\"yhoonkim\",\"unicomp21\",\"SundeepK\",\"mevlan\"]\n{\"id\":\"2489651045\",\"type\":\"CreateEvent\",\"actor\":{\"id\":665991,\"login\":\"petroav\",\"gravatar_id\":\"\",\"url\":\"https://api.github.com/users/petroav\",\"avatar_url\":\"https://avatars.githubusercontent.com/u/665991?\"},\"repo\":{\"id\":28688495,\"name\":\"petroav/6.828\",\"url\":\"https://api.github.com/repos/petroav/6.828\"},\"public\":true,\"created_at\":\"2015-01-01T15:00:00Z\",\"x\":{\"y\":1}}\n",
+  "err": ""
+ },
+ "del-to-entries": {
+  "code": 0,
+  "out": "[[\"id\",\"type\",\"actor\",\"repo\",\"public\",\"created_at\"],[\"id\",\"type\",\"actor\",\"repo\",\"public\",\"created_at\"],[\"id\",\"type\",\"actor\",\"repo\",\"public\",\"created_at\"],[\"id\",\"type\",\"actor\",\"repo\",\"public\",\"created_at\",\"org\"],[\"id\",\"type\",\"actor\",\"repo\",\"public\",\"created_at\"]]\n",
+  "err": ""
+ },
+ "with-entries": {
+  "code": 0,
+  "out": "{\"id\":\"665991\",\"login\":\"petroav\",\"gravatar_id\":\"\",\"url\":\"https://api.github.com/users/petroav\",\"avatar_url\":\"https://avatars.githubusercontent.com/u/665991?\"}\n",
+  "err": ""
+ },
+ "recurse-numbers": {
+  "code": 0,
+  "out": "319777301569\n",
+  "err": ""
+ },
+ "recurse-strings-len": {
+  "code": 0,
+  "out": "1361595\n",
+  "err": ""
+ },
+ "walk": {
+  "code": 0,
+  "out": {
+   "sha256": "997dea608a8708124a910bae497f5822a080ba14252eaf950b26ae1da87d8bf1",
+   "bytes": 2513
+  },
+  "err": ""
+ },
+ "tostream-fromstream": {
+  "code": 0,
+  "out": "3324\nfalse\ntrue\n",
+  "err": ""
+ },
+ "stream-flag": {
+  "code": 0,
+  "out": {
+   "sha256": "78e234e9885b9b5bca26a916581202348a476cf7bcfd5abbe31fcde585877329",
+   "bytes": 25890
+  },
+  "err": ""
+ },
+ "pick-abs-trim": {
+  "code": 0,
+  "out": "[{\"actor\":{\"login\":\"petroav\"},\"repo\":{\"id\":28688495}},{\"actor\":{\"login\":\"rspt\"},\"repo\":{\"id\":28671719}},{\"actor\":{\"login\":\"izuzero\"},\"repo\":{\"id\":28270952}},{\"actor\":{\"login\":\"SametSisartenep\"},\"repo\":{\"id\":2871998}},{\"actor\":{\"login\":\"winterbe\"},\"repo\":{\"id\":28593843}}]\n[1,2.5,0]\n\"x\"\n\" x  \"\n",
+  "err": ""
+ },
+ "reduce-types": {
+  "code": 0,
+  "out": "{\"CreateEvent\":140,\"PushEvent\":518,\"WatchEvent\":112,\"ReleaseEvent\":7,\"PullRequestEvent\":46,\"IssuesEvent\":44,\"ForkEvent\":24,\"GollumEvent\":6,\"IssueCommentEvent\":59,\"DeleteEvent\":35,\"PullRequestReviewCommentEvent\":4,\"CommitCommentEvent\":5}\n",
+  "err": ""
+ },
+ "group-by": {
+  "code": 0,
+  "out": "[{\"type\":\"CommitCommentEvent\",\"n\":5,\"actors\":5},{\"type\":\"CreateEvent\",\"n\":140,\"actors\":97},{\"type\":\"DeleteEvent\",\"n\":35,\"actors\":10},{\"type\":\"ForkEvent\",\"n\":24,\"actors\":21},{\"type\":\"GollumEvent\",\"n\":6,\"actors\":5},{\"type\":\"IssueCommentEvent\",\"n\":59,\"actors\":50},{\"type\":\"IssuesEvent\",\"n\":44,\"actors\":36},{\"type\":\"PullRequestEvent\",\"n\":46,\"actors\":33},{\"type\":\"PullRequestReviewCommentEvent\",\"n\":4,\"actors\":4},{\"type\":\"PushEvent\",\"n\":518,\"actors\":415},{\"type\":\"ReleaseEvent\",\"n\":7,\"actors\":7},{\"type\":\"WatchEvent\",\"n\":112,\"actors\":96}]\n",
+  "err": ""
+ },
+ "sort-by-minmax": {
+  "code": 0,
+  "out": "[\"2489652490\",\"2489651744\",\"2489651663\",\"2489651117\",\"2489652827\",\"2489652616\",\"2489652555\",\"2489652060\",\"2489651225\",\"2489651377\",\"2489651518\",\"2489652454\",\"2489651313\",\"2489652328\",\"2489652858\",\"2489653400\",\"2489651982\",\"2489652946\",\"2489652391\",\"2489652944\"]\n\"2489651045\"\n\"zurb/foundation-apps\"\n751\n",
+  "err": ""
+ },
+ "foreach-label": {
+  "code": 0,
+  "out": "[1,\"2489651045\"]\n[2,\"2489651051\"]\n[3,\"2489651053\"]\n4\n",
+  "err": ""
+ },
+ "limit-first-until": {
+  "code": 0,
+  "out": "[\"Fix main header height on mobile\",\"#20 게시글 및 댓글 삭제 시 새로고침이 되는 문제 해결\\n\\n원래 의도는 새로고침이 되지 않고 확인창만으로 해결되어야 함.\\n기본 게시판 대응 플러그인에서 발생한 이슈.\",\"Add comparator support for min, max operations\",\"Update README.md\",\"refine index page and about page\"]\n\"2489651045\"\n[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]\n",
+  "err": ""
+ },
+ "index-in-sql": {
+  "code": 0,
+  "out": "30\n[false,true,true,true,true,true,true,true,true,false]\n",
+  "err": ""
+ },
+ "slurp": {
+  "code": 0,
+  "out": "[7,7,7,8,7,7,7,7,7,7,7,8,7,7,7,8,7,8,7,7,7,7,7,7,8,7,7,8,7,8,7,7,7,8,7,7,7,8,7,7,8,8,8,7,8,7,7,7,7,7,7,8,7,7,7,7,7,8,7,7,7,7,7,7,8,7,7,7,7,8,7,7,8,7,7,7,7,7,7,7,7,7,7,7,8,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,8,7,7,7,7,7,7,7,7,7,7,8,7,7,8,7,7,7,7,7,8,7,8,7,8,8,7,7,8,7,8,7,7,7,7,7,7,8,7,7,7,8,8,7,8,7,7,7,8,8,8,7,7,7,7,7,7,8,8,8,7,7,8,7,7,8,8,7,7,7,8,7,8,7,7,7,7,7,7,7,7,7,7,7,8,7,7,7,8,8,8,8,7,8,7,7,7,7,7,7,7,7,7,7,7,7,8,7,7,7,7,7,7,7,7,7,7,7,7,7,8,7,7,7,7,7,7,7,7,8,7,7,7,8,7,7,7,7,7,8,7,7,7,7,7,7,7,7,8,7,7,7,7,7,7,7,8,7,8,7,7,8,7,7,7,7,8,8,8,7,7,8,7,7,7,7,7,8,7,7,7,7,7,7,8,7,7,7,7,7,8,7,7,7,8,7,7]\n",
+  "err": ""
+ },
+ "ndjson": {
+  "code": 0,
+  "out": "[\"2489651057\",\"SametSisartenep\"]\n[\"2489651078\",\"comcxx11\"]\n[\"2489651080\",\"Soufien\"]\n[\"2489651093\",\"unicomp21\"]\n[\"2489651114\",\"lucker6666\"]\n[\"2489651192\",\"jbatch\"]\n[\"2489651221\",\"jakblak\"]\n[\"2489651230\",\"boccaperta-it\"]\n[\"2489651254\",\"Soufien\"]\n[\"2489651284\",\"SametSisartenep\"]\n[\"2489651294\",\"miaoz\"]\n[\"2489651296\",\"EvilOlaf\"]\n[\"2489651310\",\"shenjiayu\"]\n[\"2489651349\",\"iVanPan\"]\n[\"2489651386\",\"cnsouka\"]\n[\"2489651390\",\"vigo\"]\n[\"2489651411\",\"alecourtes\"]\n[\"2489651435\",\"kovetskiy\"]\n[\"2489651509\",\"hotoo\"]\n[\"2489651517\",\"rbartoli\"]\n[\"2489651526\",\"i8s301a\"]\n[\"2489651527\",\"andyduke\"]\n[\"2489651573\",\"dacenter\"]\n[\"2489651591\",\"mhparker23\"]\n[\"2489651649\",\"destroytoday\"]\n[\"2489651650\",\"matthiasg\"]\n[\"2489651663\",\"0xfeeddeadbeef\"]\n[\"2489651685\",\"Sleavely\"]\n[\"2489651744\",\"0xBADC0FFEE\"]\n[\"2489651770\",\"youngchullee\"]\n[\"2489651777\",\"ujuc\"]\n[\"2489651810\",\"nikhildaga\"]\n[\"2489651867\",\"takahirom\"]\n[\"2489651868\",\"ollym\"]\n[\"2489651888\",\"velarm\"]\n[\"2489651898\",\"licg9999\"]\n",
+  "err": ""
+ },
+ "inputs": {
+  "code": 0,
+  "out": "[\"2489651045\",\"2489651051\",\"2489651053\",\"2489651057\",\"2489651062\",\"2489651063\",\"2489651064\"]\n7\n",
+  "err": ""
+ },
+ "test": {
+  "code": 0,
+  "out": "207\n1\n",
+  "err": ""
+ },
+ "sub": {
+  "code": 0,
+  "out": "[\"6.828@petroav\",\"rspt-theme@rspt\",\"xe-module-ajaxboard@izuzero\",\"debug@visionmedia\",\"streamjs@winterbe\",\"selenium@hermanwahyudi\",\"jdilt.github.io@jdilt\",\"waterline@sundaymtn\",\"temp@zhouzhi2015\",\"png2pos@petrkutalek\",\"MinecraftServers@caleb-eades\",\"phpsysinfo@phpsysinfo\",\"awesome-android-libraries@wasabeef\",\"LightZone-l10n-nl@ktgw0316\",\"tinyxml2@leethomason\",\"edx-platform@edx\",\"GraphBoard@yhoonkim\",\"raytracer@dartist\",\"Clone@SundeepK\",\"script@mevlan\",\"dojo_rules@suneg\",\"btrfs-initrd@blang\",\"mycodesnips@vatsaaa\",\"dojo_rules@suneg\",\"biosal@GeneAssembly\",\"wiki@greatfire\",\"flip_classroom_hackathon@adamatan\",\"android-testing@googlesamples\",\"timer.jquery@walmik\",\"Txtr@Laxamer\",\"z@greatfire\",\"Whitelist-PAC-generator@PhantomWolf\",\"ofSamplesAndStuff@basheersubei\",\"irc-logs@SeleniumHQ\",\"SGit@sheimi\",\"twitter_track_following@xtuaok\",\"awesome-android-libraries@wasabeef\",\"TinCanJS@RusticiSoftware\",\"Transmissionbt@missionsix\",\"tce-wordpress-theme@designingsean\",\"livestatus-publicpage@xenim\",\"distribution@wechat-distribution\",\"nmap@nmap\",\"github-nagios-check@su-github-machine-user\",\"TinCanJS@RusticiSoftware\",\"Baka-MPlayer@luigino\",\"wyldckat.github.io@wyldckat\",\"yolo-octo-hipster@treckstar\",\"tamil1.github.io@tamil1\",\"puppet-bootstrap@nilegsalcin\",\"mychat@chrisduan\",\"postcss@evilmartians\",\"Logs2014-2015@HouseMonitor\",\"blimeo.github.io@Blimeo\",\"d3.fuzz.me.uk@d3stats\",\"websocket-sharp@OQO\",\"report@machchk\",\"khan-i18n@Khan\",\"LibGDX-GameOfLife@jkchapman\",\"social-engineer-toolkit@trustedsec\"]\n",
+  "err": ""
+ },
+ "gsub": {
+  "code": 0,
+  "out": "[\"p_tr__v\",\"rspt\",\"_z_z_r_\",\"S_m_tS_s_rt_n_p\",\"w_nt_rb_\",\"h_rm_nw_hy_d_\",\"jd_lt\",\"s_nd_ymtn\",\"zh__zh_2015\",\"p_trk_t_l_k\",\"c_l_b-__d_s\",\"c_mcxx11\",\"S__f__n\",\"hcr_m_rs\",\"Dm_try-M_\",\"chr_snd_dg_\",\"yh__nk_m\",\"_n_c_mp21\",\"S_nd__pK\",\"m_vl_n\",\"s_n_g\",\"bl_ng\",\"v_ts___\",\"s_n_g\",\"s_bhtml\",\"gr__tf_r_\",\"_d_m_t_n\",\"l_ck_r6666\",\"w_lm_k\",\"12_ws_m_M_n34\",\"gr__tf_r_\",\"Ph_nt_mW_lf\",\"b_sh__rs_b__\",\"l_k__s\",\"s3408669\",\"xt___k\",\"S__f__n\",\"bscSC_RM\",\"m_ss__ns_x\",\"d_s_gn_ngs__n\",\"c_t_-\",\"fffy2366\",\"nm_p-b_t\",\"s_-g_th_b-m_ch_n_-_s_r\",\"bscSC_RM\",\"l__g_n_\",\"wyldck_t\",\"tr_ckst_r\",\"t_m_l1\",\"n_l_gs_lc_n\",\"chr_sd__n\",\"y_r_sl_v\",\"H__s_M_n_t_r\",\"Bl_m__\",\"d3st_ts\",\"_Q_\",\"m_chchk\",\"Kh_nB_gz\",\"jb_tch\",\"tr_st_ds_c\"]\n",
+  "err": ""
+ },
+ "match-capture-scan": {
+  "code": 0,
+  "out": "{\"y\":\"2015\",\"m\":\"01\"}\n{\"y\":\"2015\",\"m\":\"01\"}\n{\"y\":\"2015\",\"m\":\"01\"}\n{\"y\":\"2015\",\"m\":\"01\"}\n{\"y\":\"2015\",\"m\":\"01\"}\n[\"https\",\"api\",\"github\",\"com\",\"repos\",\"petroav\"]\n[]\n",
+  "err": ""
+ },
+ "splits-unicode": {
+  "code": 0,
+  "out": "[\"a\",\"b\",\"c \",\"d\"]\ntrue\n[\"Grüße\",\"世界\",\"ÄÖÜ\"]\n\"grüße, 世界! ÄÖÜ\"\n[71,114,252,223,101,44,32,19990,30028,33,32,196,214,220]\n23\n\"R3LDvMOfZSwg5LiW55WMISDDhMOWw5w=\"\n",
+  "err": ""
+ },
+ "base64": {
+  "code": 0,
+  "out": {
+   "sha256": "7d22b3de4660bfade8fe57b0ecc04c436c963c74bbe38e5605d139f4a057d4fd",
+   "bytes": 103056
+  },
+  "err": ""
+ },
+ "base64-roundtrip": {
+  "code": 0,
+  "out": "true\n",
+  "err": ""
+ },
+ "base32-uri-html-sh": {
+  "code": 5,
+  "out": "'petroav' 'petroav/6.828'\n\"petroav\",\"petroav/6.828\"\npetroav\tpetroav/6.828\n[\"petroav\",\"petroav/6.828\"]\n[\"petroav\",\"petroav/6.828\"]\n",
+  "err": "jq: error (at events-1k.json:1): base32 is not a valid format\n"
+ },
+ "tojson-fromjson": {
+  "code": 0,
+  "out": "false\n2384\n\"Invalid numeric literal at EOF at line 1, column 4 (while parsing '{bad')\"\n",
+  "err": ""
+ },
+ "num-format": {
+  "code": 0,
+  "out": "[1,1.5,1E+100,0.00001,0.30000000000000004,3.14159265358979,1E+1000,-1E+1000,0,100000000000000000000,1.000000000000000000001,9007199254740993,2.5E-310,0.3333333333333333,0.6666666666666666,1E+17,123456789012,0.000001,1E-7]\n[\"1\",\"1.5\",\"1E+100\",\"0.00001\",\"0.30000000000000004\",\"3.14159265358979\",\"1E+1000\",\"-1E+1000\",\"0\",\"100000000000000000000\",\"1.000000000000000000001\",\"9007199254740993\",\"2.5E-310\",\"0.3333333333333333\",\"0.6666666666666666\",\"1E+17\",\"123456789012\",\"0.000001\",\"1E-7\"]\n\"[1,1.5,1E+100,0.00001,0.30000000000000004,3.14159265358979,1E+1000,-1E+1000,0,100000000000000000000,1.000000000000000000001,9007199254740993,2.5E-310,0.3333333333333333,0.6666666666666666,1E+17,123456789012,0.000001,1E-7]\"\n",
+  "err": ""
+ },
+ "num-literals": {
+  "code": 0,
+  "out": "[100000000000000000000000001,1.10,1E+2,0.1,-0,1.000000000000000000001,9007199254740993,3.0E-310,1.7976931348623157E+308,12345678901234567890.5]\n[1e+26,1.1,100,0.1,0,1,9007199254740992,3e-310,1.7976931348623157e+308,12345678901234567000]\n[\"100000000000000000000000001\",\"1.10\",\"1E+2\",\"0.1\",\"-0\",\"1.000000000000000000001\",\"9007199254740993\",\"3.0E-310\",\"1.7976931348623157E+308\",\"12345678901234567890.5\"]\n[1e+26,1.1,100,0.1,-0,1,9007199254740992,3e-310,1.7976931348623157e+308,12345678901234567000]\n\"100000000000000000000000001\"\n[-0,3.0E-310,0.1,1.000000000000000000001,1.10,1E+2,9007199254740993,12345678901234567890.5,100000000000000000000000001,1.7976931348623157E+308]\n",
+  "err": ""
+ },
+ "num-nan-inf": {
+  "code": 0,
+  "out": "[null,1.7976931348623157e+308,-1.7976931348623157e+308]\n[true,false,false,false,true,false,false,true,false]\ntrue\n[null,1]\n\"1.7976931348623157e+308\"\n",
+  "err": ""
+ },
+ "math": {
+  "code": 0,
+  "out": "[1.224744871391589,0.4054651081081644,4.4816890703380645,31.622776601683793,3.375,1,2,2,1.5,0.9974949866040544,0.0707372016677029,14.101419947171719,0.982793723247329,0.5849625007211562,1.1447142425533319,1.5,\"[0.75,1]\",12,1.7976931348623157e+308,1,1.4142135623730951,0.6931471805599453,7.38905609893065,100,8,2,2,2,2,0.9092974268256817,-0.4161468365471424,-2.185039863261519,1.1071487177940904,1,1.2599210498948734,1,\"[0.5,2]\",16,1.7976931348623157e+308,2,3.1622776601683795,2.302585092994046,22026.465794806718,10000000000,1000,10,10,10,10,-0.5440211108893698,-0.8390715290764524,0.6483608274590866,1.4711276743037347,3.321928094887362,2.1544346900318834,1.25,\"[0.625,4]\",80,1.7976931348623157e+308,10,0.5477225575051661,-1.2039728043259361,1.3498588075760032,1.9952623149688795,0.026999999999999996,0,1,0,0.3,0.29552020666133955,0.955336489125606,0.30933624960962325,0.2914567944778671,-1.7369655941662063,0.6694329500821694,1.2,\"[0.6,-1]\",2.4,1.7976931348623157e+308,0]\n",
+  "err": ""
+ },
+ "num-ids": {
+  "code": 0,
+  "out": "[355664435,45,10,355664435.85714287,51,10,355664436.14285713,53,10,355664436.71428573,57,10,355664437.4285714,62,10,355664437.5714286,63,10,355664437.71428573,64,10,355664438,66,10,355664438.14285713,67,10,355664438.71428573,71,10,355664439.5714286,77,10,355664439.71428573,78,10,355664440,80,10,355664440.4285714,83,10,355664441,87,10,355664441.4285714,90,10,355664441.5714286,91,10,355664441.85714287,93,10,355664442.14285713,95,10,355664442.28571427,96,10,355664442.4285714,97,10,355664442.5714286,98,10,355664443.5714286,105,10,355664443.71428573,106,10,355664444.4285714,111,10,355664444.5714286,112,10,355664444.71428573,113,10,355664444.85714287,114,10,355664445,115,10,355664445.28571427,117,10,355664445.5714286,119,10,355664445.71428573,120,10,355664445.85714287,121,10,355664446.14285713,123,10,355664446.5714286,126,10,355664446.71428573,127,10,355664446.85714287,128,10,355664447.14285713,130,10,355664447.71428573,134,10,355664447.85714287,135,10]\n",
+  "err": ""
+ },
+ "bigsum": {
+  "code": 0,
+  "out": "21504231162\n21504231.162\n21504252666.231148\n-28688696\n",
+  "err": ""
+ },
+ "range-reduce": {
+  "code": 0,
+  "out": "[0,3,6,9]\n4999950000\n168889\n",
+  "err": ""
+ },
+ "deep-recursion": {
+  "code": 0,
+  "out": "0\n[1,1,1,1,1]\n301\n",
+  "err": ""
+ },
+ "dates": {
+  "code": 0,
+  "out": "1425599507\n\"2015-03-05T23:51:47Z\"\n[2015,2,5,23,51,47,4,63]\n1425599507\n\"Thursday, March 05, 2015 064 09\"\n[2015,2,5,23,51,47,4,63]\n\"2015-03-05T23:51:47Z\"\n1425599507\n\"2286-11-20T17:46:40Z\"\n",
+  "err": ""
+ },
+ "dates-events": {
+  "code": 0,
+  "out": "12\n[\"15:00\"]\n",
+  "err": ""
+ },
+ "strings": {
+  "code": 0,
+  "out": "\"petroav|rspt|izuzero|sametsisartenep|winterbe|hermanwahyudi|jdilt|sundaymtn|zhouzhi2015|petrkutalek|caleb-eade|comcxx11|soufien|hcremer|dmitry-me|chrisndodge|yhoonkim|unicomp21|sundeepk|mevlan|suneg|blang|vatsaaa|suneg|sebhtml|greatfire|damatan|lucker6666|walmik|12awsomeman34\"\n247\n30\n40\n",
+  "err": ""
+ },
+ "string-ops": {
+  "code": 0,
+  "out": "\"abcabcabc\"\n[\"a\",\"b\"]\n\"XY\"\n[true,true,true,false]\n[1,4]\n\"\\\"héllo\\\"\"\n[\"1\",\"\\\"1\\\"\",\"[1]\"]\n",
+  "err": ""
+ },
+ "raw-input": {
+  "code": 0,
+  "out": "[4,2]\n[253,38]\n[16,2]\n[62,4]\n[63,5]\n[15,2]\n[21,3]\n[99,9]\n[16,3]\n[97,9]\n[20,4]\n[64,9]\n[7,1]\n[69,8]\n[3,1]\n[86,13]\n[7,1]\n[92,11]\n[3,1]\n[24,4]\n[17,2]\n[9,2]\n[6,2]\n[10,2]\n[10,2]\n[17,2]\n[10,1]\n[70,15]\n[53,24]\n[36,2]\n[89,32]\n[8,2]\n[10,2]\n[17,3]\n[3,1]\n[34,5]\n[10,1]\n[24,2]\n[3,1]\n[178,30]\n[23,2]\n[187,15]\n[22,4]\n[92,8]\n[71,8]\n[79,8]\n[10,2]\n[74,10]\n[57,8]\n[78,13]\n[28,3]\n",
+  "err": ""
+ },
+ "raw-slurp": {
+  "code": 0,
+  "out": "13\n",
+  "err": ""
+ },
+ "err-index": {
+  "code": 5,
+  "out": "",
+  "err": "jq: error (at events-1k.json:1): Cannot index string with string \"foo\"\n"
+ },
+ "err-try": {
+  "code": 0,
+  "out": "\"x\"\n1\n[\"div\"]\n\"Cannot index string with string \\\"foo\\\"\"\n\"\"\n\"number (1) and number (0) cannot be divided because the divisor is zero\"\n",
+  "err": ""
+ },
+ "err-optional": {
+  "code": 0,
+  "out": "9\n[null,null,null,null,null]\n1000\n[]\n",
+  "err": ""
+ },
+ "err-uncaught-obj": {
+  "code": 5,
+  "out": "",
+  "err": "jq: error (at <unknown>) (not a string): {\"a\":1}\n"
+ },
+ "err-null": {
+  "code": 5,
+  "out": "",
+  "err": "jq: error (at <unknown>) (not a string): null\n"
+ },
+ "err-halt": {
+  "code": 3,
+  "out": "",
+  "err": "bye\n"
+ },
+ "err-parse": {
+  "code": 5,
+  "out": "",
+  "err": "jq: parse error: Unfinished JSON term at EOF at line 3, column 0\n"
+ },
+ "err-compile": {
+  "code": 3,
+  "out": "",
+  "err": "jq: error: foo/1 is not defined at <top-level>, line 1, column 6:\n    .a | foo(1)\n         ^^^\njq: 1 compile error\n"
+ },
+ "err-exit-e": {
+  "code": 1,
+  "out": "null\n",
+  "err": ""
+ },
+ "err-input-past-end": {
+  "code": 5,
+  "out": "[\n  100000000000000000000000001,\n  1.10,\n  1E+2,\n  0.1,\n  -0,\n  1.000000000000000000001,\n  9007199254740993,\n  3.0E-310,\n  1.7976931348623157E+308,\n  12345678901234567890.5\n]\n",
+  "err": "jq: error (at nums.json:1): break\n"
+ },
+ "err-depth": {
+  "code": 0,
+  "out": "533\n",
+  "err": ""
+ },
+ "debug-stderr": {
+  "code": 0,
+  "out": "{\"file\":\"<top-level>\",\"line\":1}\n",
+  "err": "[\"DEBUG:\",\"2489651045\"]\n2489651045"
+ },
+ "args": {
+  "code": 0,
+  "out": "[\"1\",{\"a\":[2]},{\"x\":\"1\",\"y\":{\"a\":[2]}},[\"p1\",\"p2\"]]\n",
+  "err": ""
+ },
+ "sort-keys-tab": {
+  "code": 0,
+  "out": "{\n\t\"actor\": {\n\t\t\"avatar_url\": \"https://avatars.githubusercontent.com/u/665991?\",\n\t\t\"gravatar_id\": \"\",\n\t\t\"id\": 665991,\n\t\t\"login\": \"petroav\",\n\t\t\"url\": \"https://api.github.com/users/petroav\"\n\t},\n\t\"created_at\": \"2015-01-01T15:00:00Z\",\n\t\"id\": \"2489651045\",\n\t\"payload\": {\n\t\t\"description\": \"Solution to homework and assignments from MIT's 6.828 (Operating Systems Engineering). Done in my spare time.\",\n\t\t\"master_branch\": \"master\",\n\t\t\"pusher_type\": \"user\",\n\t\t\"ref\": \"master\",\n\t\t\"ref_type\": \"branch\"\n\t},\n\t\"public\": true,\n\t\"repo\": {\n\t\t\"id\": 28688495,\n\t\t\"name\": \"petroav/6.828\",\n\t\t\"url\": \"https://api.github.com/repos/petroav/6.828\"\n\t},\n\t\"type\": \"CreateEvent\"\n}\n",
+  "err": ""
+ },
+ "indent-ascii": {
+  "code": 0,
+  "out": "{\n       \"id\": \"2489651057\",\n       \"type\": \"WatchEvent\",\n       \"actor\": {\n              \"id\": 6894991,\n              \"login\": \"SametSisartenep\",\n              \"gravatar_id\": \"\",\n              \"url\": \"https://api.github.com/users/SametSisartenep\",\n              \"avatar_url\": \"https://avatars.githubusercontent.com/u/6894991?\"\n       },\n       \"repo\": {\n              \"id\": 2871998,\n              \"name\": \"visionmedia/debug\",\n              \"url\": \"https://api.github.com/repos/visionmedia/debug\"\n       },\n       \"payload\": {\n              \"action\": \"started\"\n       },\n       \"public\": true,\n       \"created_at\": \"2015-01-01T15:00:03Z\",\n       \"org\": {\n              \"id\": 9285252,\n              \"login\": \"visionmedia\",\n              \"gravatar_id\": \"\",\n              \"url\": \"https://api.github.com/orgs/visionmedia\",\n              \"avatar_url\": \"https://avatars.githubusercontent.com/u/9285252?\"\n       }\n}\n",
+  "err": ""
+ },
+ "join-output": {
+  "code": 0,
+  "out": "petroav\nrspt\nizuzero\nSametSisartenep\nwinterbe\nhermanwahyudi\njdilt\nsundaymtn\nzhouzhi2015\npetrkutalek\ncaleb-eades\ncomcxx11\nSoufien\nhcremers\nDmitry-Me\nchrisndodge\nyhoonkim\nunicomp21\nSundeepK\nmevlan\n",
+  "err": ""
+ },
+ "seq": {
+  "code": 0,
+  "out": "",
+  "err": "jq: ignoring parse error: Unfinished abandoned text at EOF at line 2, column 0\n"
+ },
+ "raw-output0": {
+  "code": 0,
+  "out": "2489651045\u00002489651051\u00002489651053\u00002489651057\u00002489651062\u0000",
+  "err": ""
+ },
+ "compact-all": {
+  "code": 0,
+  "out": {
+   "sha256": "32b07f5225b8de849962641ac1963c5d14be96b8858a574e25fdb0c535b48031",
+   "bytes": 2065187
+  },
+  "err": ""
+ },
+ "pretty-all": {
+  "code": 0,
+  "out": {
+   "sha256": "d2f55cf3056423349a8cef24b7c2cdc298c8544cb46f729deac11f533263a1fd",
+   "bytes": 2656815
+  },
+  "err": ""
+ },
+ "input-filename": {
+  "code": 0,
+  "out": "\"nums.json\"\n",
+  "err": ""
+ },
+ "getpath-tojson-keys": {
+  "code": 0,
+  "out": "[\"actor\",\"created_at\",\"id\",\"payload\",\"public\",\"repo\",\"type\"]\n[\"id\",\"type\",\"actor\",\"repo\",\"payload\",\"public\",\"created_at\"]\n[\"string\",\"string\",\"object\",\"object\",\"object\",\"boolean\",\"string\"]\ntrue\n5\n",
+  "err": ""
+ },
+ "combinations-transpose": {
+  "code": 0,
+  "out": "[[1,3],[1,4],[2,3],[2,4]]\n[[1,3],[2,4]]\n[1,2,3]\n[1,2,3]\n[2,1,3]\n12\n",
+  "err": ""
+ },
+ "tostring-objects": {
+  "code": 0,
+  "out": "[571,847,962]\n3\ntrue\n",
+  "err": ""
+ }
+}
