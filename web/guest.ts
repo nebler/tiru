@@ -113,3 +113,20 @@ export async function startSession(prog: string, o: SessionOpts, mode: StdinMode
     exited, stop() { /* main-thread guest: nothing to kill while it waits; drop it */ resolveLine = null; },
   };
 }
+
+/** run a batch guest synchronously on the main thread (blocks the page). Browser main threads have a larger native
+ *  stack than workers (WebKit's worker stack does not hold QuickJS's 500-deep recursion test). */
+export async function runMain(prog: string, o: RunOpts, onOut: (fd: number, b: Uint8Array) => void): Promise<RunResult> {
+  const base = dataBase(prog);
+  const [w, e, j] = await Promise.all(["prog.wasm", "prog.elf", "meta.json"].map((f) => fetch(base + f).then((r) => r.arrayBuffer())));
+  const mod = await WebAssembly.compile(w);
+  const fs = new MemFs();
+  const b64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  for (const [p, d] of Object.entries(o.files ?? {})) fs.writeFile(p, typeof d === "string" ? b64(d) : d);
+  const stdin = typeof o.stdin === "string" ? new TextEncoder().encode(o.stdin) : o.stdin ?? new Uint8Array(0);
+  const host = new LinuxHost({ elf: new Uint8Array(e), meta: JSON.parse(new TextDecoder().decode(j)), argv: o.argv, env: o.env, fs, cwd: o.cwd ?? "/", tty: o.tty, stdin: { bytes: stdin }, stdout: (b) => onOut(1, b.slice()), stderr: (b) => onOut(2, b.slice()) });
+  const t0 = performance.now();
+  host.boot(new WebAssembly.Instance(mod, host.imports()));
+  const code = host.run();
+  return { code, ms: performance.now() - t0, files: {} };
+}

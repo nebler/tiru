@@ -1,6 +1,6 @@
 // The showcase page: program tabs (REPLs and the jq playground), in-browser correctness checks, the translation
 // view and the race. Each program's module is fetched when it is first needed.
-import { Guest, startSession, stdinMode, type Session } from "./guest.ts";
+import { Guest, runMain, startSession, stdinMode, type Session } from "./guest.ts";
 import { Term } from "./term.ts";
 import { md5 } from "./md5.ts";
 import { XlateView, fmtB } from "./xlate.ts";
@@ -62,7 +62,7 @@ for (const b of $$(".tabs [role=tab]")) b.addEventListener("click", () => openTa
 const REPL: Record<string, { argv: string[]; cwd?: string; echo: boolean; files?: () => Promise<Record<string, Uint8Array>> }> = {
   sqlite3: { argv: ["sqlite3", "tiru.db"], cwd: "/db", echo: true, files: async () => ({ "/db/tiru.db": new Uint8Array(await fetch("data/sqlite3/tiru.db").then((r) => r.arrayBuffer())) }) },
   lua: { argv: ["lua"], echo: true },
-  qjs: { argv: ["qjs", "--stack-size", "600000"], echo: false }, // below what a worker's native stack holds (see build.ts)
+  qjs: { argv: ["qjs", "--stack-size", "200000"], echo: false }, // QuickJS raises InternalError before a worker's native stack runs out (WebKit: about 230 KB of guest stack)
 };
 async function initRepl(prog: string) {
   const box = $(`[data-term="${prog}"]`);
@@ -208,10 +208,15 @@ const checks: Record<string, () => Promise<{ passed: number; total: number }>> =
     let passed = 0, first = true;
     for (const cs of d.cases) {
       row(cs.name, null, "running");
-      const c = collect(); const r = await gq.run({ argv: ["qjs", ...cs.argv], cwd: cs.cwd, files: first ? d.files : undefined, fsId: "q" }, c.on); first = false;
+      let c = collect(); let r = await gq.run({ argv: ["qjs", ...cs.argv], cwd: cs.cwd, files: first ? d.files : undefined, fsId: "q" }, c.on); first = false;
+      let note = "";
+      if (r.code === 70 && /Maximum call stack size exceeded/.test(c.err())) {
+        // this engine's Worker stack is smaller than the guest's deepest recursion: rerun on the main thread
+        c = collect(); r = await runMain("qjs", { argv: ["qjs", ...cs.argv], cwd: cs.cwd, files: d.files }, c.on); note = " (on the main thread: this browser's Worker stack is too small)";
+      }
       const err = r.code !== cs.want.code ? `exit ${r.code}, want ${cs.want.code}: ${c.err().slice(0, 200)}` : c.out() !== cs.want.out ? firstDiff(c.out(), cs.want.out) : c.err() !== cs.want.err ? firstDiff(c.err(), cs.want.err) : null;
       if (!err) passed++;
-      row(cs.name, !err, err ?? `${ms(r.ms)}`);
+      row(cs.name, !err, (err ?? `${ms(r.ms)}`) + note);
     }
     gq.terminate();
     return { passed, total: d.cases.length };
