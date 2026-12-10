@@ -1,40 +1,253 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>arm64 Lua in Wasm</title>
-<style>
-  :root { --bg: #f6f5f1; --fg: #1d1d1b; --muted: #6b6a64; --panel: #111312; --panel-fg: #e6e4dc; --accent: #2f7d5b; --line: #d9d7cf; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #161716; --fg: #e6e4dc; --muted: #9a988f; --panel: #0b0c0b; --panel-fg: #e6e4dc; --accent: #5cc08f; --line: #2b2d2b; } }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, sans-serif; }
-  main { max-width: 860px; margin: 0 auto; padding: 28px 16px 40px; }
-  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.01em; }
-  p { margin: 0 0 12px; color: var(--muted); }
-  #term { background: var(--panel); color: var(--panel-fg); font: 13.5px/1.45 ui-monospace, "SF Mono", Menlo, monospace; padding: 14px 16px; margin: 0; height: 52vh; min-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; border-radius: 8px 8px 0 0; }
-  .row { display: flex; background: var(--panel); border-top: 1px solid #2a2c2a; border-radius: 0 0 8px 8px; }
-  .row span { color: var(--accent); font: 13.5px ui-monospace, Menlo, monospace; padding: 10px 0 10px 16px; }
-  #in { flex: 1; min-width: 0; background: transparent; border: 0; color: var(--panel-fg); font: 13.5px ui-monospace, Menlo, monospace; padding: 10px 12px; outline: none; }
-  #in:disabled { opacity: .5; }
-  .bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; align-items: center; }
-  button { font: 13px ui-monospace, Menlo, monospace; background: transparent; color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 9px; cursor: pointer; }
-  button:hover { border-color: var(--accent); }
-  .meta { font: 12.5px ui-monospace, Menlo, monospace; color: var(--muted); }
-  a { color: var(--accent); }
-</style>
-<main>
-  <h1>Lua 5.4, compiled for arm64 Linux, running here</h1>
-  <p>The page runs a static <b>aarch64 Linux ELF</b> (Lua + musl) that <b>tiru</b> translated ahead of time into WebAssembly. The TypeScript host in <code>host/core.ts</code> supplies the Linux system calls it makes. Mode: <b id="mode"></b> (<a href="?mode=worker">worker + Atomics.wait</a> · <a href="?mode=jspi">main thread + JSPI</a>)</p>
-  <pre id="term"></pre>
-  <div class="row"><span>&gt;</span><input id="in" autocomplete="off" spellcheck="false" disabled aria-label="Lua input"></div>
-  <div class="bar">
-    <button data-ex="print(_VERSION, math.pi, string.format('%a', 0.1))">version</button>
-    <button data-ex="local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end local t=os.clock() print(fib(30), os.clock()-t)">fib(30)</button>
-    <button data-ex="print(pcall(error, 'thrown through longjmp'))">pcall/error</button>
-    <button data-ex="co = coroutine.wrap(function() for i = 1, 3 do coroutine.yield(i) end end) print(co(), co(), co())">coroutine</button>
-    <button data-ex="os.exit(3)">os.exit</button>
+<title>tiru: arm64 Linux binaries in WebAssembly</title>
+<meta name="description" content="Unmodified static arm64 Linux executables (sqlite3, jq, Lua, QuickJS), translated ahead of time to WebAssembly and running in this tab.">
+<link rel="stylesheet" href="style.css">
+<script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch {}</script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="#">tiru</a>
+    <nav><a href="#run">Run</a><a href="#check">Correctness</a><a href="#xlate">Translation</a><a href="#race">Race</a><a href="#limits">Limits</a></nav>
+    <button id="theme" class="ghost" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
   </div>
-  <p class="meta" id="status">loading…</p>
+</header>
+
+<main>
+<section class="hero wrap">
+  <p class="eyebrow">Ahead-of-time binary translation · arm64 Linux → WebAssembly</p>
+  <h1>These are the Linux binaries.<br>Not a port. Not an emulator.</h1>
+  <p class="lede">The programs below are <b>unmodified static arm64 Linux ELF executables</b>: a sqlite3 shell, the official
+    <code>jq-linux-arm64</code> release file from GitHub, Lua 5.4 and QuickJS. <b>tiru</b>, a dependency-free Rust translator,
+    decoded their machine code, recovered functions, control flow and jump tables, and emitted WebAssembly ahead of time.
+    A small TypeScript host answers their Linux system calls (about 60 of them). Their output matches native arm64 Linux byte for byte.</p>
+  <ul class="stats" id="stats">
+    <li><b id="st-insns">815,030</b><span>arm64 instructions translated</span></li>
+    <li><b>1650 / 1650</b><span>differential checks pass (Node suite)</span></li>
+    <li><b id="st-tables">410</b><span>jump tables recovered, 0 unresolved</span></li>
+    <li><b>0</b><span>lines of their source code used</span></li>
+  </ul>
+</section>
+
+<section id="run" class="wrap">
+  <div class="shead"><h2>Run them</h2><p>Each module is fetched only when you open its tab (1–6 MB). Everything runs in your browser; nothing is sent anywhere.
+    <span class="mode">stdin: <b id="mode"></b> <a id="mode-switch" href="#"></a></span></p></div>
+  <div class="tabs" role="tablist">
+    <button role="tab" data-prog="sqlite3" aria-selected="true">sqlite3</button>
+    <button role="tab" data-prog="jq">jq</button>
+    <button role="tab" data-prog="lua">Lua</button>
+    <button role="tab" data-prog="qjs">QuickJS</button>
+  </div>
+
+  <div class="panel" data-panel="sqlite3">
+    <div class="grid2">
+      <div class="side">
+        <h3>sqlite3 3.54.1 shell</h3>
+        <p>Static musl build (<code>zig cc -target aarch64-linux-musl</code>). It opened <code>tiru.db</code> from an in-memory file system:
+          a table of every function tiru translated in these four programs, built at site build time by this same translated sqlite3.</p>
+        <div class="chips" data-for="sqlite3">
+          <button data-ex=".tables">.tables</button>
+          <button data-ex="SELECT * FROM programs;">programs</button>
+          <button data-ex="SELECT program, name, arm64_insns, wasm_bytes FROM functions ORDER BY wasm_bytes DESC LIMIT 8;">biggest functions</button>
+          <button data-ex="SELECT program, count(*) AS funcs, sum(jump_tables) AS tables, round(100.0*sum(glue_bytes)/sum(wasm_bytes),1) AS glue_pct FROM functions GROUP BY 1;">glue share</button>
+          <button data-ex="WITH RECURSIVE x(i) AS (SELECT -2.0 UNION ALL SELECT i+0.05 FROM x WHERE i<0.5), y(j) AS (SELECT -1.0 UNION ALL SELECT j+0.1 FROM y WHERE j<1.0), m(i,j,cr,ci,k) AS (SELECT i,j,0.0,0.0,0 FROM x,y UNION ALL SELECT i,j,cr*cr-ci*ci+i,2*cr*ci+j,k+1 FROM m WHERE cr*cr+ci*ci<4 AND k<30) SELECT group_concat(substr(' .:-=+*#%@',1+min(9,max(k)/3),1),'') FROM (SELECT i,j,max(k) AS k FROM m GROUP BY j,i) GROUP BY j;">Mandelbrot CTE</button>
+          <button data-ex="SELECT json_object('pi', pi(), 'sqrt2', sqrt(2), 'now', datetime(0,'unixepoch'), 'hex', printf('%#x', 48879));">json + math</button>
+        </div>
+        <dl class="bin" data-bin="sqlite3"></dl>
+      </div>
+      <div class="termbox" data-term="sqlite3"></div>
+    </div>
+  </div>
+
+  <div class="panel" data-panel="jq" hidden>
+    <div class="grid2">
+      <div class="side">
+        <h3>jq 1.8.1, the release binary</h3>
+        <p>The exact file <code>jq-linux-arm64</code> from jq's GitHub release: stripped, static <b>glibc</b>, IFUNC-selected NEON string routines,
+          oniguruma regexes, decNumber. Each Run is a fresh process of the same compiled module.</p>
+        <div class="chips" data-for="jq">
+          <button data-filter=".[] | select(.insns > 200000) | .name">select</button>
+          <button data-filter="map({(.name): (.wasm / .elf * 100 | floor | tostring + &quot;%&quot;)}) | add">object construction</button>
+          <button data-filter="[.[].name | test(&quot;^q|^l&quot;)]">regex</button>
+          <button data-filter="[paths(type == &quot;number&quot;)] | length">paths</button>
+          <button data-filter="[.[] | .wasm] | add / 1e6 | . * 100 | round / 100 | &quot;\(.) MB of Wasm&quot;">string interpolation</button>
+          <button data-filter="now | todate">dates</button>
+        </div>
+        <dl class="bin" data-bin="jq"></dl>
+      </div>
+      <div class="jqbox">
+        <label>input JSON<textarea id="jq-in" spellcheck="false" rows="8"></textarea></label>
+        <div class="jqrow"><label class="grow">filter<input id="jq-filter" spellcheck="false" autocomplete="off" value=".[] | select(.insns > 200000) | .name"></label>
+          <label class="ck"><input type="checkbox" id="jq-c"> -c</label><label class="ck"><input type="checkbox" id="jq-r"> -r</label><label class="ck"><input type="checkbox" id="jq-s"> -S</label>
+          <button id="jq-run" class="primary">Run</button></div>
+        <pre id="jq-out" class="out" aria-live="polite"></pre>
+        <p class="meta" id="jq-meta"></p>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" data-panel="lua" hidden>
+    <div class="grid2">
+      <div class="side">
+        <h3>Lua 5.4 interpreter</h3>
+        <p><code>lua.c</code> + musl, static. Errors unwind through <code>setjmp</code>/<code>longjmp</code>, which tiru handles by re-entering at the setjmp return site:
+          the same Lua compiled naively from source to WASI aborts on the first <code>error()</code>.</p>
+        <div class="chips" data-for="lua">
+          <button data-ex="print(_VERSION, math.pi, string.format('%a', 0.1))">version</button>
+          <button data-ex="local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end local t=os.clock() print(fib(30), os.clock()-t)">fib(30)</button>
+          <button data-ex="print(pcall(error, 'thrown through longjmp'))">pcall / error</button>
+          <button data-ex="co = coroutine.wrap(function() for i = 1, 3 do coroutine.yield(i) end end) print(co(), co(), co())">coroutines</button>
+          <button data-ex="print(string.pack('>I4d', 0xdeadbeef, 1/3):byte(1, -1))">string.pack</button>
+        </div>
+        <dl class="bin" data-bin="lua"></dl>
+      </div>
+      <div class="termbox" data-term="lua"></div>
+    </div>
+  </div>
+
+  <div class="panel" data-panel="qjs" hidden>
+    <div class="grid2">
+      <div class="side">
+        <h3>QuickJS 2025-04-26</h3>
+        <p>Bellard's engine, static musl. Its bytecode interpreter dispatches with computed <code>goto</code> through a 256-entry table:
+          187 indirect jumps that tiru routes through one shared <code>br_table</code>. The line editing and colours are QuickJS's own REPL.</p>
+        <div class="chips" data-for="qjs">
+          <button data-ex="[1, 2, 3].map(x => x ** 2)">map</button>
+          <button data-ex="class P { #x = 1; get x() { return this.#x } }; new P().x">private fields</button>
+          <button data-ex="2n ** 100n">BigInt</button>
+          <button data-ex="JSON.stringify({ a: [1, 2.5, 1e21], s: 'é' })">JSON</button>
+          <button data-ex="/(?<y>\d{4})-(?<m>\d\d)/.exec('2026-12').groups">regex</button>
+          <button data-ex="(function f(n) { return n < 2 ? n : f(n - 1) + f(n - 2) })(25)">fib(25)</button>
+        </div>
+        <dl class="bin" data-bin="qjs"></dl>
+      </div>
+      <div class="termbox" data-term="qjs"></div>
+    </div>
+  </div>
+</section>
+
+<section id="check" class="wrap">
+  <div class="shead"><h2>Correctness, checked in your tab</h2>
+    <p>The same reference outputs the repository's differential suite uses, recorded from the <b>same ELF files on native arm64 Linux</b> (Docker on an M4 Pro) or under the unkernel emulator.
+      Nothing here is compared against tiru's own earlier output.</p></div>
+  <div class="checks">
+    <div class="check" data-check="jq">
+      <div class="ch-head"><h3>jq: the upstream test suite</h3><button class="primary" data-run="jq">Run 838 tests</button></div>
+      <p>jq 1.8.1's own <code>--run-tests</code> files (jq.test, onig.test, man.test, …), as its release CI runs them. Native arm64 passes all 838.</p>
+      <div class="meter"><div class="fill" id="jq-fill"></div></div>
+      <p class="big"><b id="jq-pass">–</b> <span class="muted">passed</span> · <b id="jq-fail">–</b> <span class="muted">failed</span> · <span id="jq-file" class="muted"></span></p>
+      <pre class="out small" id="jq-log"></pre>
+    </div>
+    <div class="check" data-check="sqlite">
+      <div class="ch-head"><h3>sqlite3: two processes, one database file</h3><button class="primary" data-run="sqlite">Run</button></div>
+      <p>A 110-line SQL script (window functions, CTEs, JSON, printf edge cases, math), then two separate processes on an on-file database:
+        WAL, ATTACH, savepoints, VACUUM. The database files must have the same MD5 as when the same ELF ran under unkernel (also equal to native).</p>
+      <table class="rows" id="sq-rows"></table>
+    </div>
+    <div class="check" data-check="lua">
+      <div class="ch-head"><h3>Lua: correctness script</h3><button class="primary" data-run="lua">Run</button></div>
+      <p>Float formatting, libm, integer overflow, <code>string.pack</code>, <code>gsub</code> with callbacks, an error thrown 100 frames deep, <code>xpcall</code>, coroutines.</p>
+      <table class="rows" id="lua-rows"></table>
+    </div>
+    <div class="check" data-check="qjs">
+      <div class="ch-head"><h3>QuickJS: its own test files</h3><button class="primary" data-run="qjs">Run</button></div>
+      <p>Bellard's <code>test_language.js</code>, <code>test_builtin.js</code>, <code>test_bigint.js</code>, … and a script with classes, generators, async/await, Proxy and regexes.</p>
+      <table class="rows" id="qjs-rows"></table>
+    </div>
+  </div>
+  <p class="center"><button class="ghost" id="run-all">Run every check</button></p>
+</section>
+
+<section id="xlate" class="wrap">
+  <div class="shead"><h2>The translation, instruction by instruction</h2>
+    <p>Left: arm64 machine code grouped into the basic blocks tiru recovered, with successors, loop headers and resolved jump tables.
+      Right: the WebAssembly it emitted, nested into structured <code>block</code>/<code>loop</code>. Hover a row to see its counterpart, click to jump to it.
+      <span class="g flush">register flush</span> <span class="g reload">register reload</span> <span class="g pccheck">return-pc check</span> <span class="g entry">entry load</span>
+      mark the glue that keeps guest registers in Wasm globals across calls: most of the gap to a from-source build.</p></div>
+  <div class="xlate" id="xl">
+    <aside class="x-side">
+      <div class="x-pick">
+        <select id="x-prog" aria-label="program"><option value="sqlite3">sqlite3</option><option value="jq">jq (stripped: no symbols)</option><option value="lua">Lua</option><option value="qjs">QuickJS</option></select>
+        <input class="x-search" type="search" placeholder="search functions or 0x addresses" aria-label="search functions">
+        <select class="x-filter" aria-label="filter"><option value="">largest first</option><option value="jt">with jump tables</option><option value="irr">irreducible, repaired</option><option value="glue">most glue</option></select>
+      </div>
+      <p class="x-count muted"></p>
+      <ul class="x-list"></ul>
+    </aside>
+    <div class="x-main">
+      <div class="x-title"></div>
+      <ul class="x-facts"></ul>
+      <div class="x-cols">
+        <div><h4>arm64 <span class="muted">(llvm-objdump of the ELF)</span></h4><div class="x-left pane"></div></div>
+        <div><h4>Wasm <span class="muted">(module offset)</span></h4><div class="x-wasm pane"></div></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="race" class="wrap">
+  <div class="shead"><h2>Race: translated vs emulated</h2>
+    <p>The same ELF and the same workload, once as tiru's Wasm, once inside <a href="https://github.com/pithings/unkernel">unkernel</a>
+      (a real Linux kernel in Wasm with an aarch64 emulator that JIT-compiles hot code to Wasm). Both run in this tab, each in its own worker.</p></div>
+  <div class="race">
+    <div class="race-ctl">
+      <select id="race-w" aria-label="workload"></select>
+      <button class="primary" id="race-go">Start race</button>
+      <span class="muted" id="race-note"></span>
+    </div>
+    <div class="lane"><span class="who">tiru (AOT)</span><div class="track"><div class="runner" id="lane-tiru"></div></div><span class="t" id="t-tiru">–</span></div>
+    <div class="lane"><span class="who">unkernel (JIT)</span><div class="track"><div class="runner emu" id="lane-emu"></div></div><span class="t" id="t-emu">–</span></div>
+    <pre class="out small" id="race-out"></pre>
+  </div>
+  <h3>Recorded numbers</h3>
+  <p class="muted">Recorded 2026-12-10 on an Apple M4 Pro, Node 24.22.0, unkernel 0.2.0 (JIT on, guest wall clock, boot excluded). tiru is the warm steady state (compile excluded). Higher is better for tiru.</p>
+  <div class="tablewrap"><table class="data">
+    <thead><tr><th>program</th><th>workloads</th><th>unkernel ÷ tiru</th></tr></thead>
+    <tbody>
+      <tr><td>sqlite3</td><td>insert, query, window, compute, json (300k rows, 200k JSON docs)</td><td><b>7.6–9.1×</b> (cold, compile included: 4.9–5.7×)</td></tr>
+      <tr><td>jq</td><td>parse, print, group, regex, vm on a 26 MB GitHub event file</td><td><b>4.4–7.6×</b> (V8 default flags, whole process: 0.9–3.1×)</td></tr>
+      <tr><td>Lua</td><td>intloop, fib, tables, strings, floats</td><td><b>3.7–5.7×</b></td></tr>
+      <tr><td>QuickJS</td><td>10 benchmarks from bench.js</td><td><b>3.7–7.3×</b></td></tr>
+    </tbody></table></div>
+</section>
+
+<section id="limits" class="wrap">
+  <div class="shead"><h2>Honest limits</h2></div>
+  <div class="limits">
+    <div><h3>What it cannot run</h3><ul>
+      <li><b>Static executables only.</b> No dynamic linking, <code>dlopen</code> or shared objects yet.</li>
+      <li><b>One thread, one process.</b> No <code>clone</code>, <code>fork</code>, <code>exec</code>, <code>popen</code>; signals only end the process. Atomics are plain loads and stores.</li>
+      <li><b>No JITs in the guest.</b> Code generated at run time cannot be translated ahead of time.</li>
+      <li>Guest addresses are 32-bit; programs that tag high pointer bits break. SVE, MTE and MOPS are unsupported (glibc only picks them when the host advertises them; it does not).</li>
+      <li>The host is minimal: an in-memory file system here, no sockets, no <code>/proc</code>, deterministic <code>getrandom</code>, no shared <code>mmap</code>.</li>
+    </ul></div>
+    <div><h3>What it costs</h3><ul>
+      <li><b>2–4× slower than the same program compiled from source to Wasm</b> on the same engine: sqlite3 1.9–2.4×, Lua 1.3–3.5×, QuickJS 2.5–3.9×, jq 2.8–4.5× (vs wasmtime).
+        Guest registers cross calls through Wasm globals (the glue above); calling-convention recovery is the known fix, not built.</li>
+      <li><b>3.8–5.9× native</b> in steady state, <b>5.4–12.9×</b> for a whole cold process including V8's compile (<code>tests/bench-baseline.md</code>, M4 Pro, 2026-12-10).</li>
+      <li><b>Modules are big</b>: 4–8× the source build's code section (sqlite3 5.7 MB, 1.5 MB gzipped). Large translated functions stay in V8's baseline tier during one long call, and Firefox's baseline is slower still; re-entering (as a REPL does) gets the optimised tier.</li>
+    </ul></div>
+  </div>
+  <div class="tablewrap"><table class="data" id="bench">
+    <thead><tr><th>program</th><th>benchmark</th><th>native CPU ms</th><th>tiru, whole process</th><th>tiru, warm</th><th>÷ native</th><th>warm ÷ native</th></tr></thead>
+    <tbody>
+      <tr><td>lua</td><td>bench.lua</td><td>1450</td><td>10880</td><td>5743</td><td>7.50×</td><td>3.96×</td></tr>
+      <tr><td>sqlite3</td><td>compute.sql</td><td>230</td><td>1640</td><td>890</td><td>7.13×</td><td>3.87×</td></tr>
+      <tr><td>jq</td><td>reduce range(2000000)</td><td>343</td><td>4420</td><td>2035</td><td>12.89×</td><td>5.93×</td></tr>
+      <tr><td>qjs</td><td>bench.js</td><td>350</td><td>2010</td><td>1391</td><td>5.74×</td><td>3.97×</td></tr>
+    </tbody></table></div>
+  <p class="muted small">From <code>tests/bench-baseline.md</code>: CPU time, min of 3, Apple M4 Pro, Node 24.22.0, a loaded machine (compare ratios). Native for jq is the same ELF in an arm64 Linux VM; the others are macOS builds of the same source.</p>
+</section>
 </main>
-<script type="module" src="repl.ts"></script>
+
+<footer class="wrap foot">
+  <p>tiru: one Rust program, no dependencies, no LLVM. A64 decoder → function and jump-table recovery → structuring with irreducible-loop repair → register dataflow → Wasm bytes.
+    This page is static files; the guest runs in a Worker parked with <code>Atomics.wait</code> when the page is cross-origin isolated, otherwise on the main thread with JSPI.</p>
+</footer>
+<script type="module" src="app.ts"></script>
+</body>
 </html>

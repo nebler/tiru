@@ -1,0 +1,89 @@
+// Web Worker that runs one translated program. The page sends "load" once, then any number of "run" messages:
+// each run is a fresh guest process (new instance of the one compiled module) on an in-memory file system.
+//
+// stdin is either bytes (a pipe that ends) or interactive: then a blocking read(0) parks this worker with
+// Atomics.wait on a SharedArrayBuffer until the page writes a line into it (needs a cross-origin isolated page).
+import { LinuxHost } from "../host/core.ts";
+import { MemFs } from "../host/memfs.ts";
+
+interface Load { t: "load"; base: string }
+export interface RunMsg {
+  t: "run"; id: number; argv: string[]; cwd?: string; env?: string[]; tty?: boolean; winsize?: { rows: number; cols: number };
+  /** files to create before the run, base64 or bytes, keyed by absolute path */
+  files?: Record<string, string | Uint8Array>;
+  /** keep the file system between runs under this name (two sqlite processes on one database) */
+  fsId?: string;
+  stdin?: Uint8Array; sab?: SharedArrayBuffer;
+  /** files to send back after exit */
+  readBack?: string[];
+}
+
+let mod: WebAssembly.Module, elf: Uint8Array, meta: any;
+const fss = new Map<string, MemFs>();
+const b64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const post = (m: unknown, t: Transferable[] = []) => (self as any).postMessage(m, t);
+const sleepCell = globalThis.crossOriginIsolated ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+self.onmessage = async (ev: MessageEvent<Load | RunMsg>) => {
+  const m = ev.data;
+  if (m.t === "load") {
+    try {
+      const t0 = performance.now();
+      const [w, e, j] = await Promise.all(["prog.wasm", "prog.elf", "meta.json"].map((f) => fetch(m.base + f).then((r) => { if (!r.ok) throw new Error(`${f}: HTTP ${r.status}`); return r.arrayBuffer(); })));
+      const t1 = performance.now();
+      mod = await WebAssembly.compile(w);
+      elf = new Uint8Array(e); meta = JSON.parse(new TextDecoder().decode(j));
+      post({ t: "loaded", fetchMs: t1 - t0, compileMs: performance.now() - t1, wasmBytes: w.byteLength });
+    } catch (err) { post({ t: "error", msg: String(err) }); }
+    return;
+  }
+  runOne(m);
+};
+
+function runOne(m: RunMsg) {
+  let fs = m.fsId ? fss.get(m.fsId) : undefined;
+  if (!fs) { fs = new MemFs(); if (m.fsId) fss.set(m.fsId, fs); }
+  for (const [p, d] of Object.entries(m.files ?? {})) fs.writeFile(p, typeof d === "string" ? b64(d) : d);
+  // output: coalesced, posted at most every 40 ms while the guest runs (it never yields)
+  let out: { fd: number; b: Uint8Array }[] = []; let last = performance.now();
+  const flush = () => {
+    if (!out.length) return;
+    for (const fd of [1, 2]) {
+      const parts = out.filter((o) => o.fd === fd); if (!parts.length) continue;
+      const n = parts.reduce((s, o) => s + o.b.length, 0); const b = new Uint8Array(n); let k = 0;
+      for (const o of parts) { b.set(o.b, k); k += o.b.length; }
+      post({ t: "out", id: m.id, fd, b }, [b.buffer]);
+    }
+    out = []; last = performance.now();
+  };
+  const emit = (fd: number) => (b: Uint8Array) => { out.push({ fd, b }); if (performance.now() - last > 40) flush(); };
+  let stdin: any = { bytes: m.stdin ?? new Uint8Array(0) };
+  if (m.sab) {
+    const ctrl = new Int32Array(m.sab, 0, 2), data = new Uint8Array(m.sab, 8); // ctrl[0]: 1 = line ready; ctrl[1]: length, -1 = EOF
+    let pending = new Uint8Array(0);
+    stdin = { read: (max: number) => {
+      if (!pending.length) {
+        flush(); post({ t: "wait", id: m.id });
+        Atomics.wait(ctrl, 0, 0);
+        const n = ctrl[1]; pending = n < 0 ? new Uint8Array(0) : data.slice(0, n);
+        Atomics.store(ctrl, 0, 0); post({ t: "running", id: m.id });
+        if (n < 0) return pending;
+      }
+      const r = pending.subarray(0, max); pending = pending.subarray(r.length); return r;
+    } };
+  }
+  const host = new LinuxHost({
+    elf, meta, argv: m.argv, env: m.env, fs, cwd: m.cwd ?? "/", tty: m.tty, winsize: m.winsize, stdin,
+    stdout: emit(1), stderr: emit(2),
+    sleep: sleepCell ? (ms) => { Atomics.wait(sleepCell, 0, 0, ms); } : undefined,
+  });
+  const t0 = performance.now();
+  let code: number;
+  try { host.boot(new WebAssembly.Instance(mod, host.imports())); code = host.run(); }
+  catch (e) { emit(2)(new TextEncoder().encode(`[host] ${e}\n`)); code = 70; }
+  const ms = performance.now() - t0;
+  flush();
+  const files: Record<string, Uint8Array> = {};
+  for (const p of m.readBack ?? []) { try { files[p] = fs.readFile(p).slice(); } catch { /* missing */ } }
+  post({ t: "exit", id: m.id, code, ms, files });
+}

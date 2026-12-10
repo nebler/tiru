@@ -1,6 +1,10 @@
 // The differential suite: one command, one build.
 //
-//   node tests/suite.ts [--only lua,sqlite,jq-upstream,jq-diff,quickjs-bellard,quickjs-ng,neon] [--serial] [--no-build]
+//   node tests/suite.ts [--only lua,sqlite,jq-upstream,jq-diff,quickjs-bellard,quickjs-ng,neon] [--serial] [--no-build] [--browser]
+//
+// --browser additionally builds the showcase site (web/build.ts) and runs its headless check (web/check.ts --quick:
+// every program in a real browser tab, plus the in-page correctness checks); it is skipped if playwright-core is
+// not installed.
 //
 // 1. builds tiru (cargo build --release),
 // 2. translates every program in programs/bin (see programs/fetch.ts) into out/,
@@ -75,5 +79,11 @@ async function main() {
   for (const r of results) for (const f of r.failures) { bad++; if (bad <= 40) console.log(`\nFAIL ${r.group} / ${f.name}\n  ${f.msg}`); }
   const allP = results.reduce((s, r) => s + r.passed, 0), allT = results.reduce((s, r) => s + r.total, 0);
   console.log(`\n${allP}/${allT} checks passed in ${((performance.now() - t0) / 1000).toFixed(1)} s wall${bad ? `, ${bad} failures` : ""}`);
+  if (args.includes("--browser")) {
+    console.log("\nbrowser: building out/site and running web/check.ts --quick");
+    const b = spawnSync(process.execPath, [path.join(root, "web", "build.ts")], { stdio: ["ignore", "ignore", "inherit"] });
+    const c = b.status === 0 ? spawnSync(process.execPath, [path.join(root, "web", "check.ts"), "--quick"], { stdio: "inherit" }) : b;
+    if (c.status !== 0) bad++;
+  }
   process.exitCode = bad ? 1 : 0;
 }

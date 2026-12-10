@@ -15,7 +15,7 @@ QuickJS engines with output byte-identical to the same ELFs on native arm64 Linu
 | `host/core.ts` | platform-neutral Linux host: memory image, stack/auxv, brk/mmap, about 60 system calls; file calls go through an `fs`-shaped interface |
 | `host/node.ts` | Node adapter (real files via `node:fs`, CPU clocks) and command-line runner |
 | `host/memfs.ts` | in-memory file system for the browser |
-| `web/` | browser demo: Lua REPL (Worker + `Atomics.wait`, or JSPI), arm64 ↔ Wasm per-instruction map viewer, dev server |
+| `web/` | the showcase site: the four programs in the browser (Worker + `Atomics.wait`, or JSPI), in-page correctness checks, the arm64 ↔ Wasm translation view, a race against unkernel; `build.ts` builds it into `out/site/`, `serve.ts` serves it, `check.ts` drives it headless |
 | `programs/` | `fetch.ts` builds/downloads the guest programs into `programs/bin/` (git-ignored); `manifest.json` has the round 6 hashes |
 | `tests/` | the differential suite (`suite.ts`), its cases and recorded reference outputs, the NEON inline-asm test crate (`tests/neon`), the benchmark (`bench.ts`) |
 
@@ -39,14 +39,36 @@ offset map), `--no-names`, `--count-calls`, `--fntrace`; ablations `--trust-abi`
 `--no-share-tables`, `--eager-flush`. Host knobs are listed at the top of `host/node.ts` (`TIRU_TIME`, `TIRU_TTY`,
 `TIRU_STRACE`, …).
 
-Browser demo: `node web/prepare.ts && node web/serve.ts`, then open `http://127.0.0.1:8737/web/` (REPL) or
-`/web/map.html?fn=luaV_execute`. `node web/check.ts` is a headless smoke test if `playwright-core` is available.
+### The showcase site
+
+```sh
+node web/build.ts             # translates sqlite3, jq, lua, qjs into out/site/ with address maps, disassembly, test data
+node web/serve.ts             # http://127.0.0.1:8737/  (127.0.0.1 only; sends COOP/COEP)
+node web/check.ts [--shots]   # headless: every program, the in-page checks, the translation view, the race
+```
+
+`out/site/` is plain static files (about 90 MB, mostly the per-function map shards; each program loads only when
+used). It can go on any static host. Interactive prompts need a blocking `read(0)`; two ways are built in:
+
+- **Worker + `Atomics.wait`** (default when the page is cross-origin isolated): needs the headers
+  `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. `serve.ts` sends them;
+  `out/site/_headers` sets them on Netlify / Cloudflare Pages.
+- **JSPI on the main thread** (`?stdin=jspi`, and the fallback without those headers): `env.sys` is a
+  `WebAssembly.Suspending` import, so no headers are needed, but the tab is busy while the guest computes.
+
+Batch runs (jq, the checks) use a Worker without shared memory and work either way. The race panel loads unkernel's
+browser build from `vendor/unkernel/` if `build.ts` found it (`UNKERNEL_DIR`, default jom's `node_modules`);
+otherwise it shows the recorded numbers. `tiru --map` (format version 2) is what the translation view reads:
+per-instruction guest pc → Wasm offset, glue spans (register flush/reload, return-pc check, entry loads), blocks with
+successors and loop headers, and resolved jump tables. Verified in Chrome 159, Playwright's Firefox and WebKit
+(`node web/check.ts --browser=firefox|webkit`); screenshots in `web/screenshots/`.
 
 ## The differential suite
 
 ```sh
 node tests/suite.ts            # builds tiru, translates all programs, runs every group in parallel worker threads
 node tests/suite.ts --only jq-upstream,neon --no-build
+node tests/suite.ts --browser   # also builds the site and runs its headless browser check (needs playwright-core)
 cargo test && cargo clippy --all-targets
 ```
 
