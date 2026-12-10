@@ -7,6 +7,11 @@ dependencies decodes A64 instruction words, recovers functions and control flow,
 It runs unmodified Lua 5.4, the sqlite3 shell, the official `jq-linux-arm64` release binary (static glibc) and two
 QuickJS engines with output byte-identical to the same ELFs on native arm64 Linux (or under unkernel).
 
+It also runs **dynamically linked programs from stock Alpine packages** (jq + libjq + oniguruma, sqlite3 +
+libsqlite3 + readline, Lua 5.4, CPython 3.12 with `dlopen`ed extension modules and OpenSSL, C++ with libstdc++
+exceptions): every ELF file is translated once into its own position-independent module, and the guest's own musl
+`ld.so` loads and relocates them. See [docs/shared-libraries.md](docs/shared-libraries.md).
+
 ## Layout
 
 | Path | What |
@@ -16,7 +21,8 @@ QuickJS engines with output byte-identical to the same ELFs on native arm64 Linu
 | `host/node.ts` | Node adapter (real files via `node:fs`, CPU clocks) and command-line runner |
 | `host/memfs.ts` | in-memory file system for the browser |
 | `web/` | browser demo: Lua REPL (Worker + `Atomics.wait`, or JSPI), arm64 ↔ Wasm per-instruction map viewer, dev server |
-| `programs/` | `fetch.ts` builds/downloads the guest programs into `programs/bin/` (git-ignored); `manifest.json` has the round 6 hashes |
+| `programs/` | `fetch.ts` builds/downloads the guest programs into `programs/bin/` (git-ignored); `manifest.json` has the round 6 hashes; `alpine.ts` fetches Alpine aarch64 packages in Docker into `programs/alpine/root/` (git-ignored) |
+| `docs/` | `shared-libraries.md`: PIC translation, loading through the guest's ld.so, what works |
 | `tests/` | the differential suite (`suite.ts`), its cases and recorded reference outputs, the NEON inline-asm test crate (`tests/neon`), the benchmark (`bench.ts`) |
 
 ## Build and run
@@ -32,6 +38,14 @@ node programs/fetch.ts                    # builds lua, sqlite3, qjs, ngqjs, neo
 
 target/release/tiru programs/bin/lua.guest -o out/lua.wasm > out/lua.json
 node host/node.ts out/lua.wasm out/lua.json programs/bin/lua.guest -e 'print(_VERSION)'
+```
+
+Dynamically linked programs from an unpacked root file system (modules are translated on first use into
+`out/modcache`):
+
+```sh
+node programs/alpine.ts                   # Docker: Alpine 3.22 aarch64 jq, sqlite, lua5.4, python3 + test programs
+node host/node.ts --root programs/alpine/root /usr/bin/python3 -c 'import json; print(json.dumps([1, 2]))'
 ```
 
 `tiru --help`-style usage is printed when run without arguments. Useful flags: `--map out.json` (guest pc → Wasm
@@ -61,9 +75,12 @@ round 6 binaries and on binaries rebuilt from source by `programs/fetch.ts` alik
 | `jq-diff` | 69 cases over GitHub event JSON (paths, regex, dates, number formatting, errors, flags): stdout, stderr, exit code | the same ELF on native arm64 Linux (Docker), recorded in round 6 |
 | `quickjs-bellard`, `quickjs-ng` | t1.js plus the engines' own test files (8 + 23 cases) | the same ELFs on native arm64 Linux (Docker), `tests/record-native.ts` |
 | `browser-host` | Lua and the sqlite file database through `host/memfs.ts` (the browser path) | as above |
-| `neon` | 116 NEON instructions × 6 inputs in inline asm, one line per result | the program run natively on the Mac; the first 510 lines are round 6's recording |
+| `neon` | 120 NEON instructions × 6 inputs in inline asm, one line per result | the program run natively on the Mac; the first 510 lines are round 6's recording |
+| `alpine` | stock Alpine programs, dynamically linked: a PIE/.so/dlopen/TLS demo, non-PIE, static PIE, C++ exceptions across a .so, Lua, CPython, the sqlite tests | the same files natively in arm64 Alpine (Docker), `tests/record-native.ts alpine` |
+| `alpine-jq` | Alpine's jq 1.8.2 (libjq, oniguruma): the 838 upstream tests and the 69 jq-diff cases | as above |
 
-All **1650 / 1650** checks pass. A failure prints where the output first differs.
+All **2592 / 2592** checks pass (the `alpine` groups need `node programs/alpine.ts` first). A failure prints where
+the output first differs.
 
 ## Performance baseline
 
@@ -73,9 +90,9 @@ of large translated modules add a lot for short runs (jq is the worst case).
 
 ## Current limits
 
-- **Static executables only.** No dynamic linking, `dlopen` or shared objects (PIE analysis works, loading does not).
-- **No threads, `fork`, `exec`, signals or `popen`.** `clone` is not implemented; `ldaxr/stlxr` are plain
-  loads/stores (valid for one thread). Self-signals with a fatal default end the process with 128+signal.
+- **Dynamic linking through the guest's own ld.so** (musl tested): see docs/shared-libraries.md for its limits.
+- **Threads are cooperative**: a new thread runs to completion when another would block in `futex`; no preemption.
+  No `fork`, `exec`, signals or `popen`. `ldaxr/stlxr` are plain loads/stores. Self-signals with a fatal default end the process with 128+signal.
 - **Host semantics are minimal.** One process, `mmap` of files copies the bytes (no shared mappings), record locks
   are always granted, `ppoll` reports nothing pending, `getrandom` is deterministic, no sockets, no `/proc`.
 - **NEON coverage is what real programs needed** (glibc and musl string routines, clang autovectorisation in
