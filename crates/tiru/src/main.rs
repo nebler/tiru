@@ -1054,32 +1054,20 @@ fn main() {
     let mut data_taken: Vec<(u64, u64)> = Vec::new();
     if p.elf.etype == 3 || p.elf.has_dynamic { for &(wher, add) in &p.elf.relative { if p.intext(add) && p.info(add).ok { data_taken.push((wher, add)) } } }
     else { for s in &p.elf.segs { if s.flags & 1 != 0 { continue } let mut a = (s.vaddr + 7) & !7; while a + 8 <= s.vaddr + s.filesz { let v = p.elf.u64at(a).unwrap(); if p.intext(v) && p.info(v).ok { data_taken.push((a, v)) } a += 8; } } }
-    // label-set fallback: an unresolved `br` fed by a scaled 8-byte table load may go to any address-taken label inside its own function
+    // label-set fallback: an unresolved `br` may go to any address-taken label inside its own function. Typically fed by a
+    // scaled 8-byte table load nearby, but the load of a computed-goto target can also be far from the `br` (hoisted, or
+    // kept in a register across a long handler), so every unresolved `br` in a function with address-taken labels gets
+    // the label set; a target outside the set still leaves through the indirect-jump fallback (a real tail call)
     let fde_starts: HashSet<u64> = p.elf.fdes.iter().map(|f| f.0).collect();
     let mut label_targets: HashSet<u64> = HashSet::new(); let mut n_labelset = 0;
     if use_fde {
         let taken: BTreeSet<u64> = data_taken.iter().map(|x| x.1).collect();
         for k in 3..p.infos.len() {
             let a = lo + 4 * k as u64;
-            let Ctl::JumpReg(r) = p.infos[k].ctl else { continue };
-            if !p.infos[k].ok || p.tables.contains_key(&a) { continue }
-            // the register must come from a scaled 8-byte register-offset load: search back through straight-line code
-            // for its nearest definition (clang may move the loaded target through several registers before the br)
-            let is_tload = |w: u32, r: u8| w & 0x3F20_0C00 == 0x3820_0800 && w >> 30 == 3 && (w >> 22) & 3 == 1 && (w >> 26) & 1 == 0 && (w >> 12) & 1 == 1 && (w & 31) as u8 == r;
-            let mut tl = false; let mut rr = r;
-            for j in 1..=24usize {
-                if j > k { break } let pi = &p.infos[k - j]; if !pi.ok || !matches!(pi.ctl, Ctl::Next) { break }
-                if (pi.defs >> rr) & 1 == 1 {
-                    let w = pi.word;
-                    if is_tload(w, rr) { tl = true; break }
-                    if w & 0xFFE0_FFE0 == 0xAA00_03E0 && ((w >> 16) & 31) != 31 { rr = ((w >> 16) & 31) as u8; continue } // mov rr, rm: follow the copy
-                    break;
-                }
-            }
-            if !tl { continue }
+            if !matches!(p.infos[k].ctl, Ctl::JumpReg(_)) || !p.infos[k].ok || p.tables.contains_key(&a) { continue }
             let Some((fs, fe)) = p.elf.fde_of(a) else { continue };
             let targets: Vec<u64> = taken.range(fs + 4..fe).copied().filter(|t| !fde_starts.contains(t) && !calls.contains(t)).collect();
-            if targets.len() < 2 { continue }
+            if targets.is_empty() { continue }
             label_targets.extend(targets.iter().copied()); n_labelset += 1;
             p.tables.insert(a, Table { labelset: true, targets, tbl: 0, esize: 8, absolute: false, bounded: false, hoisted: false, anchor_insn: 0 });
         }
