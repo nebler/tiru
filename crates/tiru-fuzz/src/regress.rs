@@ -1,0 +1,21 @@
+// Minimised sequences of translator bugs the fuzzers found. The suite runs them (as `regress.elf`, next to the
+// fixed-seed cases) on the initial state of the given case seed; tests/fuzz/expected.json holds the native results.
+// Words were assembled with zig cc (LLVM) from the text in the comments.
+
+/// (what it checks, case seed for the initial registers and memory, instruction words)
+pub const INSN: &[(&str, u64, &[u32])] = &[
+    // csinc x25, xzr, xzr, nv ; csinc w8, wzr, wzr, al ; csinv w26, wzr, wzr, al ; csinv x13, xzr, xzr, nv
+    ("csinc/csinv zr, zr with AL/NV select the first operand (0), not the cset/csetm result", 3, &[0x9a9f_f7f9, 0x1a9f_e7e8, 0x5a9f_e3fa, 0xda9f_f3ed]),
+    // movz x0, #0x7ff4, lsl #48 ; fmov d1, x0 (sNaN) ; fmov d2, #1.0 ; fminnm d3, d1, d2 ; fmaxnm d4, d2, d1 ;
+    // movz x0, #0x7ff8, lsl #48 ; fmov d5, x0 (qNaN) ; fmaxnm d6, d5, d2 ; fminnm d7, d2, d5 ;
+    // movz w0, #0x7fa0, lsl #16 ; fmov s8, w0 (sNaN) ; fmov s9, #1.0 ; fmaxnm s10, s8, s9 ; fminnm s11, s9, s8 ; fmaxnm d12, d1, d5
+    ("fmaxnm/fminnm: a signalling NaN is propagated (quieted), only a quiet NaN gives way to a number", 3,
+     &[0xd2ef_fe80, 0x9e67_0001, 0x1e6e_1002, 0x1e62_7823, 0x1e61_6844, 0xd2ef_ff00, 0x9e67_0005, 0x1e62_68a6, 0x1e65_7847, 0x52af_f400, 0x1e27_0008, 0x1e2e_1009, 0x1e29_690a, 0x1e28_792b, 0x1e65_682c]),
+    // movz x0, #0x7ff0, lsl #48 ; fmov d13, x0 (inf) ; movi d14, #0 ; fmov d2, #1.0 ; fnmadd d15, d13, d14, d2 (default NaN, positive) ;
+    // movz x0, #0x8000, lsl #48 ; fmov d16, x0 (-0) ; fnmadd d17, d14, d14, d16 (+0) ; fnmsub d18, d13, d14, d2 ; fmsub d19, d13, d14, d2 ;
+    // fmov s9, #1.0 ; fnmadd s20, s9, s9, s9 ; fnmadd d21, d1, d2, d2
+    ("fnmadd negates its operands, not the result (default NaN sign, sign of exact zero sums)", 3,
+     &[0xd2ef_fe00, 0x9e67_000d, 0x2f00_e40e, 0x1e6e_1002, 0x1f6e_09af, 0xd2f0_0000, 0x9e67_0010, 0x1f6e_41d1, 0x1f6e_89b2, 0x1f4e_89b3, 0x1e2e_1009, 0x1f29_2534, 0x1f62_0835]),
+    // adr x0, #12 (makes the cbz below a function entry: a split point) ; cmp x1, x2 ; nop ; cbz x3, #8 ; nop ; cset w4, lt
+    ("condition flags survive a split point followed by a conditional branch before their use", 5, &[0x1000_0060, 0xeb02_003f, 0xd503_201f, 0xb400_0043, 0xd503_201f, 0x1a9f_a7e4]),
+];
