@@ -1,6 +1,7 @@
 // The differential suite: one command, one build.
 //
 //   node tests/suite.ts [--only lua,sqlite,jq-upstream,jq-diff,quickjs-bellard,quickjs-ng,neon] [--serial] [--no-build]
+//   TIRU_FLAGS="--reentry-period 1" node tests/suite.ts     (extra translator flags, e.g. to run the suite on an ablation)
 //
 // 1. builds tiru (cargo build --release),
 // 2. translates every program in programs/bin (see programs/fetch.ts) into out/,
@@ -23,7 +24,8 @@ if (!isMainThread) {
 function translate(name: string, tiru: string): Promise<{ name: string; ok: boolean; ms: number; stats?: Record<string, number>; err?: string }> {
   return new Promise((res) => {
     const t0 = performance.now();
-    const p = spawn(tiru, [path.join(programsBin, `${name}.guest`), "-o", path.join(outDir, `${name}.wasm`)], { stdio: ["ignore", "pipe", "pipe"] });
+    const extra = (process.env.TIRU_FLAGS ?? "").split(" ").filter(Boolean);
+    const p = spawn(tiru, [path.join(programsBin, `${name}.guest`), "-o", path.join(outDir, `${name}.wasm`), ...extra], { stdio: ["ignore", "pipe", "pipe"] });
     let out = "", err = "";
     p.stdout.on("data", (d) => (out += d)); p.stderr.on("data", (d) => (err += d));
     p.on("close", (code) => {
