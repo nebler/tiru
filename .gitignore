@@ -1,0 +1,6 @@
+/target
+/programs/bin/
+/programs/build/
+/out/
+node_modules/
+*.cpuprofile
