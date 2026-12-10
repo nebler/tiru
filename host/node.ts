@@ -40,6 +40,13 @@ export class ModuleCache {
     if (!this.stamp) { try { const st = fs.statSync(this.tiru); this.stamp = `${st.size.toString(36)}${Math.floor(st.mtimeMs).toString(36)}`; } catch { this.stamp = "none"; } }
     return { h, wasm: path.join(this.dir, `${h}-${this.stamp}.wasm`), json: path.join(this.dir, `${h}-${this.stamp}.json`) };
   }
+  /** delete entries made by other tiru builds */
+  prune(): number {
+    if (!fs.existsSync(this.dir)) return 0;
+    this.entry(new Uint8Array(0), "");
+    let n = 0; for (const f of fs.readdirSync(this.dir)) if (/^[0-9a-f]{64}-/.test(f) && !f.startsWith(`${f.slice(0, 64)}-${this.stamp}.`)) { fs.rmSync(path.join(this.dir, f), { force: true }); n++; }
+    return n;
+  }
   /** tiru's command line for a cache miss (writes to a unique temporary file, then renames: safe across processes) */
   command(src: string, e: { wasm: string; json: string }): { argv: string[]; finish: (stdout: Buffer | string) => Record<string, number> } {
     const tmp = `${e.wasm}.${process.pid}.${Math.random().toString(36).slice(2)}`;

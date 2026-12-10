@@ -40,6 +40,7 @@ function translate(name: string, tiru: string): Promise<{ name: string; ok: bool
 /** translate every ELF file of the Alpine root into the module cache (in parallel), so guests find them there */
 async function pretranslateAlpine(tiru: string) {
   const cache = new ModuleCache(undefined, tiru);
+  const pruned = cache.prune();
   const files = elfFiles(alpineRoot);
   const rows: string[] = []; let totalMs = 0, totalIn = 0, totalOut = 0;
   const t0 = performance.now();
@@ -54,7 +55,7 @@ async function pretranslateAlpine(tiru: string) {
   });
   const queue = [...files]; const workers = Array.from({ length: 6 }, async () => { while (queue.length) await one(queue.shift()!); });
   await Promise.all(workers);
-  console.log(`\nAlpine root: ${files.length} ELF files (PIC mode, module cache ${path.relative(root, cache.dir)})`);
+  console.log(`\nAlpine root: ${files.length} ELF files (PIC mode, module cache ${path.relative(root, cache.dir)}${pruned ? `, ${pruned} stale files removed` : ""})`);
   for (const r of rows.sort()) console.log(r);
   console.log(`  total ${(totalIn / 1e6).toFixed(1)} MB text -> ${(totalOut / 1e6).toFixed(1)} MB wasm, ${(totalMs / 1000).toFixed(1)} s translation CPU (wall ${((performance.now() - t0) / 1000).toFixed(1)} s)`);
 }
