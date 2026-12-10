@@ -91,6 +91,12 @@ export interface HostOptions {
 }
 
 export class GuestExit { code: number; constructor(code: number) { this.code = code; } }
+/** SYS_exit from a thread other than the first: unwinds that thread's nested run */
+class ThreadExit {}
+/** a host error that must end the guest rather than become an errno */
+class Fatal extends Error {}
+/** a thread created by clone, not yet run: its register file and CLONE_CHILD_CLEARTID address */
+interface Thread { tid: number; regs: (number | bigint)[]; ctid: number }
 
 const E = { PERM: -1, NOENT: -2, BADF: -9, NOMEM: -12, ACCES: -13, EXIST: -17, NOTDIR: -20, ISDIR: -21, INVAL: -22, NOTTY: -25, SPIPE: -29, RANGE: -34, NOSYS: -38, NOTEMPTY: -39, LOOP: -40 };
 const ERRNO: Record<string, number> = { EPERM: E.PERM, ENOENT: E.NOENT, EBADF: E.BADF, EACCES: E.ACCES, EEXIST: E.EXIST, ENOTDIR: E.NOTDIR, EISDIR: E.ISDIR, EINVAL: E.INVAL, ENOTEMPTY: E.NOTEMPTY, ELOOP: E.LOOP };
@@ -152,6 +158,11 @@ export class LinuxHost {
   o: HostOptions;
   cwd: string;
   private stdinBuf: Uint8Array = new Uint8Array(0);
+  // Threads are cooperative and run to completion: clone records the new thread; when a thread would block on a
+  // futex (or yields), a waiting thread runs inside that system call until it exits, with the caller's register
+  // file saved and restored around it. No preemption: a thread that waits for a thread below it on the stack
+  // (for example for a lock its creator holds) cannot make progress and ends the process with an error.
+  private pending: Thread[] = []; private tid = 1; private nextTid = 2;
   constructor(o: HostOptions) {
     this.o = o; this.cwd = o.cwd ?? ".";
     this.fds.set(0, { kind: "stdin", h: -1, pos: null, refs: 1 });
@@ -287,6 +298,27 @@ export class LinuxHost {
       if (info.etype === 3) this.instantiate(elf, f!.path ?? `fd${fd}`, addr - minVa);
     }
     return addr;
+  }
+
+  /** the register file (raw global values; pc, tpidr, fpcr, fpsr included) */
+  private regFile(): (number | bigint)[] { return Array.from({ length: NGLOBAL }, (_, g) => (this.regs ? this.regs[g].value : this.ex["g" + g].value)); }
+  private setRegFile(v: (number | bigint)[]) { v.forEach((x, g) => { if (this.regs) this.regs[g].value = x; else this.ex["g" + g].value = x; }); }
+  /** clone of a thread (CLONE_VM): record it with the caller's registers, the new stack and TLS, x0 = 0 */
+  private clone(flags: number, stack: number, ptid: number, tls: number, ctid: number): number {
+    if (!(flags & 0x100) || this.o.meta.regmem) return E.NOSYS; // no fork
+    const tid = this.nextTid++; const regs = this.regFile();
+    regs[0] = 0n; regs[31] = BigInt(stack); if (flags & 0x80000) regs[101] = BigInt(tls); // CLONE_SETTLS
+    if (flags & 0x100000) this.dv.setInt32(ptid, tid, true); // CLONE_PARENT_SETTID
+    if (flags & 0x1000000) this.dv.setInt32(ctid, tid, true); // CLONE_CHILD_SETTID
+    this.pending.push({ tid, regs, ctid: flags & 0x200000 ? ctid : 0 }); // CLONE_CHILD_CLEARTID
+    return tid;
+  }
+  /** run a pending thread to its SYS_exit, nested inside the current system call */
+  private runThread(t: Thread) {
+    const saved = this.regFile(), savedTid = this.tid;
+    this.setRegFile(t.regs); this.tid = t.tid;
+    try { this.ex.run(); } catch (e) { if (!(e instanceof ThreadExit)) throw e; } finally { this.setRegFile(saved); this.tid = savedTid; this.refresh(); }
+    if (t.ctid) this.dv.setInt32(t.ctid, 0, true);
   }
 
   /** PIC mode: instantiate the translated module of an ELF file placed at `base` (shared memory, table, registers) */
@@ -445,9 +477,23 @@ export class LinuxHost {
           if (x2) this.fsx.utimesSync(p, ts(0), ts(16)); else { const now = Date.now() / 1000; this.fsx.utimesSync(p, now, now); }
           return 0n;
         }
-        case 93: case 94: throw new GuestExit(x0 & 0xff); // exit, exit_group
-        case 96: case 172: case 178: return 1n; // set_tid_address, getpid, gettid
-        case 98: case 99: case 124: case 134: case 135: case 226: case 233: return 0n; // futex, set_robust_list, sched_yield, rt_sigaction, rt_sigprocmask, mprotect, madvise
+        case 93: if (this.tid !== 1) throw new ThreadExit(); throw new GuestExit(x0 & 0xff); // exit (a thread, or the process)
+        case 94: throw new GuestExit(x0 & 0xff); // exit_group
+        case 96: case 178: return B(this.tid); // set_tid_address, gettid
+        case 172: return 1n; // getpid
+        case 98: { // futex: a wait that would block runs a pending thread instead
+          const op = x1 & 0x7f;
+          if ((op === 0 || op === 9) && this.nextTid > 2) {
+            if (dv.getInt32(x0, true) !== Number(BigInt.asIntN(32, a2))) return B(-11); // EAGAIN
+            if (this.pending.length) { this.runThread(this.pending.shift()!); return 0n; }
+            if (x3) return B(-110); // ETIMEDOUT
+            throw new Fatal(`thread ${this.tid}: futex wait at 0x${x0.toString(16)} with no runnable thread (cooperative threads cannot wait for their creator)`);
+          }
+          return 0n;
+        }
+        case 124: { const t = this.pending.shift(); if (t) this.runThread(t); return 0n; } // sched_yield
+        case 220: return B(this.clone(x0, x1, x2, x3, Number(BigInt.asUintN(64, a4)))); // clone
+        case 99: case 134: case 135: case 226: case 233: return 0n; // set_robust_list, rt_sigaction, rt_sigprocmask, mprotect, madvise
         case 101: case 115: { // nanosleep, clock_nanosleep
           const p = n === 101 ? x0 : x2; const ms = Number(dv.getBigInt64(p, true)) * 1000 + Number(dv.getBigInt64(p + 8, true)) / 1e6;
           if (ms > 0 && this.o.sleep) this.o.sleep(ms); return 0n;
@@ -479,7 +525,7 @@ export class LinuxHost {
         default: return B(E.NOSYS);
       }
     } catch (e) {
-      if (e instanceof GuestExit) throw e;
+      if (e instanceof GuestExit || e instanceof ThreadExit || e instanceof Fatal) throw e;
       return B(errno(e));
     }
   }

@@ -1149,6 +1149,12 @@ fn main() {
     let mut true_entries: HashSet<u64> = seeds.iter().copied().collect(); true_entries.extend(calls.iter().copied());
     // return sites of setjmp become entry points so a longjmp can re-enter there
     for k in 0..p.infos.len() { if let Ctl::Call(t) = p.infos[k].ctl { if p.infos[k].ok && setjmp_fns.contains(&t) { let r = lo + 4 * k as u64 + 4; if p.intext(r) { p.setjmp_sites.insert(r); seeds.insert(r); } } } }
+    // the instruction after `svc` with x8 = SYS_clone is where a new thread starts (the host runs threads from there)
+    for k in 0..p.infos.len() {
+        if !p.infos[k].ok || !matches!(p.infos[k].ctl, Ctl::Svc) { continue }
+        let mut j = k;
+        while j > 0 && k - j < 8 { j -= 1; let i = &p.infos[j]; if !i.ok || !matches!(i.ctl, Ctl::Next) { break } if (i.defs >> 8) & 1 == 1 { if i.word & 0x7FFF_FFFF == 0x5280_1B88 { let r = lo + 4 * k as u64 + 4; if p.intext(r) { seeds.insert(r); } } break } }
+    }
     let mut fde_unreferenced = 0;
     if use_fde { for f in &p.elf.fdes { if p.intext(f.0) && p.info(f.0).ok { if !true_entries.contains(&f.0) { fde_unreferenced += 1 } seeds.insert(f.0); } } }
     p.true_entries = true_entries;
