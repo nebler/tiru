@@ -59,7 +59,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
         let tr = run_tiru(&elfs, Duration::from_secs(30));
         for (k, e) in elfs.iter().enumerate() {
             let (n, t) = (&nat[k], &tr[k]);
-            if n.code == 124 || n.code < 0 { println!("GENERATOR: {} timed out or failed natively (code {})", e.display(), n.code); round_fail = true; continue }
+            if n.code == 124 || n.code < 0 || n.code >= 128 { println!("GENERATOR: {} timed out or died natively (code {}; zig's -O0 includes UBSan, which aborts on undefined behaviour): {}", e.display(), n.code, n.err.lines().next().unwrap_or("")); round_fail = true; continue }
             nrun += 1;
             if n.code == t.code && n.out == t.out { continue }
             nfail += 1; round_fail = true;
@@ -105,7 +105,7 @@ pub fn reduce(seed: u64, opt: &str, dir: &Path) -> Result<String, String> {
         let ok: Vec<usize> = (0..jobs.len()).filter(|&k| cres[k].is_ok() && translate(&jobs[k].1).is_ok()).collect();
         let elfs: Vec<PathBuf> = ok.iter().map(|&k| jobs[k].1.clone()).collect();
         let nat = run_native(&rd, &elfs, 30)?; let tr = run_tiru(&elfs, Duration::from_secs(30));
-        let hit = (0..elfs.len()).find(|&j| nat[j].code >= 0 && nat[j].code != 124 && (nat[j].code != tr[j].code || nat[j].out != tr[j].out));
+        let hit = (0..elfs.len()).find(|&j| (0..124).contains(&nat[j].code) && (nat[j].code != tr[j].code || nat[j].out != tr[j].out));
         let _ = std::fs::remove_dir_all(&rd);
         match hit { Some(j) => { skip = cands[ok[j]].clone(); println!("reduce round {round}: {} of {n} statements left", n - skip.len()) } None => break }
     }

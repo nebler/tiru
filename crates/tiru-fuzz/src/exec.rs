@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 pub const IMAGE: &str = "node:24-bookworm-slim";
 
 pub fn root() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("workspace root") }
-pub fn tiru_bin() -> PathBuf { root().join("target/release/tiru") }
+/// the translator under test: target/release/tiru, or $TIRU_BIN (e.g. an older build, to reduce a fixed bug)
+pub fn tiru_bin() -> PathBuf { std::env::var("TIRU_BIN").map(PathBuf::from).unwrap_or_else(|_| root().join("target/release/tiru")) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome { pub code: i32, pub out: Vec<u8>, pub err: String }

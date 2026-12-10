@@ -20,6 +20,8 @@ mod insn;
 mod regress;
 mod rng;
 mod suite;
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
 use std::time::Duration;

@@ -18,7 +18,8 @@ const KS: &[&str] = &["0", "1", "2", "3", "7", "0xff", "0x80", "0x7fffffff", "0x
 
 impl G<'_> {
     fn line(&mut self, s: &str) { for _ in 0..self.ind { self.out.push_str("  ") } self.out.push_str(s); self.out.push('\n') }
-    fn k(&mut self) -> String { if self.r.chance(1, 3) { format!("{}ull", self.r.next() >> self.r.below(64)) } else { self.r.pick(KS).to_string() } }
+    // every constant is 64-bit unsigned: an int literal would make shifts by up to 63 undefined (and int varargs to vsum)
+    fn k(&mut self) -> String { if self.r.chance(1, 3) { format!("{}ull", self.r.next() >> self.r.below(64)) } else { let k = self.r.pick(KS); if k.ends_with('l') { k.to_string() } else { format!("{}ull", k.trim_end_matches('u')) } } }
     fn var(&mut self) -> String {
         match self.r.u32(6) { 0 => "a".into(), 1 => "b".into(), 2 => format!("v{}", self.r.u32(4)), 3 => format!("g[{}]", self.r.u32(8)), 4 => format!("loc[{}]", self.r.u32(8)), _ => format!("v{}", self.r.u32(4)) }
     }
