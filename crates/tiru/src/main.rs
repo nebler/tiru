@@ -665,7 +665,11 @@ impl<'a> FnCtx<'a> {
                     self.pc_check(a + 4);
                     let rl = self.reload[&a]; self.reload_regs(rl, stats); self.em.fsrc = FSrc::None;
                 }
-                _ => { lift(&mut self.em, a, inf.word).expect("lift failed on previously ok insn"); }
+                _ => {
+                    // round 6 coverage probe: TIRU_COV=<file of hex instruction words> calls trap(pc | 1<<62) before each such instruction
+                    if cov_words().contains(&inf.word) { self.em.i64c((a | (1u64 << 62)) as i64); self.em.call(F_TRAP) }
+                    lift(&mut self.em, a, inf.word).expect("lift failed on previously ok insn");
+                }
             }
             a += 4;
         }
@@ -1051,4 +1055,13 @@ fn main() {
         let mut v: Vec<(u32, u32)> = reach_bad.into_iter().collect(); v.sort_by(|a, b| b.1.cmp(&a.1));
         for (w, c) in v.iter().take(400) { eprintln!("BAD {:08x} x{}", w, c) }
     }
+}
+
+// round 6: instruction words to instrument with a coverage probe (TIRU_COV names a file of hex words, one per line)
+fn cov_words() -> &'static HashSet<u32> {
+    static S: std::sync::OnceLock<HashSet<u32>> = std::sync::OnceLock::new();
+    S.get_or_init(|| match std::env::var("TIRU_COV") {
+        Ok(p) => std::fs::read_to_string(p).unwrap_or_default().split_whitespace().filter_map(|w| u32::from_str_radix(w, 16).ok()).collect(),
+        Err(_) => HashSet::new(),
+    })
 }

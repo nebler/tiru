@@ -539,18 +539,70 @@ fn simd_ldst(e: &mut Em, i: u32) -> Result<(), String> {
     let ta = e.tmp(I32);
     e.xs(rn); e.op(0xA7); e.lset(ta);
     let nbytes: i64;
+    // per-lane helpers (round 6): element load into a v128 lane / element store from a lane
+    let lane_ld = [0x2Du8, 0x2F, 0x28, 0x29]; let lane_rep = [0x17u32, 0x1A, 0x1C, 0x1E];
+    let lane_ext = [0x16u32, 0x19, 0x1B, 0x1D]; let lane_st = [0x3Au8, 0x3B, 0x36, 0x37];
     if (i >> 24) & 1 == 0 {
-        // multiple structures: only LD1/ST1 with one register (opcode 0111)
-        if (i >> 12) & 0xF != 7 { return bad() }
-        nbytes = if q { 16 } else { 8 };
-        if l { e.load_v(if q { 4 } else { 3 }, ta, 0, rt) } else { e.store_v(if q { 4 } else { 3 }, ta, 0, rt) }
+        // multiple structures. opcode: 0111/1010/0110/0010 = LD1/ST1 with 1-4 regs; 1000 LD2, 0100 LD3, 0000 LD4
+        let opcode = (i >> 12) & 0xF;
+        let (nregs, interleave) = match opcode { 7 => (1, 1), 10 => (2, 1), 6 => (3, 1), 2 => (4, 1), 8 => (2, 2), 4 => (3, 3), 0 => (4, 4), _ => return bad() };
+        let rbytes: i64 = if q { 16 } else { 8 };
+        nbytes = rbytes * nregs as i64;
+        if interleave == 1 {
+            for r in 0..nregs {
+                let reg = (rt + r) % 32; let off = (r as i64 * rbytes) as i32;
+                if l { e.load_v(if q { 4 } else { 3 }, ta, off, reg) } else { e.store_v(if q { 4 } else { 3 }, ta, off, reg) }
+            }
+        } else if l && nregs == 2 && std::env::var("TIRU_LD2_SCALAR").is_err() {
+            // LD2 fast path: one or two v128 loads and one i8x16.shuffle per register (sqlite's balance() runs this ~3M times per 300k inserts)
+            if q == false && size == 3 { return bad() }
+            let es = 1u32 << size; let nb = rbytes as u32;
+            let a = e.tmp(V128); let b = e.tmp(V128);
+            e.lget(ta); e.simd(0x00); e.op(0); e.op(0); e.lset(a);
+            if q { e.lget(ta); e.i32c(16); e.op(0x6A); e.simd(0x00); e.op(0); e.op(0); e.lset(b) }
+            for r in 0..2u32 {
+                e.lget(a); e.lget(if q { b } else { a }); e.simd(0x0D);
+                for j in 0..16u32 { if j < nb { let k = j / es; e.op(((k * 2 + r) * es + j % es) as u8) } else { e.op(0) } }
+                e.setvq(q, (rt + r as usize) % 32);
+            }
+        } else {
+            // LDn/STn: element k of register r lives at (k*n + r) * esize
+            if q == false && size == 3 { return bad() }
+            let es = 1i32 << size; let nel = (rbytes as i32) / es;
+            for r in 0..nregs {
+                let reg = (rt + r) % 32;
+                if l {
+                    e.i64c(0); e.simd(0x12);
+                    for k in 0..nel { e.lget(ta); e.i32c((k * nregs as i32 + r as i32) * es); e.op(0x6A); e.ld(lane_ld[size as usize]); e.simd(lane_rep[size as usize]); e.op(k as u8) }
+                    e.setvq(q, reg);
+                } else {
+                    let t = e.tmp(V128); e.v(reg); e.lset(t);
+                    for k in 0..nel { e.lget(ta); e.i32c((k * nregs as i32 + r as i32) * es); e.op(0x6A); e.lget(t); e.simd(lane_ext[size as usize]); e.op(k as u8); e.ld(lane_st[size as usize]) }
+                }
+            }
+        }
     } else {
-        // single structure; support LD1R only (opcode 110, S=0, R=0)
-        if (i >> 13) & 7 != 6 || !l || (i >> 21) & 1 != 0 { return bad() }
-        nbytes = 1 << size;
-        e.lget(ta);
-        match size { 0 => { e.ld(0x2D); e.simd(0x0F) } 1 => { e.ld(0x2F); e.simd(0x10) } 2 => { e.ld(0x28); e.simd(0x11) } _ => { e.ld(0x29); e.simd(0x12) } }
-        e.setvq(q, rt);
+        let opcode = (i >> 13) & 7; let s = (i >> 12) & 1; let r = (i >> 21) & 1;
+        if opcode >= 6 {
+            // LD1R (only one register)
+            if opcode != 6 || !l || r != 0 || s != 0 { return bad() }
+            nbytes = 1 << size;
+            e.lget(ta);
+            match size { 0 => { e.ld(0x2D); e.simd(0x0F) } 1 => { e.ld(0x2F); e.simd(0x10) } 2 => { e.ld(0x28); e.simd(0x11) } _ => { e.ld(0x29); e.simd(0x12) } }
+            e.setvq(q, rt);
+        } else {
+            // single lane LD1/ST1 (selem == 1 only)
+            if opcode & 1 != 0 || r != 0 { return bad() }
+            let qi = q as u32;
+            let (scale, idx) = match opcode >> 1 {
+                0 => (0u32, (qi << 3) | (s << 2) | size),
+                1 => { if size & 1 != 0 { return bad() } (1, (qi << 2) | (s << 1) | (size >> 1)) }
+                _ => { if size == 0 { (2, (qi << 1) | s) } else if size == 1 && s == 0 { (3, qi) } else { return bad() } }
+            };
+            nbytes = 1 << scale;
+            if l { e.v(rt); e.lget(ta); e.ld(lane_ld[scale as usize]); e.simd(lane_rep[scale as usize]); e.op(idx as u8); e.setv(rt) }
+            else { e.lget(ta); e.v(rt); e.simd(lane_ext[scale as usize]); e.op(idx as u8); e.ld(lane_st[scale as usize]) }
+        }
     }
     if post { e.xs(rn); if rm == 31 { e.i64c(nbytes) } else { e.x(rm) } e.op(0x7C); e.setxs(rn) }
     Ok(())
@@ -875,7 +927,17 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     if i & 0x9FF8_0C00 == 0x0F00_0400 {
         let cmode = (i >> 12) & 0xF; let imm8 = (((i >> 16) & 7) << 5 | ((i >> 5) & 31)) as u64;
         // ORR/BIC immediate forms (cmode xxx1 for 32/16 bit) are not handled
-        if (cmode & 1 == 1) && cmode < 12 { return bad() }
+        if (cmode & 1 == 1) && cmode < 12 {
+            // round 6: ORR (op=0) / BIC (op=1) vector immediate, applied to each 64-bit half
+            let Some(v) = simd_imm(0, cmode & !1, imm8) else { return bad() };
+            let m = if u == 1 { !v } else { v };
+            for half in 0..2 { if half == 1 && !q { break }
+                e.rget(if half == 0 { R_VLO + rd } else { R_VHI + rd }); if half == 0 { e.op(0xBD) }
+                e.i64c(m as i64); e.op(if u == 1 { 0x83 } else { 0x84 });
+                if half == 0 { e.op(0xBF); e.rset(R_VLO + rd) } else { e.rset(R_VHI + rd) } }
+            if !q { e.zero_hi(rd) }
+            return Ok(());
+        }
         let Some(v) = simd_imm(u, cmode, imm8) else { return bad() };
         e.i64c(v as i64); e.op(0xBF); e.rset(R_VLO + rd); e.i64c(if q { v as i64 } else { 0 }); e.rset(R_VHI + rd);
         return Ok(());
@@ -914,6 +976,51 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
         e.v(rn); e.v(rm); e.simd(0x0D); for k in 0..16 { e.op((imm4 + k) as u8) } e.setv(rd);
         return Ok(());
     }
+    // round 6: USHL / SSHL (three same, opcode 01000): per-lane shift by the signed low byte of rm's lane
+    if i & 0x9F20_FC00 == 0x0E20_4400 {
+        if size == 3 && !q { return bad() }
+        let es = 8i64 << size; let nl = if q { 16 >> size } else { 8 >> size };
+        let ext_u = [0x16u32, 0x19, 0x1B, 0x1D][size as usize]; let ext_s = [0x15u32, 0x18, 0x1B, 0x1D][size as usize];
+        let rep = [0x17u32, 0x1A, 0x1C, 0x1E][size as usize];
+        let tn = e.tmp(V128); let tm = e.tmp(V128); let acc = e.tmp(V128);
+        let x = e.tmp(I64); let sh = e.tmp(I64);
+        e.v(rn); e.lset(tn); e.v(rm); e.lset(tm); e.i64c(0); e.simd(0x12); e.lset(acc);
+        for k in 0..nl {
+            // x = lane (zero- or sign-extended to i64), sh = sext8(low byte of rm lane)
+            e.lget(tn); e.simd(if u == 1 { ext_u } else { ext_s }); e.op(k as u8); if size < 3 { e.op(if u == 1 { 0xAD } else { 0xAC }) } e.lset(x);
+            e.lget(tm); e.simd(ext_u); e.op(k as u8); if size < 3 { e.op(0xAD) } e.op(0xC2); e.lset(sh); // i64.extend8_s
+            e.lget(acc);
+            // left: sh >= 0 ? (sh >= es ? 0 : x << sh)
+            e.lget(x); e.lget(sh); e.op(0x86); e.i64c(0); e.lget(sh); e.i64c(es); e.op(0x53); e.op(0x1B); // select(x<<sh, 0, sh < es)
+            // right: -sh >= es ? (u ? 0 : x >> 63) : x >> -sh
+            e.lget(x); e.i64c(0); e.lget(sh); e.op(0x7D); e.op(if u == 1 { 0x88 } else { 0x87 });
+            if u == 1 { e.i64c(0) } else { e.lget(x); e.i64c(63); e.op(0x87) }
+            e.i64c(0); e.lget(sh); e.op(0x7D); e.i64c(es); e.op(0x53); e.op(0x1B); // select(x>>-sh, fill, -sh < es)
+            e.lget(sh); e.i64c(0); e.op(0x59); e.op(0x1B); // sh >= 0 ? left : right
+            if size < 3 { e.op(0xA7) }
+            e.simd(rep); e.op(k as u8); e.lset(acc);
+        }
+        e.lget(acc); e.setvq(q, rd);
+        return Ok(());
+    }
+    // round 6: permutes UZP1/UZP2/TRN1/TRN2/ZIP1/ZIP2: 0 Q 001110 size 0 Rm 0 opc 10 Rn Rd
+    if i & 0xBF20_8C00 == 0x0E00_0800 {
+        let opc = (i >> 12) & 7; if opc == 0 || opc == 4 { return bad() }
+        if size == 3 && !q { return bad() }
+        let es = 1u32 << size; let n = if q { 16 / es } else { 8 / es };
+        let byte_of = |c: u32| -> u32 { if c < n { c * es } else { 16 + (c - n) * es } };
+        let mut idx = vec![0u8; 16];
+        for k in 0..n {
+            let c = match opc {
+                1 => 2 * k, 5 => 2 * k + 1, // uzp1 / uzp2
+                2 => if k % 2 == 0 { k } else { n + k - 1 }, 6 => if k % 2 == 0 { k + 1 } else { n + k }, // trn1 / trn2
+                3 => if k % 2 == 0 { k / 2 } else { n + k / 2 }, _ => if k % 2 == 0 { n / 2 + k / 2 } else { n + n / 2 + k / 2 }, // zip1 / zip2
+            };
+            for b in 0..es { idx[(k * es + b) as usize] = (byte_of(c) + b) as u8 }
+        }
+        e.v(rn); e.v(rm); e.simd(0x0D); for b in idx { e.op(b) } e.setvq(q, rd);
+        return Ok(());
+    }
     // three same: 0 Q U 01110 size 1 Rm opcode 1 Rn Rd
     if i & 0x9F20_0400 == 0x0E20_0400 {
         let opcode = (i >> 11) & 31;
@@ -934,6 +1041,7 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
             (0, 16) => e.simd(sh(0x6E, size).unwrap()), // add
             (1, 16) => e.simd(sh(0x71, size).unwrap()), // sub
             (1, 17) => { e.simd([0x23, 0x2D, 0x37, 0xD6][size as usize]) } // cmeq
+            (0, 17) => { e.simd(0x4E); e.i64c(0); e.simd(0x12); e.simd([0x24, 0x2E, 0x38, 0xD7][size as usize]) } // round 6: cmtst
             (1, 6) => { if size == 3 { return bad() } e.simd([0x28, 0x32, 0x3C][size as usize]) } // cmhi
             (1, 7) => { if size == 3 { return bad() } e.simd([0x2C, 0x36, 0x40][size as usize]) } // cmhs
             (0, 6) => { e.simd([0x27, 0x31, 0x3B, 0xD9][size as usize]) } // cmgt
@@ -961,12 +1069,20 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     if i & 0x9F3E_0C00 == 0x0E20_0800 {
         let opcode = (i >> 12) & 31;
         match (u, opcode) {
+            (0, 0) | (1, 0) | (0, 1) => { // round 6: rev64 / rev32 / rev16 (reverse elements inside containers)
+                let cont: u32 = match (u, opcode) { (0, 0) => 8, (1, 0) => 4, _ => 2 };
+                let es = 1u32 << size; if es >= cont { return bad() }
+                e.v(rn); e.v(rn); e.simd(0x0D);
+                for j in 0..16u32 { let cb = j - j % cont; let p = j % cont; let el = p / es; let b = p % es; e.op((cb + (cont / es - 1 - el) * es + b) as u8) }
+                e.setvq(q, rd);
+            }
             (0, 5) => { if size != 0 { return bad() } e.v(rn); e.simd(0x62); e.setvq(q, rd) } // cnt
             (1, 5) => { if size != 0 { return bad() } e.v(rn); e.simd(0x4D); e.setvq(q, rd) } // not
             (1, 11) => { e.i64c(0); e.simd(0x12); e.v(rn); e.simd([0x71, 0x91, 0xB1, 0xD1][size as usize]); e.setvq(q, rd) } // neg
             (0, 11) => { e.v(rn); e.simd([0x60, 0x80, 0xA0, 0xC0][size as usize]); e.setvq(q, rd) } // abs
             (1, 15) | (0, 15) => { if size & 2 == 0 { return bad() } e.v(rn); e.simd(match (size & 1, u) { (1, 1) => 0xED, (1, _) => 0xEC, (_, 1) => 0xE1, _ => 0xE0 }); e.setvq(q, rd) } // fneg / fabs
             (0, 9) => { e.v(rn); e.i64c(0); e.simd(0x12); e.simd([0x23, 0x2D, 0x37, 0xD6][size as usize]); e.setvq(q, rd) } // cmeq #0
+            (0, 10) => { e.v(rn); e.i64c(0); e.simd(0x12); e.simd([0x25, 0x2F, 0x39, 0xD8][size as usize]); e.setvq(q, rd) } // round 6: cmlt #0
             (0, 18) => { // xtn / xtn2
                 if size == 3 { return bad() }
                 e.v(rn); e.v(rn);
@@ -1001,6 +1117,13 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
                 for k in 1..n { e.lget(t); e.simd(ext); e.op(k as u8); e.lset(b); e.lget(a); e.lget(b); e.lget(a); e.lget(b); e.op(if opcode == 10 { 0x4B } else { 0x49 }); e.op(0x1B); e.lset(a); }
                 e.lget(a);
             }
+            (0, 10) | (0, 26) => { // round 6: smaxv / sminv (signed lanes, result masked to element width)
+                let exs = [0x15u32, 0x18, 0x1B][size as usize];
+                let a = e.tmp(I32); let b = e.tmp(I32);
+                e.lget(t); e.simd(exs); e.op(0); e.lset(a);
+                for k in 1..n { e.lget(t); e.simd(exs); e.op(k as u8); e.lset(b); e.lget(a); e.lget(b); e.lget(a); e.lget(b); e.op(if opcode == 10 { 0x4A } else { 0x48 }); e.op(0x1B); e.lset(a); }
+                e.lget(a); if size < 2 { e.i32c(mask); e.op(0x71) }
+            }
             (1, 3) => { // uaddlv: result wider; fits in i32 for 8/16-bit lanes
                 if size == 2 { return bad() }
                 for k in 0..n { e.lget(t); e.simd(ext); e.op(k as u8); if k > 0 { e.op(0x6A) } }
@@ -1031,6 +1154,15 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
         let sz = 31 - immh.leading_zeros(); // 0..3
         let esize = 8u32 << sz; let imm = (immh << 3) | immb;
         match opcode {
+            16 if u == 0 => { // round 6: shrn / shrn2 (shift right of the double-width lanes, then narrow)
+                if sz == 3 { return bad() }
+                let s = 2 * esize - imm; let es = 1usize << sz;
+                e.v(rn); e.i32c(s as i32); e.simd([0x6D, 0x8D, 0xAD, 0xCD][sz as usize + 1]);
+                let t = e.tmp(V128); e.lset(t); e.lget(t); e.lget(t); e.simd(0x0D);
+                let mut k = 0; for el in 0..(8 >> sz) { for b in 0..es { e.op((el * es * 2 + b) as u8); k += 1 } }
+                while k < 16 { e.op(0); k += 1 }
+                if q { e.simd(0x1D); e.op(0); e.rset(R_VHI + rd) } else { e.simd(0x1D); e.op(0); e.setdbits(rd) }
+            }
             10 => { let s = imm - esize; e.v(rn); e.i32c(s as i32); e.simd([0x6B, 0x8B, 0xAB, 0xCB][sz as usize]); e.setvq(q, rd) } // shl
             0 => { let s = 2 * esize - imm; if s >= esize { return bad() } e.v(rn); e.i32c(s as i32); e.simd(if u == 1 { [0x6D, 0x8D, 0xAD, 0xCD][sz as usize] } else { [0x6C, 0x8C, 0xAC, 0xCC][sz as usize] }); e.setvq(q, rd) } // sshr/ushr
             20 => { // sshll/ushll (sxtl/uxtl)
