@@ -2,16 +2,49 @@
 // Only needed when cases change; the recordings are committed.
 //
 //   node tests/record-native.ts quickjs      -> tests/quickjs/expected.json
+//   node tests/record-native.ts alpine       -> tests/alpine/expected-native.json: the stock Alpine programs of
+//                                              programs/alpine/root, run natively in an arm64 Alpine container with
+//                                              that root's /lib and /usr mounted, so native and translated runs use
+//                                              byte-identical files (their sha256s go to tests/alpine/files.json)
 //
 // The jq, sqlite, Lua and NEON references were recorded in round 6 (native arm64 Linux in Docker for jq, unkernel
 // running the same ELF for sqlite and Lua, the Mac itself for the NEON test) and are copied in tests/ as they were.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { quickjsCases, root, programsBin, T, workDir } from "./cases.ts";
+import crypto from "node:crypto";
+import { alpineCases, alpineRoot, prepareAlpineWork, quickjsCases, root, programsBin, T, workDir } from "./cases.ts";
+import { ALPINE_IMAGE, elfFiles } from "../programs/alpine.ts";
 
 const what = process.argv[2];
-if (what !== "quickjs") { console.error("usage: node tests/record-native.ts quickjs"); process.exit(2); }
+if (what !== "quickjs" && what !== "alpine") { console.error("usage: node tests/record-native.ts quickjs|alpine"); process.exit(2); }
+if (what === "alpine") { recordAlpine(); process.exit(0); }
+
+function recordAlpine() {
+  prepareAlpineWork();
+  const cases = alpineCases();
+  const dw = (p: string) => (p.startsWith(workDir) ? "/tmp/work/" + path.relative(workDir, p) : "/w/" + path.relative(root, p));
+  const q = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
+  const res = path.join(workDir, "native-alpine"); fs.rmSync(res, { recursive: true, force: true }); fs.mkdirSync(res, { recursive: true });
+  // one shell script, run in order (the sqlite cases share a database file), then md5s of the sqlite files
+  let sh = "set +e\n";
+  cases.forEach((c, i) => {
+    const env = (c.env ?? ["PATH=/bin", "HOME=/", "TZ=UTC", "LC_ALL=C"]).map(q).join(" ");
+    sh += `cd ${q(dw(c.cwd))} && /bin/busybox env -i ${env} ${q(c.prog)} ${c.args.map(q).join(" ")} < ${c.stdin ? q(dw(c.stdin)) : "/dev/null"} > /res/${i}.out 2> /res/${i}.err; echo $? > /res/${i}.code\n`;
+  });
+  sh += "cd /tmp/work/alpine/sqlite && /bin/busybox md5sum fdb.db fdb2.db > /res/md5.txt; /bin/busybox ls > /res/files.txt\n";
+  fs.writeFileSync(path.join(res, "run.sh"), sh);
+  const r = spawnSync("docker", ["run", "--rm", "--platform", "linux/arm64", "--network", "none", "-v", `${alpineRoot}/lib:/lib:ro`, "-v", `${alpineRoot}/usr:/usr:ro`, "-v", `${root}:/w:ro`, "-v", `${workDir}:/tmp/work`, "-v", `${res}:/res`, ALPINE_IMAGE, "/bin/sh", "/res/run.sh"], { stdio: "inherit" });
+  if (r.status !== 0) { console.error("docker failed"); process.exit(1); }
+  const out: Record<string, { code: number; out: string; err: string }> = {};
+  cases.forEach((c, i) => { out[c.name] = { code: +fs.readFileSync(path.join(res, `${i}.code`), "utf8"), out: fs.readFileSync(path.join(res, `${i}.out`), "latin1"), err: fs.readFileSync(path.join(res, `${i}.err`), "latin1") }; });
+  fs.mkdirSync(T("alpine"), { recursive: true });
+  fs.writeFileSync(T("alpine", "expected-native.json"), JSON.stringify({ cases: out, sqliteMd5: fs.readFileSync(path.join(res, "md5.txt"), "utf8"), sqliteFiles: fs.readFileSync(path.join(res, "files.txt"), "utf8") }, null, 1) + "\n");
+  const files = Object.fromEntries(elfFiles(alpineRoot).map((f) => ["/" + path.relative(alpineRoot, f), crypto.createHash("sha256").update(fs.readFileSync(f)).digest("hex")]));
+  fs.writeFileSync(T("alpine", "files.json"), JSON.stringify(files, null, 1) + "\n");
+  console.log(`recorded ${cases.length} Alpine cases natively (arm64 Linux, Docker)`);
+  for (const [k, v] of Object.entries(out)) if (v.code !== 0) console.log(`  ${k}: exit ${v.code}`);
+}
 
 const toW = (p: string) => (p.startsWith(workDir) ? "/tmp/work/" + path.relative(workDir, p) : "/w/" + path.relative(root, p));
 const cases = quickjsCases().map((c) => ({ name: c.name, elf: toW(path.join(programsBin, `${c.prog}.guest`)), args: c.run.args, cwd: toW(c.run.cwd) }));

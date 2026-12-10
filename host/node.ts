@@ -32,25 +32,33 @@ export class ModuleCache {
   translated: { path: string; ms: number; stats: Record<string, number> }[] = [];
   dir: string; tiru: string; private stamp = "";
   constructor(dir = process.env.TIRU_CACHE ?? path.join(repo, "out", "modcache"), tiru = process.env.TIRU_BIN ?? path.join(repo, "target", "release", "tiru")) { this.dir = dir; this.tiru = tiru; }
-  load = (elf: Uint8Array, fsPath: string): GuestModule => {
+  /** cache file names for an ELF file */
+  entry(elf: Uint8Array, fsPath: string): { h: string; wasm: string; json: string } {
     const key = `${fsPath}:${elf.length}`;
     const h = this.byPath.get(key) ?? crypto.createHash("sha256").update(elf).digest("hex"); this.byPath.set(key, h);
-    const hit = this.mem.get(h); if (hit) return hit;
     // translations depend on the translator: the cache key includes the tiru binary's size and mtime
     if (!this.stamp) { try { const st = fs.statSync(this.tiru); this.stamp = `${st.size.toString(36)}${Math.floor(st.mtimeMs).toString(36)}`; } catch { this.stamp = "none"; } }
-    const w = path.join(this.dir, `${h}-${this.stamp}.wasm`), j = path.join(this.dir, `${h}-${this.stamp}.json`);
-    if (!fs.existsSync(w) || !fs.existsSync(j)) {
-      fs.mkdirSync(this.dir, { recursive: true });
+    return { h, wasm: path.join(this.dir, `${h}-${this.stamp}.wasm`), json: path.join(this.dir, `${h}-${this.stamp}.json`) };
+  }
+  /** tiru's command line for a cache miss (writes to a unique temporary file, then renames: safe across processes) */
+  command(src: string, e: { wasm: string; json: string }): { argv: string[]; finish: (stdout: Buffer | string) => Record<string, number> } {
+    const tmp = `${e.wasm}.${process.pid}.${Math.random().toString(36).slice(2)}`;
+    fs.mkdirSync(this.dir, { recursive: true });
+    return { argv: [src, "-o", tmp], finish: (out) => { fs.writeFileSync(e.json, out); fs.renameSync(tmp, e.wasm); return JSON.parse(out.toString()); } };
+  }
+  load = (elf: Uint8Array, fsPath: string): GuestModule => {
+    const e = this.entry(elf, fsPath);
+    const hit = this.mem.get(e.h); if (hit) return hit;
+    if (!fs.existsSync(e.wasm) || !fs.existsSync(e.json)) {
       let src = fsPath;
-      if (!fs.existsSync(src)) { src = path.join(this.dir, `${h}.elf`); fs.writeFileSync(src, elf); }
-      const t0 = performance.now();
-      const r = spawnSync(this.tiru, [src, "-o", w + ".tmp"], { maxBuffer: 1 << 26 });
+      if (!fs.existsSync(src)) { fs.mkdirSync(this.dir, { recursive: true }); src = path.join(this.dir, `${e.h}.elf`); fs.writeFileSync(src, elf); }
+      const t0 = performance.now(); const c = this.command(src, e);
+      const r = spawnSync(this.tiru, c.argv, { maxBuffer: 1 << 26 });
       if (r.status !== 0) throw new Error(`tiru failed on ${fsPath}: ${r.stderr}`);
-      fs.writeFileSync(j, r.stdout); fs.renameSync(w + ".tmp", w);
-      this.translated.push({ path: fsPath, ms: performance.now() - t0, stats: JSON.parse(r.stdout.toString()) });
+      this.translated.push({ path: fsPath, ms: performance.now() - t0, stats: c.finish(r.stdout) });
     }
-    const gm = { mod: new WebAssembly.Module(fs.readFileSync(w)), meta: JSON.parse(fs.readFileSync(j, "utf8")) };
-    this.mem.set(h, gm); return gm;
+    const gm = { mod: new WebAssembly.Module(fs.readFileSync(e.wasm)), meta: JSON.parse(fs.readFileSync(e.json, "utf8")) };
+    this.mem.set(e.h, gm); return gm;
   };
 }
 /** mount table for an unpacked root file system */

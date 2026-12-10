@@ -1127,7 +1127,7 @@ fn main() {
         let inf = &p.infos[k]; let a = lo + 4 * k as u64;
         let Some((r, v)) = inf.konst else { continue };
         if inf.word >> 31 == 0 { if p.intext(v) && !anchors.contains(&a) && p.info(v).ok && seeds.insert(v) { n_code_taken += 1 } }
-        else { for j in k + 1..(k + 4).min(p.infos.len()) { let w = p.infos[j].word; if w & 0xFFC0_0000 == 0x9100_0000 && ((w >> 5) & 31) as u8 == r { let t = v + ((w >> 10) & 0xFFF) as u64; if p.intext(t) && p.info(t).ok && !anchors.contains(&a) && seeds.insert(t) { n_code_taken += 1 } } if (p.infos[j].defs >> r) & 1 == 1 { break } } }
+        else { for j in k + 1..(k + 16).min(p.infos.len()) { let w = p.infos[j].word; if w & 0xFFC0_0000 == 0x9100_0000 && ((w >> 5) & 31) as u8 == r { let t = v + ((w >> 10) & 0xFFF) as u64; if p.intext(t) && p.info(t).ok && !anchors.contains(&a) && seeds.insert(t) { n_code_taken += 1 } } if (p.infos[j].defs >> r) & 1 == 1 { break } } }
     }
     let in_abs_table = |loc: u64| p.tables.values().any(|t| t.absolute && loc >= t.tbl && loc < t.tbl + 8 * t.targets.len() as u64);
     for &(wher, add) in &data_taken { if !in_abs_table(wher) && !label_targets.contains(&add) && seeds.insert(add) { n_data_taken += 1 } }
