@@ -683,8 +683,8 @@ fn dpreg(e: &mut Em, i: u32) -> Result<(), String> {
         4 => {
             let op = (i >> 30) & 1; let op2 = (i >> 10) & 3; let c = (i >> 12) & 15;
             if (i >> 29) & 1 == 1 || op2 > 1 { return bad() }
-            if rn == 31 && rm == 31 && (op2 == 1) != (op == 1) {
-                // cset / csetm
+            if rn == 31 && rm == 31 && (op2 == 1) != (op == 1) && c < 14 {
+                // cset / csetm (AL and NV always select rn: the result is 0, handled by the general path)
                 if op == 1 { e.kc(sf, 0) }
                 e.cond(c ^ 1); if sf { e.op(0xAD) }
                 if op == 1 { e.ar(sf, 0x6B) }
