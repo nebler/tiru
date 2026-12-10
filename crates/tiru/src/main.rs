@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // ------------------------------------------------------------------ ELF
 struct Seg { vaddr: u64, off: u64, filesz: u64, memsz: u64, flags: u32 }
-struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool }
+struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, symnames: HashMap<u64, String>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool }
 fn r16(d: &[u8], o: usize) -> u16 { u16::from_le_bytes(d[o..o + 2].try_into().unwrap()) }
 fn r32(d: &[u8], o: usize) -> u32 { u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) }
 fn r64(d: &[u8], o: usize) -> u64 { u64::from_le_bytes(d[o..o + 8].try_into().unwrap()) }
@@ -22,7 +22,7 @@ impl Elf {
             if ty == 2 { dynamic = Some((r64(&d, o + 16), r64(&d, o + 40))) }
             if ty == 0x6474_e550 { ehhdr = Some(r64(&d, o + 16)) }
         }
-        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some() };
+        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), symnames: HashMap::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some() };
         if let Some((dv, dsz)) = dynamic {
             let mut tags: HashMap<u64, u64> = HashMap::new();
             let mut a = dv;
@@ -86,7 +86,8 @@ impl Elf {
                         let info = e.d[p + 4]; let shndx = r16(&e.d, p + 6); let val = r64(&e.d, p + 8);
                         if (info & 0xF == 2 || info & 0xF == 10) && shndx != 0 { if ty == 2 { e.funcsyms.push(val) } else { e.dynfuncs.push(val) }
                             let mut q = stroff + r32(&e.d, p) as usize; let mut nm = String::new(); while q < e.d.len() && e.d[q] != 0 { nm.push(e.d[q] as char); q += 1 }
-                            if matches!(nm.as_str(), "setjmp" | "_setjmp" | "__setjmp" | "sigsetjmp" | "__sigsetjmp") { e.setjmp_syms.push(val) } }
+                            if matches!(nm.as_str(), "setjmp" | "_setjmp" | "__setjmp" | "sigsetjmp" | "__sigsetjmp") { e.setjmp_syms.push(val) }
+                            if !nm.is_empty() { e.symnames.entry(val).or_insert(nm); } }
                         p += 24;
                     }
                 }
@@ -623,6 +624,7 @@ impl<'a> FnCtx<'a> {
         let mut a = s;
         while a < e {
             let inf = self.p.info(a).clone();
+            self.em.mark(a);
             self.em.begin_insn();
             stats.insns += 1;
             // decide flag materialisation for setters
@@ -708,6 +710,7 @@ impl<'a> FnCtx<'a> {
     }
     fn emit_term(&mut self, x: usize, stats: &mut Stats) {
         let b = &self.f.blocks[x]; let term = b.term.clone(); let last = b.end.wrapping_sub(4);
+        if b.has_term_insn { self.em.mark(last) }
         let ef = self.end_flush[x]; self.flush_regs(ef, stats);
         match term {
             Term::Jump(e) => self.do_edge(x, e, stats),
@@ -802,7 +805,7 @@ impl<'a> FnCtx<'a> {
 
 struct Opts { regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
 
-fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, stats: &mut Stats) -> Vec<u8> {
+fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, stats: &mut Stats, marks: &mut Vec<(u64, u32)>) -> Vec<u8> {
     let mut fixed: Option<Func> = None;
     if !opts.dispatch && !opts.no_irr_fix {
         // cheap reducibility probe, then repair on a copy
@@ -836,6 +839,9 @@ fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
     let mut out = Em::new();
     out.u(c.em.ltypes.len() as u64);
     for t in &c.em.ltypes { out.u(1); out.op(*t) }
+    // address map: guest pc -> byte offset inside this function body (locals header included)
+    let hdr = out.c.len() as u32;
+    marks.extend(c.em.marks.iter().map(|&(a, o)| (a, o + hdr)));
     out.c.extend_from_slice(&c.em.c);
     out.c
 }
@@ -866,10 +872,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--dispatch] [--no-fuse] [--no-tailcalls] [--syms] [--stats-only] [--eager-flush]"); std::process::exit(2) }
     let mut opts = Opts { regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
-    let mut outp: Option<String> = None;
+    let mut outp: Option<String> = None; let mut mapp: Option<String> = None; let mut names = false;
     let mut k = 2;
     while k < args.len() {
-        match args[k].as_str() { "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false,
+        match args[k].as_str() { "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--map" => { mapp = Some(args[k + 1].clone()); k += 1 } "--names" => names = true, "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false,
             "--syms" => opts.syms = true, "--stats-only" => opts.stats_only = true, "--eager-flush" => opts.eager_flush = true, x => { eprintln!("unknown arg {}", x); std::process::exit(2) } }
         k += 1;
     }
@@ -982,11 +988,11 @@ fn main() {
     // emit
     let mut bodies: Vec<Vec<u8>> = Vec::new();
     let pref = &p; let fref = &funcs; let fidxr = &fidx; let optr = &opts;
-    let (bodies2, mut stats) = std::thread::scope(|sc| {
+    let (bodies2, mut stats, fmarks) = std::thread::scope(|sc| {
         std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(sc, move || {
-            let mut bodies = Vec::new(); let mut stats = stats;
-            for f in fref { let b = emit_function(pref, f, fidxr, optr, &mut stats); stats.code_bytes += b.len() as u64; bodies.push(b) }
-            (bodies, stats)
+            let mut bodies = Vec::new(); let mut stats = stats; let mut fmarks = Vec::new();
+            for f in fref { let mut m = Vec::new(); let b = emit_function(pref, f, fidxr, optr, &mut stats, &mut m); stats.code_bytes += b.len() as u64; bodies.push(b); fmarks.push(m) }
+            (bodies, stats, fmarks)
         }).unwrap().join().unwrap()
     });
     bodies.extend(bodies2);
@@ -1027,8 +1033,34 @@ fn main() {
         let mut r = Em::new(); r.u(0);
         r.regmem = opts.regmem; r.op(0x03); r.op(0x40); r.sget(G_PC); r.i64c(lo as i64); r.op(0x7D); r.i64c(2); r.op(0x88); r.op(0xA7); r.op(0x11); r.u(0); r.u(0); r.op(0x0C); r.u(0); r.op(0x0B); r.op(0x0B);
         e.u(r.c.len() as u64); e.ops(&r.c);
-        for b in &bodies { e.u(b.len() as u64); e.ops(b) }
+        let mut body_at: Vec<usize> = Vec::new(); // offset of each guest function body inside the code section payload
+        for b in &bodies { e.u(b.len() as u64); body_at.push(e.c.len()); e.ops(b) }
+        let mut sz = Em::new(); sz.u(e.c.len() as u64);
+        let payload0 = module.len() + 1 + sz.c.len(); // module-absolute offset of the code section payload
         section(&mut module, 10, &e.c);
+        let fname = |f: &Func| p.elf.symnames.get(&f.entry).cloned().unwrap_or_else(|| format!("sub_{:x}", f.entry));
+        if names {
+            // standard "name" custom section, subsection 1 (function names): devtools and stack traces show guest symbols
+            let mut sub = Em::new(); sub.u(3 + funcs.len() as u64);
+            for (i, n) in [(2u64, "umulh"), (3, "smulh"), (4, "run")] { sub.u(i); name(&mut sub, n) }
+            for (k, f) in funcs.iter().enumerate() { sub.u(fbase as u64 + k as u64); name(&mut sub, &fname(f)) }
+            let mut body = Em::new(); name(&mut body, "name"); body.op(1); body.u(sub.c.len() as u64); body.ops(&sub.c);
+            section(&mut module, 0, &body.c);
+        }
+        if let Some(mp) = &mapp {
+            // JSON address map. Per function: wasm index, guest entry, symbol, module-absolute body start/end,
+            // and pairs [guest pc - entry, wasm offset - body start] in emission order.
+            let mut o = String::from("{\"version\":1,\"text_lo\":"); o.push_str(&format!("{},\"text_hi\":{},\"funcs\":[\n", lo, hi));
+            for (k, f) in funcs.iter().enumerate() {
+                let start = payload0 + body_at[k]; let end = start + bodies[k].len();
+                o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":\"{}\",\"start\":{},\"end\":{},\"blocks\":{},\"pairs\":[", fbase as usize + k, f.entry, fname(f).replace('"', ""), start, end, f.blocks.len()));
+                let mut first = true;
+                for &(a, off) in &fmarks[k] { if !first { o.push(',') } first = false; o.push_str(&format!("{},{}", a as i64 - f.entry as i64, off)) }
+                o.push_str(if k + 1 < funcs.len() { "]},\n" } else { "]}\n" });
+            }
+            o.push_str("]}\n");
+            std::fs::write(mp, o).expect("write map");
+        }
         if let Some(o) = &outp { std::fs::write(o, &module).expect("write"); }
     }
     let t_total = t0.elapsed();
