@@ -856,8 +856,14 @@ fn fpsimd(e: &mut Em, i: u32) -> Result<(), String> {
                     6 | 7 => {
                         let t = if dbl { F64 } else { F32 }; let ta = e.tmp(t); let tb = e.tmp(t);
                         e.fp(dbl, rn); e.lset(ta); e.fp(dbl, rm); e.lset(tb);
-                        e.lget(ta); e.lget(tb); e.fop(dbl, if opcode == 6 { 0x97 } else { 0x96 }); e.lget(ta); e.lget(tb); e.lget(tb); e.op(if dbl { 0x61 } else { 0x5B }); e.op(0x1B);
-                        e.lget(tb); e.lget(ta); e.lget(ta); e.op(if dbl { 0x61 } else { 0x5B }); e.op(0x1B);
+                        // fmaxnm/fminnm: a quiet NaN facing a number is replaced by that number; otherwise (numbers,
+                        // two NaNs, or a signalling NaN) the result is fmax/fmin's, which propagates the NaN quieted
+                        let qnan = |e: &mut Em, l: u32| { e.lget(l); if dbl { e.op(0xBD); e.i64c(0x7FF8_0000_0000_0000); e.op(0x83); e.i64c(0x7FF8_0000_0000_0000); e.op(0x51) } else { e.op(0xBC); e.i32c(0x7FC0_0000); e.op(0x71); e.i32c(0x7FC0_0000); e.op(0x46) } };
+                        let eq = if dbl { 0x61 } else { 0x5B };
+                        let (na, nb) = (e.tmp(t), e.tmp(t));
+                        e.lget(tb); e.lget(ta); qnan(e, ta); e.lget(tb); e.lget(tb); e.op(eq); e.op(0x71); e.op(0x1B); e.lset(na);
+                        e.lget(ta); e.lget(tb); qnan(e, tb); e.lget(ta); e.lget(ta); e.op(eq); e.op(0x71); e.op(0x1B); e.lset(nb);
+                        e.lget(na); e.lget(nb); e.fop(dbl, if opcode == 6 { 0x97 } else { 0x96 });
                     }
                     _ => return bad(),
                 }
