@@ -1239,16 +1239,27 @@ fn cov_words() -> &'static HashSet<u32> {
     })
 }
 
-// does code at t read the condition flags before writing them (straight-line scan)?
+// may code at t read the condition flags before writing them? Follows direct jumps and both ways of conditional
+// branches (a split point is often followed by a cbz/tbz before the flag use); an indirect jump is assumed to read
+// them, a call or return kills them (the ABI does not preserve NZCV across calls)
 fn flags_live_at(p: &Prog, t: u64) -> bool {
-    let mut a = t;
-    for _ in 0..256 {
-        if !p.intext(a) { return false }
-        let i = p.info(a);
-        if !i.ok { return false }
-        if i.uses & FLAGS != 0 { return true }
-        if i.defs & FLAGS != 0 { return false }
-        match i.ctl { Ctl::Next => a += 4, _ => return false }
+    let mut work = vec![t]; let mut seen: HashSet<u64> = HashSet::new();
+    while let Some(mut a) = work.pop() {
+        loop {
+            if seen.len() > 1024 { return true }
+            if !p.intext(a) || !seen.insert(a) { break }
+            let i = p.info(a);
+            if !i.ok { break }
+            if i.uses & FLAGS != 0 { return true }
+            if i.defs & FLAGS != 0 { break }
+            match i.ctl {
+                Ctl::Next | Ctl::Svc => a += 4,
+                Ctl::Jump(x) => { work.push(x); break }
+                Ctl::Cond(x) => { work.push(x); a += 4 }
+                Ctl::JumpReg(_) => return true,
+                Ctl::Call(_) | Ctl::CallReg(_) | Ctl::Ret(_) | Ctl::Trap => break,
+            }
+        }
     }
     false
 }
