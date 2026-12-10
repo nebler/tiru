@@ -969,11 +969,9 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
         }
         return Ok(());
     }
-    // EXT: 0 Q 101110 00 0 Rm 0 imm4 0 Rn Rd
-    if i & 0xBFE0_8400 == 0x2E00_0000 {
-        let imm4 = (i >> 11) & 15;
-        if !q { return bad() }
-        e.v(rn); e.v(rm); e.simd(0x0D); for k in 0..16 { e.op((imm4 + k) as u8) } e.setv(rd);
+    // TBL with one table register: 0 Q 001110 000 Rm 0 00 0 00 Rn Rd ; out-of-range indices give 0, as i8x16.swizzle
+    if i & 0xBFE0_FC00 == 0x0E00_0000 {
+        e.v(rn); e.v(rm); e.simd(0x0E); e.setvq(q, rd);
         return Ok(());
     }
     // round 6: USHL / SSHL (three same, opcode 01000): per-lane shift by the signed low byte of rm's lane
@@ -1181,6 +1179,11 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
                 e.v(rn); e.simd(base + (if q { 1 } else { 0 }) + (if u == 1 { 2 } else { 0 }));
                 if s != 0 { e.i32c(s as i32); e.simd([0x8B, 0xAB, 0xCB][sz as usize]) }
                 e.setv(rd);
+            }
+            2 => { // ssra / usra: rd += rn >> s
+                let s = 2 * esize - imm; if s >= esize && u == 1 { return bad() } let s = s.min(esize - 1);
+                e.v(rd); e.v(rn); e.i32c(s as i32); e.simd(if u == 1 { [0x6D, 0x8D, 0xAD, 0xCD][sz as usize] } else { [0x6C, 0x8C, 0xAC, 0xCC][sz as usize] });
+                e.simd([0x6E, 0x8E, 0xAE, 0xCE][sz as usize]); e.setvq(q, rd)
             }
             _ => return bad(),
         }
