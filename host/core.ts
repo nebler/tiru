@@ -55,6 +55,8 @@ export interface HostOptions {
   stdin?: Stdin;
   /** answer TCGETS/TIOCGWINSZ on fds 0-2 as a terminal (stdio becomes line-buffered in libc) */
   tty?: boolean;
+  /** terminal size reported by TIOCGWINSZ when `tty` (default 24 x 80) */
+  winsize?: { rows: number; cols: number };
   /** process CPU time in ns (CLOCK_PROCESS/THREAD_CPUTIME_ID, getrusage). Default: monotonic wall time */
   cpuNs?: () => bigint;
   /** CLOCK_MONOTONIC reports process CPU time too (in-guest benchmark timers then measure CPU) */
@@ -262,7 +264,7 @@ export class LinuxHost {
         case 29: { // ioctl
           if (this.o.tty && x0 >= 0 && x0 <= 2) {
             if (x1 === 0x5401) { u8.fill(0, x2, x2 + 36); return 0n; } // TCGETS: kernel termios is 36 bytes
-            if (x1 === 0x5413) { dv.setUint16(x2, 24, true); dv.setUint16(x2 + 2, 80, true); dv.setUint32(x2 + 4, 0, true); return 0n; } // TIOCGWINSZ
+            if (x1 === 0x5413) { dv.setUint16(x2, this.o.winsize?.rows ?? 24, true); dv.setUint16(x2 + 2, this.o.winsize?.cols ?? 80, true); dv.setUint32(x2 + 4, 0, true); return 0n; } // TIOCGWINSZ
           }
           return B(E.NOTTY);
         }
