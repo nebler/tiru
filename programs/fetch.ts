@@ -5,6 +5,7 @@
 //   node programs/fetch.ts --import <dir>      copy the round 6 binaries from a round6/ folder instead
 //                                              (their sha256 must match programs/manifest.json)
 //   node programs/fetch.ts --only lua,neon     restrict to some programs
+//   TIRU_PROGRAMS=<dir>                        write to <dir> instead of programs/bin (tests/suite.ts reads the same variable)
 //
 // Needs: zig 0.16 (clang 21, musl) for the arm64 Linux guests, the system C compiler for macOS natives,
 // cargo with the aarch64-unknown-linux-musl target for the NEON test, and curl + tar for downloads.
@@ -19,7 +20,7 @@ import path from "node:path";
 
 const here = import.meta.dirname;
 const root = path.resolve(here, "..");
-const bin = path.join(here, "bin"), build = path.join(here, "build"), dl = path.join(build, "dl");
+const bin = process.env.TIRU_PROGRAMS ?? path.join(here, "bin"), build = path.join(here, "build"), dl = path.join(build, "dl");
 const manifest: Record<string, { round6: string; note?: string }> = JSON.parse(fs.readFileSync(path.join(here, "manifest.json"), "utf8")).guests;
 
 const args = process.argv.slice(2);

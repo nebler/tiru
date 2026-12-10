@@ -4,6 +4,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { LinuxHost } from "../host/core.ts";
+import { MemFs } from "../host/memfs.ts";
 import { loadProgram, runNode, type Program } from "../host/node.ts";
 import { DEFAULT_ENV, T, jqDiffCases, jqTestFiles, outDir, programsBin, quickjsCases, workDir, type Run } from "./cases.ts";
 
@@ -95,6 +97,24 @@ const groups: Record<string, (g: Group) => void> = {
     g.r.notes.push(`${(bytes / 1e6).toFixed(2)} MB of stdout compared`);
   },
 
+  // the browser code path: core host + in-memory file system, no node:fs (what web/ uses)
+  "browser-host"(g) {
+    const mem = new MemFs({ "/lua/t1.lua": fs.readFileSync(T("lua", "t1.lua")), "/sq/.keep": "" });
+    const runMem = (name: string, args: string[], cwd: string, stdin?: Uint8Array) => {
+      const out: Uint8Array[] = [], err: Uint8Array[] = []; const p = prog(name);
+      const host = new LinuxHost({ elf: p.elf, meta: p.meta, argv: [name, ...args], fs: mem, cwd, stdout: (b) => out.push(b), stderr: (b) => err.push(b), stdin: { bytes: stdin ?? new Uint8Array(0) } });
+      host.boot(new WebAssembly.Instance(p.mod, host.imports()));
+      const code = host.run(); return { code, out: Buffer.concat(out), err: Buffer.concat(err) };
+    };
+    const lua = runMem("lua", ["t1.lua"], "/lua");
+    const mask = (s: string) => s.replace(/table: 0x[0-9a-f]+/g, "table: 0x?");
+    g.check("lua t1.lua (MemFs)", lua.code === 0 && mask(lua.out.toString()) === mask(fs.readFileSync(T("lua", "t1.expected"), "utf8")) ? null : `exit ${lua.code}: ${lua.err}`);
+    const E = (f: string) => fs.readFileSync(T("sqlite", "expected", f), "utf8");
+    for (const k of ["t2a", "t2b"]) { const r = runMem("sqlite3", ["fdb.db"], "/sq", fs.readFileSync(T("sqlite", `${k}.sql`))); g.check(`sqlite ${k}.sql (MemFs)`, r.code !== 0 ? `exit ${r.code}: ${r.err}` : same(r.out, E(`${k}.out`)) ?? same(r.err, E(`${k}.err`))); }
+    const kw = E("unkernel-md5.txt");
+    for (const f of ["fdb.db", "fdb2.db"]) { const h = md5(mem.readFile(`/sq/${f}`)); g.check(`${f} md5 = unkernel (MemFs)`, kw.includes(`${h}  ${f}`) ? null : `md5 ${h}`); }
+  },
+
   "quickjs-bellard"(g) { quickjs(g, "bellard"); },
   "quickjs-ng"(g) { quickjs(g, "ng"); },
 
@@ -121,7 +141,7 @@ function quickjs(g: Group, dir: "bellard" | "ng") {
 
 export const groupNames = Object.keys(groups);
 /** which translated programs a group needs */
-export const groupPrograms: Record<string, string[]> = { lua: ["lua"], sqlite: ["sqlite3"], "jq-upstream": ["jq"], "jq-diff": ["jq"], "quickjs-bellard": ["qjs"], "quickjs-ng": ["ngqjs"], neon: ["neontest"] };
+export const groupPrograms: Record<string, string[]> = { lua: ["lua"], sqlite: ["sqlite3"], "browser-host": ["lua", "sqlite3"], "jq-upstream": ["jq"], "jq-diff": ["jq"], "quickjs-bellard": ["qjs"], "quickjs-ng": ["ngqjs"], neon: ["neontest"] };
 
 export function runGroup(name: string): GroupResult {
   const g = new Group(name); const c0 = process.threadCpuUsage();

@@ -1,0 +1,87 @@
+// In-memory file system with the node:fs-shaped interface host/core.ts expects (FsLike).
+// Used by the browser pages (web/) and by the suite to exercise the browser code path in Node.
+// Paths are absolute ("/a/b") or relative to "/". Symlinks are not supported.
+import type { FsLike, StatLike } from "./core.ts";
+import { joinPath } from "./core.ts";
+
+interface Node { dir: boolean; data: Uint8Array; size: number; mode: number; ino: number; mtimeMs: number; atimeMs: number; ctimeMs: number }
+const err = (code: string, p: string) => Object.assign(new Error(`${code}: ${p}`), { code });
+
+export class MemFs implements FsLike {
+  constants = { O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 0o100, O_EXCL: 0o200, O_TRUNC: 0o1000, O_APPEND: 0o2000 };
+  private nodes = new Map<string, Node>();
+  private open = new Map<number, { node: Node; append: boolean }>();
+  private nextFd = 1000; private nextIno = 2;
+  constructor(files: Record<string, Uint8Array | string> = {}) {
+    this.nodes.set("/", this.mk(true));
+    const enc = new TextEncoder();
+    for (const [p, d] of Object.entries(files)) this.writeFile(p, typeof d === "string" ? enc.encode(d) : d);
+  }
+  private mk(dir: boolean, data = new Uint8Array(0)): Node { const t = Date.now(); return { dir, data, size: data.length, mode: dir ? 0o040755 : 0o100644, ino: this.nextIno++, mtimeMs: t, atimeMs: t, ctimeMs: t }; }
+  private norm(p: string) { return joinPath("/", p); }
+  private parent(p: string) { const i = p.lastIndexOf("/"); return i <= 0 ? "/" : p.slice(0, i); }
+  private get(p: string) { const n = this.nodes.get(this.norm(p)); if (!n) throw err("ENOENT", p); return n; }
+  /** create a file (and its directories) */
+  writeFile(p: string, data: Uint8Array) {
+    const q = this.norm(p);
+    for (let d = this.parent(q); !this.nodes.has(d); d = this.parent(d)) this.nodes.set(d, this.mk(true));
+    this.nodes.set(q, this.mk(false, data));
+  }
+  readFile(p: string): Uint8Array { const n = this.get(p); return n.data.subarray(0, n.size); }
+  private stat(n: Node): StatLike { return { mode: n.mode, size: n.dir ? 4096 : n.size, ino: n.ino, nlink: 1, atimeMs: n.atimeMs, mtimeMs: n.mtimeMs, ctimeMs: n.ctimeMs, isDirectory: () => n.dir, isSymbolicLink: () => false }; }
+  private fd(h: number) { const f = this.open.get(h); if (!f) throw err("EBADF", String(h)); return f; }
+  private grow(n: Node, end: number) {
+    if (end > n.data.length) { const b = new Uint8Array(Math.max(end, n.data.length * 2, 4096)); b.set(n.data.subarray(0, n.size)); n.data = b; }
+    if (end > n.size) { n.data.fill(0, n.size, end); n.size = end; }
+  }
+
+  openSync(p: string, flags: number, mode = 0o644) {
+    const q = this.norm(p); let n = this.nodes.get(q); const C = this.constants;
+    if (n && flags & C.O_CREAT && flags & C.O_EXCL) throw err("EEXIST", p);
+    if (!n) {
+      if (!(flags & C.O_CREAT)) throw err("ENOENT", p);
+      const par = this.nodes.get(this.parent(q)); if (!par) throw err("ENOENT", p); if (!par.dir) throw err("ENOTDIR", p);
+      n = this.mk(false); n.mode = 0o100000 | (mode & 0o777); this.nodes.set(q, n);
+    }
+    if (n.dir && (flags & 3) !== 0) throw err("EISDIR", p);
+    if (flags & C.O_TRUNC) n.size = 0;
+    const h = this.nextFd++; this.open.set(h, { node: n, append: !!(flags & C.O_APPEND) }); return h;
+  }
+  closeSync(h: number) { this.fd(h); this.open.delete(h); }
+  readSync(h: number, buf: Uint8Array, off: number, len: number, pos: number | null) {
+    const { node } = this.fd(h); if (pos === null) throw err("ESPIPE", String(h));
+    const k = Math.max(0, Math.min(len, node.size - pos)); buf.set(node.data.subarray(pos, pos + k), off); return k;
+  }
+  writeSync(h: number, buf: Uint8Array, off: number, len: number, pos: number | null) {
+    const f = this.fd(h); const at = f.append || pos === null ? f.node.size : pos;
+    this.grow(f.node, at + len); f.node.data.set(buf.subarray(off, off + len), at); f.node.mtimeMs = Date.now(); return len;
+  }
+  fstatSync(h: number) { return this.stat(this.fd(h).node); }
+  statSync(p: string) { return this.stat(this.get(p)); }
+  lstatSync(p: string) { return this.stat(this.get(p)); }
+  ftruncateSync(h: number, len: number) { const n = this.fd(h).node; if (len > n.size) this.grow(n, len); else n.size = len; }
+  fsyncSync(h: number) { this.fd(h); }
+  unlinkSync(p: string) { const n = this.get(p); if (n.dir) throw err("EISDIR", p); this.nodes.delete(this.norm(p)); }
+  rmdirSync(p: string) {
+    const q = this.norm(p); const n = this.get(p); if (!n.dir) throw err("ENOTDIR", p);
+    if (this.readdirSync(q).length) throw err("ENOTEMPTY", p); this.nodes.delete(q);
+  }
+  mkdirSync(p: string, opts: { mode: number }) {
+    const q = this.norm(p); if (this.nodes.has(q)) throw err("EEXIST", p);
+    if (!this.nodes.get(this.parent(q))?.dir) throw err("ENOENT", p);
+    const n = this.mk(true); n.mode = 0o040000 | (opts.mode & 0o777); this.nodes.set(q, n);
+  }
+  renameSync(a: string, b: string) {
+    const qa = this.norm(a), qb = this.norm(b); this.get(a);
+    for (const [k, v] of [...this.nodes]) if (k === qa || k.startsWith(qa + "/")) { this.nodes.delete(k); this.nodes.set(qb + k.slice(qa.length), v); }
+  }
+  accessSync(p: string, _mode: number) { this.get(p); }
+  readdirSync(p: string) {
+    const q = this.norm(p); if (!this.get(p).dir) throw err("ENOTDIR", p);
+    const pre = q === "/" ? "/" : q + "/";
+    return [...this.nodes.keys()].filter((k) => k !== q && k.startsWith(pre) && !k.slice(pre.length).includes("/")).map((k) => k.slice(pre.length)).sort();
+  }
+  readlinkSync(p: string): string { this.get(p); throw err("EINVAL", p); }
+  symlinkSync(_t: string, p: string) { throw err("EPERM", p); }
+  utimesSync(p: string, at: number, mt: number) { const n = this.get(p); n.atimeMs = at * 1000; n.mtimeMs = mt * 1000; }
+}

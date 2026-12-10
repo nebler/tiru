@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>arm64 to Wasm map</title>
+<style>
+  :root { --bg: #f6f5f1; --fg: #1d1d1b; --muted: #6b6a64; --line: #e2e0d8; --hl: #eae7dc; --accent: #2f7d5b; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #161716; --fg: #e6e4dc; --muted: #9a988f; --line: #2b2d2b; --hl: #23251f; --accent: #5cc08f; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 ui-sans-serif, system-ui, sans-serif; }
+  main { max-width: 1200px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  #info { color: var(--muted); margin: 8px 0 14px; }
+  select { font: 13px ui-monospace, Menlo, monospace; max-width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--line); padding: 4px; }
+  .head, .row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 24px; }
+  .head { font-weight: 600; border-bottom: 1px solid var(--line); padding: 4px 0; }
+  .row { border-bottom: 1px solid var(--line); padding: 3px 0; font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+  .row:hover { background: var(--hl); }
+  .addr { color: var(--muted); }
+  .note { color: var(--accent); font-style: italic; }
+</style>
+<main>
+  <h1>arm64 ↔ Wasm, per instruction</h1>
+  <select id="fn" aria-label="function"></select>
+  <p id="info">loading…</p>
+  <div class="head"><div>arm64 (llvm-objdump of lua.guest)</div><div>Wasm emitted by tiru (module offset)</div></div>
+  <div id="view"></div>
+</main>
+<script type="module" src="map.ts"></script>
+</html>
