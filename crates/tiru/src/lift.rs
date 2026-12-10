@@ -758,11 +758,11 @@ fn fpsimd(e: &mut Em, i: u32) -> Result<(), String> {
         let o1 = (i >> 21) & 1; let o0 = (i >> 15) & 1;
         // n*m + a with variations, via relaxed fused multiply-add on lane 0
         let sp = |e: &mut Em, r: usize, neg: bool| { e.fp(dbl, r); if neg { e.fop(dbl, 0x8C) } e.simd(if dbl { 0x14 } else { 0x13 }) };
-        sp(e, rn, false); sp(e, rm, false); sp(e, ra, o1 == 1 && o0 == 1);
-        // o1=0,o0=0: a+n*m (madd) ; o0=1: a-n*m (nmadd) ; o1=1,o0=0: -(a+n*m) ; o1=1,o0=1: n*m-a
+        // fmadd a+n*m ; fmsub a-n*m (relaxed nmadd) ; fnmadd (-a)+(-n)*m ; fnmsub (-a)+n*m. The operands are negated, not
+        // the result, as in the architecture: a default NaN (inf*0) stays positive and the sign of an exact zero sum is right
+        sp(e, rn, o1 == 1 && o0 == 0); sp(e, rm, false); sp(e, ra, o1 == 1);
         let relaxed = match (o1, o0) { (0, 1) => if dbl { 0x108 } else { 0x106 }, _ => if dbl { 0x107 } else { 0x105 } };
         e.simd(relaxed); e.simd(if dbl { 0x21 } else { 0x1F }); e.op(0);
-        if o1 == 1 && o0 == 0 { e.fop(dbl, 0x8C) }
         e.setfp(dbl, rd); return Ok(());
     }
     if i & 0x5F20_0000 == 0x1E00_0000 {
