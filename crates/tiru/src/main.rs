@@ -1,4 +1,8 @@
-// tiru spike: ahead-of-time arm64 Linux ELF -> WebAssembly translator.
+// tiru: ahead-of-time arm64 Linux ELF -> WebAssembly translator.
+// The code is written densely on purpose (one decoded form per line), which trips two style lints:
+// `if a { .. } if b { .. }` on one line is intended, not a missing `else`; and index loops walk several parallel
+// per-block arrays (blocks, live sets, flush masks) by block number.
+#![allow(clippy::suspicious_else_formatting, clippy::needless_range_loop)]
 mod lift;
 use lift::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -137,7 +141,7 @@ impl Elf {
                 }
                 cie_enc.insert(a, enc);
             } else {
-                let cie = idpos - id as u64; let enc = *cie_enc.get(&cie).unwrap_or(&0);
+                let cie = idpos - id; let enc = *cie_enc.get(&cie).unwrap_or(&0);
                 let mut q = idpos + 4;
                 if let Some(b) = self.enc_ptr(&mut q, enc, true) { if let Some(r) = self.enc_ptr(&mut q, enc & 0x0F, false) { if r > 0 { self.fdes.push((b, b + r)) } } }
             }
@@ -515,7 +519,7 @@ const TEMPS: u128 = (0x1FF << 9) | (0xFFFF << (R_VLO + 16)) | (0xFFFF << (R_VHI 
 // registers a callee may legitimately change for its caller: x0-x8, x16, x17, v0-v7
 const RET_REGS: u128 = 0x1FF | (3 << 16) | (0xFF << R_VLO) | (0xFF << R_VHI);
 
-impl<'a> FnCtx<'a> {
+impl FnCtx<'_> {
     fn body_range(&self, b: &Block) -> (u64, u64) { (b.start, if b.has_term_insn { b.end - 4 } else { b.end }) }
 
     fn dataflow(&mut self) {
@@ -741,7 +745,7 @@ impl<'a> FnCtx<'a> {
     fn depth_of(&self, lab: Lab) -> Option<u32> { self.stack.iter().rev().position(|l| *l == lab).map(|d| d as u32) }
     fn br_depth(&self, x: usize, e: Edge) -> Option<u32> {
         if self.dispatch { return None }
-        let Some(t) = edge_tgt(&e) else { return None };
+        let t = edge_tgt(&e)?;
         if self.rpo[t] <= self.rpo[x] { return Some(self.depth_of(Lab::Loop(t)).expect("loop label")) }
         if self.is_merge[t] { return Some(self.depth_of(Lab::Blk(t)).expect("merge label")) }
         None
@@ -894,7 +898,7 @@ fn share_tables(f: &Func) -> Option<Func> {
     let sites: Vec<usize> = f.blocks.iter().enumerate().filter(|(_, b)| matches!(b.term, Term::Table { .. })).map(|(k, _)| k).collect();
     if sites.len() < 2 { return None }
     let mut parent: Vec<usize> = (0..sites.len()).collect();
-    fn find(p: &mut Vec<usize>, x: usize) -> usize { let mut r = x; while p[r] != r { r = p[r] } let mut y = x; while p[y] != r { let n = p[y]; p[y] = r; y = n } r }
+    fn find(p: &mut [usize], x: usize) -> usize { let mut r = x; while p[r] != r { r = p[r] } let mut y = x; while p[y] != r { let n = p[y]; p[y] = r; y = n } r }
     let mut owner: HashMap<usize, usize> = HashMap::new();
     for (i, &s) in sites.iter().enumerate() {
         let Term::Table { slots, .. } = &f.blocks[s].term else { unreachable!() };
@@ -996,7 +1000,7 @@ fn helper_umulh(signed: bool) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--dispatch] [--no-fuse] [--no-tailcalls] [--syms] [--stats-only] [--eager-flush]"); std::process::exit(2) }
+    if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--map map.json] [--no-names] [--stats-only] [--syms] [--count-calls] [--fntrace]\n       ablations: [--trust-abi] [--lazy-flush] [--eager-flush] [--dispatch] [--no-irr-fix] [--no-share-tables] [--no-fuse] [--no-tailcalls] [--regmem]\n       prints translation statistics as JSON on stdout (the host needs its entry and brk)"); std::process::exit(2) }
     let mut opts = Opts { fntrace: false, count_calls: false, no_share_tables: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
     let mut outp: Option<String> = None; let mut mapp: Option<String> = None; let mut names = true;
     let mut k = 2;
@@ -1027,7 +1031,7 @@ fn main() {
         p.infos.push(inf); if incode { total_words += 1 } a += 4;
     }
     resolve_tables(&mut p, &calls);
-    if std::env::var("TIRU_TABLES").is_ok() { let mut v: Vec<_> = p.tables.iter().collect(); v.sort_by_key(|x| *x.0); for (a, t) in v { eprintln!("TABLE site={:x} tbl={:x} esize={} n={} bounded={} abs={} hoisted={} first={:x} last={:x}", a, t.tbl, t.esize, t.targets.len(), t.bounded, t.absolute, t.hoisted, t.targets[0], t.targets[t.targets.len() - 1]) } }
+    if std::env::var("TIRU_TABLES").is_ok() { let mut v: Vec<_> = p.tables.iter().collect(); v.sort_by_key(|x| *x.0); for (a, t) in v { eprintln!("TABLE site={:x} labelset={} tbl={:x} esize={} n={} bounded={} abs={} hoisted={} first={:x} last={:x}", a, t.labelset, t.tbl, t.esize, t.targets.len(), t.bounded, t.absolute, t.hoisted, t.targets[0], t.targets[t.targets.len() - 1]) } }
     let use_fde = std::env::var("TIRU_NO_FDE").is_err() && !p.elf.fdes.is_empty();
     if use_fde {
         for k in 0..p.infos.len() {
@@ -1077,11 +1081,11 @@ fn main() {
     for k in 0..p.infos.len() {
         let inf = &p.infos[k]; let a = lo + 4 * k as u64;
         let Some((r, v)) = inf.konst else { continue };
-        if inf.word >> 31 == 0 { if p.intext(v) && !anchors.contains(&a) && p.info(v).ok { if seeds.insert(v) { n_code_taken += 1 } } }
-        else { for j in k + 1..(k + 4).min(p.infos.len()) { let w = p.infos[j].word; if w & 0xFFC0_0000 == 0x9100_0000 && ((w >> 5) & 31) as u8 == r { let t = v + ((w >> 10) & 0xFFF) as u64; if p.intext(t) && p.info(t).ok && !anchors.contains(&a) { if seeds.insert(t) { n_code_taken += 1 } } } if (p.infos[j].defs >> r) & 1 == 1 { break } } }
+        if inf.word >> 31 == 0 { if p.intext(v) && !anchors.contains(&a) && p.info(v).ok && seeds.insert(v) { n_code_taken += 1 } }
+        else { for j in k + 1..(k + 4).min(p.infos.len()) { let w = p.infos[j].word; if w & 0xFFC0_0000 == 0x9100_0000 && ((w >> 5) & 31) as u8 == r { let t = v + ((w >> 10) & 0xFFF) as u64; if p.intext(t) && p.info(t).ok && !anchors.contains(&a) && seeds.insert(t) { n_code_taken += 1 } } if (p.infos[j].defs >> r) & 1 == 1 { break } } }
     }
     let in_abs_table = |loc: u64| p.tables.values().any(|t| t.absolute && loc >= t.tbl && loc < t.tbl + 8 * t.targets.len() as u64);
-    for &(wher, add) in &data_taken { if !in_abs_table(wher) && !label_targets.contains(&add) { if seeds.insert(add) { n_data_taken += 1 } } }
+    for &(wher, add) in &data_taken { if !in_abs_table(wher) && !label_targets.contains(&add) && seeds.insert(add) { n_data_taken += 1 } }
     if p.elf.etype == 3 || p.elf.has_dynamic { for &v in &p.elf.dynfuncs { if p.intext(v) && p.info(v).ok { seeds.insert(v); } } }
     for &v in &p.elf.irel { if p.intext(v) && p.info(v).ok { seeds.insert(v); } }
     if opts.syms { for &v in &p.elf.funcsyms { if p.intext(v) && p.info(v).ok { seeds.insert(v); } } }
@@ -1248,3 +1252,6 @@ fn flags_live_at(p: &Prog, t: u64) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests;

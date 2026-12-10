@@ -1,7 +1,6 @@
 // AArch64 -> Wasm instruction lifter. One function, two modes: the same code path
 // records register uses/defs (analysis) and emits Wasm bytes (emission).
 
-pub const R_SP: usize = 31;
 pub const R_N: usize = 32;
 pub const R_Z: usize = 33;
 pub const R_C: usize = 34;
@@ -34,7 +33,7 @@ pub fn regtype(r: usize) -> u8 {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum FSrc { None, Sub64, Sub32, Add64, Add32, And64, And32, Fcmp }
+pub enum FSrc { None, Sub64, Sub32, Add64, Add32, And64, Fcmp }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Ctl { Next, Jump(u64), Cond(u64), Call(u64), CallReg(u8), JumpReg(u8), Ret(u8), Svc, Trap }
@@ -274,10 +273,6 @@ impl Em {
             _ => self.rawcond(c),
         }
     }
-    fn set_nzcv_const(&mut self, nzcv: u32) {
-        self.i32c(((nzcv >> 3) & 1) as i32); self.setflag(R_N); self.i32c(((nzcv >> 2) & 1) as i32); self.setflag(R_Z);
-        self.i32c(((nzcv >> 1) & 1) as i32); self.setflag(R_C); self.i32c((nzcv & 1) as i32); self.setflag(R_V);
-    }
     fn shifted(&mut self, sf: bool, rm: usize, sh: u32, amt: u32) {
         self.reg(sf, rm);
         if amt != 0 { self.kc(sf, amt as u64); self.ar(sf, match sh { 0 => 0x74, 1 => 0x76, 2 => 0x75, _ => 0x78 }) }
@@ -316,7 +311,7 @@ pub fn decode_bitmask(n: u32, imms: u32, immr: u32, size: u32) -> Option<u64> {
 }
 
 pub fn lift(e: &mut Em, pc: u64, i: u32) -> Result<Ctl, String> {
-    let rd = (i & 31) as usize; let rn = ((i >> 5) & 31) as usize; let rm = ((i >> 16) & 31) as usize; let ra = ((i >> 10) & 31) as usize;
+    let rd = (i & 31) as usize; let rn = ((i >> 5) & 31) as usize; let rm = ((i >> 16) & 31) as usize; 
     let sf = (i >> 31) & 1 == 1;
     let bad = || Err(format!("unsupported {:08x}", i));
     match (i >> 25) & 0xF {
@@ -467,7 +462,7 @@ fn loadstore(e: &mut Em, pc: u64, i: u32) -> Result<(), String> {
     if i & 0x3A00_0000 == 0x2800_0000 {
         let ty = (i >> 23) & 3; let l = (i >> 22) & 1 == 1; let rt2 = ((i >> 10) & 31) as usize;
         let scale = if v { 2 + size } else { 2 + (size >> 1) };
-        if (v && size == 3) || (!v && (size == 3 || (size == 1 && !l))) { return bad() }
+        if size == 3 || (!v && size == 1 && !l) { return bad() }
         let off = sext((i >> 15) & 0x7F, 7) << scale;
         let tn = e.tmp(I64);
         e.xs(rn); if ty != 1 && off != 0 { e.i64c(off); e.op(0x7C) } e.ltee(tn); e.op(0xA7); e.lset(ta);
@@ -557,7 +552,7 @@ fn simd_ldst(e: &mut Em, i: u32) -> Result<(), String> {
             }
         } else if l && nregs == 2 && std::env::var("TIRU_LD2_SCALAR").is_err() {
             // LD2 fast path: one or two v128 loads and one i8x16.shuffle per register (sqlite's balance() runs this ~3M times per 300k inserts)
-            if q == false && size == 3 { return bad() }
+            if !q && size == 3 { return bad() }
             let es = 1u32 << size; let nb = rbytes as u32;
             let a = e.tmp(V128); let b = e.tmp(V128);
             e.lget(ta); e.simd(0x00); e.op(0); e.op(0); e.lset(a);
@@ -569,7 +564,7 @@ fn simd_ldst(e: &mut Em, i: u32) -> Result<(), String> {
             }
         } else {
             // LDn/STn: element k of register r lives at (k*n + r) * esize
-            if q == false && size == 3 { return bad() }
+            if !q && size == 3 { return bad() }
             let es = 1i32 << size; let nel = (rbytes as i32) / es;
             for r in 0..nregs {
                 let reg = (rt + r) % 32;
@@ -713,23 +708,21 @@ fn dpreg(e: &mut Em, i: u32) -> Result<(), String> {
                         } else { e.lget(ta); e.lget(tb); e.ar(sf, 0x6E) }
                         e.op(0x0B); e.setreg(sf, rd);
                     }
-                    8 | 9 | 10 | 11 => { e.reg(sf, rn); e.reg(sf, rm); e.ar(sf, [0x74, 0x76, 0x75, 0x78][(opcode - 8) as usize]); e.setreg(sf, rd) }
+                    8..=11 => { e.reg(sf, rn); e.reg(sf, rm); e.ar(sf, [0x74, 0x76, 0x75, 0x78][(opcode - 8) as usize]); e.setreg(sf, rd) }
                     _ => return bad(),
                 }
             } else {
                 let tx = e.tmp(I64);
                 let swap = |e: &mut Em, m: u64, s: i64| { e.lget(tx); e.i64c(m as i64); e.op(0x83); e.i64c(s); e.op(0x86); e.lget(tx); e.i64c(s); e.op(0x88); e.i64c(m as i64); e.op(0x83); e.op(0x84); e.lset(tx); };
                 match opcode {
-                    0 | 1 | 2 | 3 => {
+                    0..=3 => {
                         e.x(rn); e.lset(tx);
                         if opcode == 0 { swap(e, 0x5555_5555_5555_5555, 1); swap(e, 0x3333_3333_3333_3333, 2); swap(e, 0x0F0F_0F0F_0F0F_0F0F, 4); }
                         swap(e, 0x00FF_00FF_00FF_00FF, 8);
                         let full = opcode == 0 || opcode == 3 || (opcode == 2 && !sf);
-                        if opcode == 2 && sf || full { if sf || true { swap(e, 0x0000_FFFF_0000_FFFF, 16) } }
-                        if opcode == 1 { e.lget(tx) }
-                        else if opcode == 2 && sf { e.lget(tx) }
-                        else if sf { e.lget(tx); e.i64c(32); e.op(0x89) }
-                        else { e.lget(tx) } // 32-bit: after 8 and 16 swaps the low word is reversed
+                        if opcode == 2 && sf || full { swap(e, 0x0000_FFFF_0000_FFFF, 16) }
+                        // 64-bit rbit/rev: the halves are reversed too (rotate by 32). 32-bit: after the 8 and 16 swaps the low word is reversed
+                        e.lget(tx); if sf && (opcode == 0 || opcode == 3) { e.i64c(32); e.op(0x89) }
                         if !sf { e.i64c(0xFFFF_FFFF); e.op(0x83) }
                         e.setx(rd);
                     }
@@ -927,7 +920,7 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     let bad = || Err(format!("unsupported simd {:08x}", i));
     // modified immediate: 0 Q op 0111100000 a b c cmode 0 1 d e f g h Rd
     if i & 0x9FF8_0C00 == 0x0F00_0400 {
-        let cmode = (i >> 12) & 0xF; let imm8 = (((i >> 16) & 7) << 5 | ((i >> 5) & 31)) as u64;
+        let cmode = (i >> 12) & 0xF; let imm8 = ((((i >> 16) & 7) << 5) | ((i >> 5) & 31)) as u64;
         // ORR/BIC immediate forms (cmode xxx1 for 32/16 bit) are not handled
         if (cmode & 1 == 1) && cmode < 12 {
             // round 6: ORR (op=0) / BIC (op=1) vector immediate, applied to each 64-bit half
@@ -1073,7 +1066,7 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
                 let es = 1usize << size; let n = 16 / es; let m = 8 / es;
                 for odd in 0..2usize {
                     e.lget(ta); e.lget(tb); e.simd(0x0D);
-                    for k in 0..n { let s = if q { 2 * k + odd } else if k < m / 2 { 2 * k + odd } else if k < m { n + 2 * (k - m / 2) + odd } else { 0 }; for bi in 0..es { e.op((s * es + bi) as u8) } }
+                    for k in 0..n { let s = if q || k < m / 2 { 2 * k + odd } else if k < m { n + 2 * (k - m / 2) + odd } else { 0 }; for bi in 0..es { e.op((s * es + bi) as u8) } }
                 }
                 e.simd(match (u, opcode) { (1, 20) => [0x79, 0x99, 0xB9, 0][size as usize], (1, 21) => [0x77, 0x97, 0xB7, 0][size as usize], (0, 20) => [0x78, 0x98, 0xB8, 0][size as usize], (0, 21) => [0x76, 0x96, 0xB6, 0][size as usize], _ => [0x6E, 0x8E, 0xAE, 0xCE][size as usize] });
             }
