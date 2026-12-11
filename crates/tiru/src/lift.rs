@@ -1048,8 +1048,15 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
             (1, 16) => e.simd(sh(0x71, size).unwrap()), // sub
             (1, 17) => { e.simd([0x23, 0x2D, 0x37, 0xD6][size as usize]) } // cmeq
             (0, 17) => { e.simd(0x4E); e.i64c(0); e.simd(0x12); e.simd([0x24, 0x2E, 0x38, 0xD7][size as usize]) } // round 6: cmtst
-            (1, 6) => { if size == 3 { return bad() } e.simd([0x28, 0x32, 0x3C][size as usize]) } // cmhi
-            (1, 7) => { if size == 3 { return bad() } e.simd([0x2C, 0x36, 0x40][size as usize]) } // cmhs
+            (1, 6) | (1, 7) if size == 3 => {
+                // cmhi / cmhs .2d: Wasm has no unsigned i64x2 compare; flip both sign bits and compare signed
+                let tb = e.tmp(V128); e.lset(tb);
+                e.i64c(i64::MIN); e.simd(0x12); e.simd(0x51);
+                e.lget(tb); e.i64c(i64::MIN); e.simd(0x12); e.simd(0x51);
+                e.simd(if opcode == 6 { 0xD9 } else { 0xDB });
+            }
+            (1, 6) => { e.simd([0x28, 0x32, 0x3C][size as usize]) } // cmhi
+            (1, 7) => { e.simd([0x2C, 0x36, 0x40][size as usize]) } // cmhs
             (0, 6) => { e.simd([0x27, 0x31, 0x3B, 0xD9][size as usize]) } // cmgt
             (0, 7) => { e.simd([0x2B, 0x35, 0x3F, 0xDB][size as usize]) } // cmge
             (0, 19) => { if size == 0 || size == 3 { return bad() } e.simd(if size == 1 { 0x95 } else { 0xB5 }) } // mul
