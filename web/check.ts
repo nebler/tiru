@@ -53,7 +53,10 @@ try {
   // --- the four programs, worker + Atomics (cross-origin isolated)
   const page = await newPage();
   ok("cross-origin isolated", await page.evaluate(() => globalThis.crossOriginIsolated));
-  await repl(page, "sqlite3", "SELECT count(*), sum(arm64_insns) FROM functions;", "815030");
+  // the sample database holds one row per Wasm function of the four programs (web/build.ts): expect the sum the
+  // address-map indexes give (it changes with the translator, e.g. loop functions repeat their loop's instructions)
+  const insns = ["sqlite3", "jq", "lua", "qjs"].reduce((s, n) => s + (JSON.parse(fs.readFileSync(path.join(root, "out", "site", "data", n, "map", "index.json"), "utf8")) as number[][]).reduce((t, r) => t + r[3], 0), 0);
+  await repl(page, "sqlite3", "SELECT count(*), sum(arm64_insns) FROM functions;", String(insns));
   if (shots) { await page.locator("#run").screenshot({ path: path.join(shotDir, `run-sqlite3-${which}.png`) }); }
   await repl(page, "lua", "print(string.format('%a', 0.1), pcall(error, 'x', 0), 6 * 7)", "0x1.999999999999ap-4\tfalse\t42");
   await repl(page, "qjs", "[1, 2, 3].map(x => x ** 2).join('|') + ' ' + 2n ** 64n", "1|4|9 18446744073709551616");
