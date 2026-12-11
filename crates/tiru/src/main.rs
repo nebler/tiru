@@ -255,7 +255,10 @@ fn linear_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Op
     None
 }
 
-fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
+// `labelsets`: unresolved brs will get the label-set fallback (FDEs known), so label tables whose base register comes from
+// outside the straight-line window are left to it: clang tail-merges the dispatch code of computed gotos, and the
+// blocks that reach such a merged dispatch can be entered through other tables, where the backward search cannot see
+fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>, labelsets: bool) {
     let n = p.infos.len();
     let mut found: Vec<(u64, Sym, Option<u64>)> = Vec::new();
     // direct branch sites by target: join points for the base-register search
@@ -340,6 +343,7 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
     for (_, s, _) in &found { match s { Sym::Load { tbl, .. } | Sym::Target { tbl, .. } => { starts.insert(*tbl); } _ => {} } }
     for (a, s, bound) in found {
         let (tbl, esize, signed, absolute, anchor, shift, hoisted, anchor_insn) = match s {
+            Sym::Load { hoisted: true, esize: 8, .. } | Sym::Slot { hoisted: true, .. } if labelsets => { p.unresolved_tablelike.push(a); continue }
             Sym::Load { tbl, esize: 8, hoisted, .. } => (tbl, 8u8, false, true, 0u64, 0u8, hoisted, 0u64),
             Sym::Slot { addr, hoisted } => (addr, 8u8, false, true, 0u64, 0u8, hoisted, 0u64),
             Sym::Target { anchor, tbl, esize, signed, shift, hoisted, anchor_insn } => (tbl, esize, signed, false, anchor, shift, hoisted, anchor_insn),
@@ -1117,9 +1121,9 @@ fn main() {
         };
         p.infos.push(inf); if incode { total_words += 1 } a += 4;
     }
-    resolve_tables(&mut p, &calls);
-    if std::env::var("TIRU_TABLES").is_ok() { let mut v: Vec<_> = p.tables.iter().collect(); v.sort_by_key(|x| *x.0); for (a, t) in v { eprintln!("TABLE site={:x} labelset={} tbl={:x} esize={} n={} bounded={} abs={} hoisted={} first={:x} last={:x}", a, t.labelset, t.tbl, t.esize, t.targets.len(), t.bounded, t.absolute, t.hoisted, t.targets[0], t.targets[t.targets.len() - 1]) } }
     let use_fde = std::env::var("TIRU_NO_FDE").is_err() && !p.elf.fdes.is_empty();
+    resolve_tables(&mut p, &calls, use_fde);
+    if std::env::var("TIRU_TABLES").is_ok() { let mut v: Vec<_> = p.tables.iter().collect(); v.sort_by_key(|x| *x.0); for (a, t) in v { eprintln!("TABLE site={:x} labelset={} tbl={:x} esize={} n={} bounded={} abs={} hoisted={} first={:x} last={:x}", a, t.labelset, t.tbl, t.esize, t.targets.len(), t.bounded, t.absolute, t.hoisted, t.targets[0], t.targets[t.targets.len() - 1]) } }
     if use_fde {
         for k in 0..p.infos.len() {
             let a = lo + 4 * k as u64;
