@@ -302,6 +302,11 @@
    "code": 12,
    "out": "0 b99ae7b605b60437\n1 0dc5e19bd1c2e8be\n2 00000000cd6bbff3\n3 9dedc5ffb840bbb3\n4 17c168b3cc0aa69d\n5 496bf749f85d0ea7\n6 15413767f887eea8\n7 1588130332299338\n8 b27972673f421dc8\n9 35224c63c920b5e9\ng 7749cc06ce2ebd4c\n"
   },
+  "seed-e1eb9bb664460c41": {
+   "seed": "0xe1eb9bb664460c41",
+   "code": 40,
+   "out": "0 f2a98082aa4d2c28\n1 09276eb3bd0579a3\n2 51a1cb6ba0881a5d\n3 a0d986c9a08eb01e\n4 75f40122d067f4ff\n5 000000000000db15\ng 52ad84dc2ea110a8\n"
+  },
   "cfg0": {
    "seed": "0x1",
    "code": 15,

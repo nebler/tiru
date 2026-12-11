@@ -22,4 +22,4 @@ pub const INSN: &[(&str, u64, &[u32])] = &[
 
 /// seeds of generated C programs that found control-flow bugs (switch tables found through copies and far spills,
 /// see docs/testing.md); the suite compiles them at -O1, where clang produced the shapes
-pub const CFG_SEEDS: &[u64] = &[0xd325_1e7d_f084_c1ee, 0xd656_c005_8cd9_a14a, 0xd81c_d38f_bfc4_548d];
+pub const CFG_SEEDS: &[u64] = &[0xd325_1e7d_f084_c1ee, 0xd656_c005_8cd9_a14a, 0xd81c_d38f_bfc4_548d, 0xe1eb_9bb6_6446_0c41];
