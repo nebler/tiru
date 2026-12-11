@@ -19,3 +19,7 @@ pub const INSN: &[(&str, u64, &[u32])] = &[
     // adr x0, #12 (makes the cbz below a function entry: a split point) ; cmp x1, x2 ; nop ; cbz x3, #8 ; nop ; cset w4, lt
     ("condition flags survive a split point followed by a conditional branch before their use", 5, &[0x1000_0060, 0xeb02_003f, 0xd503_201f, 0xb400_0043, 0xd503_201f, 0x1a9f_a7e4]),
 ];
+
+/// seeds of generated C programs that found control-flow bugs (switch tables found through copies and far spills,
+/// see docs/testing.md); the suite compiles them at -O1, where clang produced the shapes
+pub const CFG_SEEDS: &[u64] = &[0xd325_1e7d_f084_c1ee, 0xd656_c005_8cd9_a14a, 0xd81c_d38f_bfc4_548d];

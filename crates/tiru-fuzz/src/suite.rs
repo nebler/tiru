@@ -66,6 +66,12 @@ pub fn gen(dir: &Path) {
     std::fs::write(&p, build(&cases)).unwrap();
     { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
     list.push(format!("{{\"elf\":\"regress.elf\",\"cases\":{},\"seeds\":[{}],\"names\":[{}]}}", cases.len(), cases.iter().map(|c| format!("\"{:#x}\"", c.seed)).collect::<Vec<_>>().join(","), crate::regress::INSN.iter().map(|r| format!("{:?}", r.0)).collect::<Vec<_>>().join(",")));
+    // full-size generated programs that found translator bugs without a reduced regression yet, at -O1 only
+    for &s in crate::regress::CFG_SEEDS {
+        let p = dir.join(format!("seed-{s:016x}.c"));
+        std::fs::write(&p, crate::cgen::program(s)).unwrap();
+        list.push(format!("{{\"c\":\"{}\",\"seed\":\"{:#x}\",\"levels\":[\"O1\"]}}", p.file_name().unwrap().to_string_lossy(), s));
+    }
     for (k, src) in crate::cgen::suite_programs().iter().enumerate() {
         let p = dir.join(format!("cfg{k}.c"));
         std::fs::write(&p, &src.1).unwrap();

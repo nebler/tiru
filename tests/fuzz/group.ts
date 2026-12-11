@@ -18,7 +18,7 @@ export const fuzzDir = path.join(outDir, "fuzz-suite");
 const zig = process.env.ZIG ?? "zig";
 export const hash = (b: Uint8Array) => crypto.createHash("sha256").update(b).digest("hex").slice(0, 24);
 
-interface Manifest { elf?: string; cases?: number; seeds?: string[]; names?: string[]; c?: string; seed?: string }
+interface Manifest { elf?: string; cases?: number; seeds?: string[]; names?: string[]; c?: string; seed?: string; levels?: string[] }
 export interface Expected { insn: Record<string, { elf: string; records: string[] }>; cfg: Record<string, { seed: string; code: number; out: string }> }
 export interface Prog { name: string; elf: string; kind: "insn" | "cfg"; key: string; cases?: number; seeds?: string[]; names?: string[] }
 
@@ -34,7 +34,7 @@ export function prepare(): Prog[] {
   const jobs: string[][] = [];
   for (const p of m) {
     if (p.elf) { out.push({ name: p.elf, elf: path.join(fuzzDir, p.elf), kind: "insn", key: p.elf, cases: p.cases, seeds: p.seeds, names: p.names }); continue; }
-    for (const o of LEVELS) {
+    for (const o of p.levels ?? LEVELS) {
       const elf = path.join(fuzzDir, p.c!.replace(/\.c$/, `-${o}.elf`));
       jobs.push(["cc", "-target", "aarch64-linux-musl", `-${o}`, "-w", "-o", elf, path.join(fuzzDir, p.c!)]);
       out.push({ name: `${p.c} -${o}`, elf, kind: "cfg", key: p.c!.replace(/\.c$/, ""), seeds: [p.seed!] });

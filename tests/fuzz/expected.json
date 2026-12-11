@@ -287,6 +287,21 @@
   }
  },
  "cfg": {
+  "seed-d3251e7df084c1ee": {
+   "seed": "0xd3251e7df084c1ee",
+   "code": 61,
+   "out": "0 00000000003f84cd\n1 b0e0271990504a51\n2 99856301a881518e\n3 cdc433fffd4e3635\n4 cbe4d878424094a2\n5 7232f5030490f123\ng fdaf8c6df6569ffd\n"
+  },
+  "seed-d656c0058cd9a14a": {
+   "seed": "0xd656c0058cd9a14a",
+   "code": 48,
+   "out": "0 0000000000000016\n1 f278303b4d94e075\n2 0000106d266f0fe6\n3 d3c4dbc3f070d4d3\n4 7d79d25164fe4eec\ng 333caacc96ac8b30\n"
+  },
+  "seed-d81cd38fbfc4548d": {
+   "seed": "0xd81cd38fbfc4548d",
+   "code": 12,
+   "out": "0 b99ae7b605b60437\n1 0dc5e19bd1c2e8be\n2 00000000cd6bbff3\n3 9dedc5ffb840bbb3\n4 17c168b3cc0aa69d\n5 496bf749f85d0ea7\n6 15413767f887eea8\n7 1588130332299338\n8 b27972673f421dc8\n9 35224c63c920b5e9\ng 7749cc06ce2ebd4c\n"
+  },
   "cfg0": {
    "seed": "0x1",
    "code": 15,
