@@ -189,7 +189,50 @@ impl Prog {
 enum Sym { Unk, Const(u64, u64), /// a code address loaded from one fixed slot of a read-only table
     Slot { addr: u64, hoisted: bool }, Load { tbl: u64, esize: u8, signed: bool, hoisted: bool }, Target { anchor: u64, tbl: u64, esize: u8, signed: bool, shift: u8, hoisted: bool, anchor_insn: u64 } }
 
-fn nearest_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Option<u64> {
+/// the constant `reg` holds when control reaches `from`, if every path into it (fall-through and direct branches,
+/// followed backwards) defines it as the same constant. A join point can merge different values: clang tail-merges
+/// the identical dispatch code of two computed gotos (`ldr x8, [x9, x8, lsl #3]; br x8` reached with x9 = either
+/// label table). None also when a path reaches a function entry or the search gets too long.
+fn nearest_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>) -> Option<u64> { const_at(p, from, reg, calls, preds, 3) }
+
+// `add xd, xn, #imm` definitions are followed into xn up to `depth` times (adrp and add are often scheduled apart)
+fn const_at(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>, depth: u32) -> Option<u64> {
+    let mut val: Option<u64> = None;
+    let mut work = vec![from]; let mut seen: HashSet<u64> = HashSet::new(); let mut budget = 8192;
+    while let Some(pos) = work.pop() {
+        if !seen.insert(pos) { continue }
+        if pos <= p.lo || calls.contains(&pos) { return None }
+        // the instructions that can execute right before `pos`: the one before it if it falls through, and every
+        // direct branch to it. A position reached only through indirect jumps (a jump-table case) ends the path
+        // without a value
+        let prev = p.info(pos - 4);
+        let falls = prev.ok && !matches!(prev.ctl, Ctl::Jump(_) | Ctl::Ret(_) | Ctl::JumpReg(_) | Ctl::Trap);
+        let mut cands: Vec<u64> = preds.get(&pos).cloned().unwrap_or_default();
+        if falls { cands.push(pos - 4) }
+        for a in cands {
+            budget -= 1; if budget == 0 { return None }
+            if a < p.lo { return None }
+            let inf = p.info(a);
+            if !inf.ok { return None }
+            let w = inf.word;
+            if (inf.defs >> reg) & 1 == 0 { work.push(a); continue }
+            // a load from the stack (a spill reload or callee-save restore) ends this path without a value: assume it restores
+            // what the other paths establish
+            let is_load_sp = ((w & 0x3A00_0000 == 0x2800_0000) || (w & 0x3A00_0000 == 0x3800_0000)) && (w >> 5) & 31 == 31 && (w >> 26) & 1 == 0;
+            if is_load_sp { continue }
+            let v = if let Some((_, v)) = inf.konst { v }
+                else if w & 0xFF80_0000 == 0x9100_0000 && (w >> 5) & 31 != 31 && depth > 0 { match const_at(p, a, ((w >> 5) & 31) as usize, calls, preds, depth - 1) { Some(b) => b + ((((w >> 10) & 0xFFF) as u64) << (if (w >> 22) & 1 == 1 { 12 } else { 0 })), None => return None } }
+                else { return None };
+            if val.is_some_and(|x| x != v) { return None }
+            val = Some(v);
+        }
+    }
+    // no path reached a definition (they all start at jump-table targets, e.g. inside a computed-goto interpreter):
+    // fall back to the nearest definition in straight-line code above, as before
+    val.or_else(|| linear_const_def(p, from, reg, calls))
+}
+
+fn linear_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Option<u64> {
     let mut a = from;
     for _ in 0..8192 {
         if a <= p.lo || calls.contains(&a) { return None }
@@ -215,20 +258,39 @@ fn nearest_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> O
 fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>) {
     let n = p.infos.len();
     let mut found: Vec<(u64, Sym, Option<u64>)> = Vec::new();
+    // direct branch sites by target: join points for the base-register search
+    let mut preds: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (k, inf) in p.infos.iter().enumerate() { if let (true, Ctl::Jump(t) | Ctl::Cond(t)) = (inf.ok, inf.ctl) { preds.entry(t).or_default().push(p.lo + 4 * k as u64) } }
     for idx in 0..n {
         let Ctl::JumpReg(reg) = p.infos[idx].ctl else { continue };
         if !p.infos[idx].ok { continue }
         // window start
         let mut s = idx;
         while s > 0 && idx - s < 40 {
+            // a join point ends the window: values computed before it may differ by path (nearest_const_def handles them)
+            if preds.contains_key(&(p.lo + 4 * s as u64)) { break }
             let pi = &p.infos[s - 1];
             if !pi.ok || matches!(pi.ctl, Ctl::Jump(_) | Ctl::Ret(_) | Ctl::JumpReg(_) | Ctl::Trap) { break }
             s -= 1;
         }
         let mut st = [Sym::Unk; 32];
         let memo: std::cell::RefCell<[Option<Option<u64>>; 32]> = std::cell::RefCell::new([None; 32]);
-        let ncd = |p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>| -> Option<u64> { let mut m = memo.borrow_mut(); if m[reg].is_none() { m[reg] = Some(nearest_const_def(p, from, reg, calls)) } m[reg].unwrap() };
+        let ncd = |p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>| -> Option<u64> { let mut m = memo.borrow_mut(); if m[reg].is_none() { m[reg] = Some(nearest_const_def(p, from, reg, calls, &preds)) } m[reg].unwrap() };
         let mut bound: Option<u64> = None; let mut last_cmp: Option<(usize, u64)> = None;
+        // a window that starts at a join point reached only by one conditional branch (`cmp wN, #imm; b.ls table_code`)
+        // takes its bound from that compare
+        if let Some(ps) = preds.get(&(p.lo + 4 * s as u64)) {
+            let fall = s > 0 && p.infos[s - 1].ok && !matches!(p.infos[s - 1].ctl, Ctl::Jump(_) | Ctl::Ret(_) | Ctl::JumpReg(_) | Ctl::Trap);
+            if let ([b], false) = (ps.as_slice(), fall) {
+                let bk = ((b - p.lo) / 4) as usize; let bw = p.infos[bk].word;
+                if bw & 0xFF00_0010 == 0x5400_0000 {
+                    if let Some(ck) = (bk.saturating_sub(4)..bk).rev().find(|&j| p.infos[j].word & 0x7F80_001F == 0x7100_001F) {
+                        let imm = ((p.infos[ck].word >> 10) & 0xFFF) as u64;
+                        match bw & 15 { 9 => bound = Some(imm + 1), 3 => bound = Some(imm), _ => {} }
+                    }
+                }
+            }
+        }
         for k in s..idx {
             let inf = &p.infos[k]; let w = inf.word; let a = p.lo + 4 * k as u64;
             let rd = (w & 31) as usize; let rn = ((w >> 5) & 31) as usize; let rm = ((w >> 16) & 31) as usize;
@@ -946,6 +1008,7 @@ fn share_tables(f: &Func) -> Option<Func> {
 }
 
 fn emit_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, stats: &mut Stats, marks: &mut Vec<(u64, u32)>) -> Vec<u8> {
+    if std::env::var("TIRU_BLOCKS").ok().and_then(|s| u64::from_str_radix(&s, 16).ok()) == Some(f0.entry) { for (k, b) in f0.blocks.iter().enumerate() { eprintln!("BLK {k} {:x}..{:x} {:?} succs {:?}", b.start, b.end, b.term, b.succs) } }
     let mut fixed: Option<Func> = None;
     if !opts.no_share_tables { if let Some(g) = share_tables(f0) { stats.shared_tables += 1; fixed = Some(g) } }
     let f0: &Func = fixed.as_ref().unwrap_or(f0);
