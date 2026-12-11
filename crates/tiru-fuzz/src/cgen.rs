@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 // statements get sequential ids; ids in `skip` are generated (same random draws) but left out of the text, which
 // lets the reducer delete statements without changing the rest of the program
-struct G<'a> { r: &'a mut Rng, nf: usize, cur: usize, lab: usize, out: String, ind: usize, has_jmp: bool, nest: usize, nid: usize, skip: &'a BTreeSet<usize> }
+struct G<'a> { r: &'a mut Rng, nf: usize, cur: usize, lab: usize, out: String, ind: usize, has_jmp: bool, nest: usize, nid: usize, skip: &'a BTreeSet<usize>, small: bool }
 
 const KS: &[&str] = &["0", "1", "2", "3", "7", "0xff", "0x80", "0x7fffffff", "0x80000000u", "0xffffffffu", "0x8000000000000000ull", "0xffffffffffffffffull", "0x7fffffffffffffffull", "0x123456789abcdefull", "100", "0x5555555555555555ull", "31", "63", "64"];
 
@@ -63,7 +63,7 @@ impl G<'_> {
     fn stmts(&mut self, n: usize) { for _ in 0..n { self.stmt() } }
     fn stmt(&mut self) { let id = self.nid; self.nid += 1; let mark = self.out.len(); self.stmt_inner(); if self.skip.contains(&id) { self.out.truncate(mark) } }
     fn stmt_inner(&mut self) {
-        let deep = self.nest >= 3;
+        let deep = self.nest >= if self.small { 2 } else { 3 };
         match if deep { self.r.u32(3) } else { self.r.u32(14) } {
             0 | 1 => { let l = self.lv(); let op = self.r.pick(&["=", "+=", "^=", "-=", "|="]); let e = self.e(3); self.line(&format!("{l} {op} {e};")) }
             2 => { let e = self.e(2); self.line(&format!("h = mix(h, {e});")) }
@@ -149,7 +149,7 @@ impl G<'_> {
             self.line("}");
         }
         if self.skip.contains(&id) { self.out.truncate(mark) }
-        let n = self.r.range(3, 9) as usize;
+        let n = if self.small { self.r.range(2, 5) } else { self.r.range(3, 9) } as usize;
         self.stmts(n);
         match self.r.u32(3) {
             0 => { let x = self.e(2); let y = self.e(2); let j = self.r.below(self.nf as u64); self.line(&format!("if (d) return f{j}({x}, {y}, d - 1);")); self.line("return h ^ v0 ^ v1 ^ v2 ^ v3 ^ loc[3];") } // tail call
@@ -188,11 +188,14 @@ __attribute__((noinline)) static uint64_t take(struct S s) { return s.p * 7 + s.
 pub fn program(seed: u64) -> String { program_with(seed, &BTreeSet::new()).0 }
 
 /// the program with the statements whose ids are in `skip` left out; also returns the number of statement ids
-pub fn program_with(seed: u64, skip: &BTreeSet<usize>) -> (String, usize) {
+pub fn program_with(seed: u64, skip: &BTreeSet<usize>) -> (String, usize) { program_gen(seed, skip, false) }
+
+/// `small`: fewer functions and statements (the fixed-seed programs of the suite, which compiles them at four levels)
+fn program_gen(seed: u64, skip: &BTreeSet<usize>, small: bool) -> (String, usize) {
     let mut r = Rng::new(seed);
-    let nf = r.range(2, 7) as usize;
+    let nf = r.range(2, if small { 4 } else { 7 }) as usize;
     let attrs: Vec<&str> = (0..nf).map(|_| r.pick(&["__attribute__((noinline)) ", "", "static "])).collect();
-    let mut g = G { r: &mut r, nf, cur: 0, lab: 0, out: String::new(), ind: 0, has_jmp: false, nest: 0, nid: 0, skip };
+    let mut g = G { r: &mut r, nf, cur: 0, lab: 0, out: String::new(), ind: 0, has_jmp: false, nest: 0, nid: 0, skip, small };
     g.out.push_str(PRELUDE);
     for (f, at) in attrs.iter().enumerate() { g.out.push_str(&format!("{at}uint64_t f{f}(uint64_t, uint64_t, unsigned);\n")) }
     g.out.push_str(&format!("static uint64_t (*const fp[{nf}])(uint64_t, uint64_t, unsigned) = {{ {} }};\n", (0..nf).map(|f| format!("f{f}")).collect::<Vec<_>>().join(", ")));
@@ -210,4 +213,4 @@ pub fn program_with(seed: u64, skip: &BTreeSet<usize>) -> (String, usize) {
 }
 
 /// the fixed-seed programs of the differential suite
-pub fn suite_programs() -> Vec<(u64, String)> { (1..=6u64).map(|s| (s, program(s))).collect() }
+pub fn suite_programs() -> Vec<(u64, String)> { (1..=6u64).map(|s| (s, program_gen(s, &BTreeSet::new(), true).0)).collect() }
