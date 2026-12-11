@@ -1109,6 +1109,8 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
             (0, 13) => { if size == 3 { return bad() } e.simd([0x76, 0x96, 0xB6][size as usize]) } // smin
             (0, 26) => { e.simd(if size & 1 == 1 { if size & 2 == 0 { 0xF0 } else { 0xF1 } } else if size & 2 == 0 { 0xE4 } else { 0xE5 }) } // fadd / fsub
             (1, 27) => { if size & 2 != 0 { return bad() } e.simd(if size & 1 == 1 { 0xF2 } else { 0xE6 }) } // fmul
+            (0, 28) if size & 2 == 0 => { e.simd(if size & 1 == 1 { 0x47 } else { 0x41 }) } // fcmeq
+            (1, 28) => { e.simd(match (size & 2 == 2, size & 1 == 1) { (false, false) => 0x46, (false, true) => 0x4C, (true, false) => 0x44, (true, true) => 0x4A }) } // fcmge / fcmgt
             (1, 31) => { if size & 2 != 0 { return bad() } e.simd(if size & 1 == 1 { 0xF3 } else { 0xE7 }) } // fdiv
             (1, 20) | (1, 21) | (0, 20) | (0, 21) | (0, 23) => { // umaxp uminp smaxp sminp addp
                 if size == 3 && opcode != 23 { return bad() }
@@ -1142,6 +1144,28 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
             (0, 11) => { e.v(rn); e.simd([0x60, 0x80, 0xA0, 0xC0][size as usize]); e.setvq(q, rd) } // abs
             (1, 15) | (0, 15) => { if size & 2 == 0 { return bad() } e.v(rn); e.simd(match (size & 1, u) { (1, 1) => 0xED, (1, _) => 0xEC, (_, 1) => 0xE1, _ => 0xE0 }); e.setvq(q, rd) } // fneg / fabs
             (0, 9) => { e.v(rn); e.i64c(0); e.simd(0x12); e.simd([0x23, 0x2D, 0x37, 0xD6][size as usize]); e.setvq(q, rd) } // cmeq #0
+            (1, 31) if size & 2 == 2 => { if size & 1 == 1 && !q { return bad() } e.v(rn); e.simd(if size & 1 == 1 { 0xEF } else { 0xE3 }); e.setvq(q, rd) } // fsqrt (vector)
+            (_, 27) if size & 2 == 2 => { // fcvtzs / fcvtzu (vector, integer): saturating like A64; 2d lane by lane
+                if size & 1 == 0 { e.v(rn); e.simd(if u == 1 { 0xF9 } else { 0xF8 }); e.setvq(q, rd) }
+                else {
+                    if !q { return bad() }
+                    let c = if u == 1 { 7 } else { 6 };
+                    e.v(rn); e.simd(0x21); e.op(0); e.op(0xFC); e.op(c); e.simd(0x12);
+                    e.v(rn); e.simd(0x21); e.op(1); e.op(0xFC); e.op(c); e.simd(0x1E); e.op(1);
+                    e.setvq(q, rd);
+                }
+            }
+            (_, 29) if size & 2 == 0 => { // scvtf / ucvtf (vector, integer): 4s/2s, or 2d lane by lane
+                let cvt = if size & 1 == 0 { if u == 1 { 0xFB } else { 0xFA } } else { 0 };
+                if size & 1 == 0 { e.v(rn); e.simd(cvt); e.setvq(q, rd) }
+                else {
+                    if !q { return bad() }
+                    let c = if u == 1 { 0xBA } else { 0xB9 };
+                    e.v(rn); e.simd(0x1D); e.op(0); e.op(c); e.simd(0x14);
+                    e.v(rn); e.simd(0x1D); e.op(1); e.op(c); e.simd(0x22); e.op(1);
+                    e.setvq(q, rd);
+                }
+            }
             (0, 10) => { e.v(rn); e.i64c(0); e.simd(0x12); e.simd([0x25, 0x2F, 0x39, 0xD8][size as usize]); e.setvq(q, rd) } // round 6: cmlt #0
             (0, 18) => { // xtn / xtn2
                 if size == 3 { return bad() }

@@ -119,8 +119,12 @@ generator or adding a regression, re-record natively with `node tests/record-nat
 | 12 | cfg | a hoisted table base copied back and forth between two registers in a loop exhausted the bounded copy-following: trap | `Table bases: follow register copies as a search state, not by recursion` |
 | 13 | cfg | a switch target computed long before its `br` and kept in a register; a table bound taken from a compare of an unrelated register truncated the table: trap | `Switch tables: union fallback for far-computed targets, uncertain bounds` |
 | 14 | cfg | `cmhi`/`cmhs` on 64-bit lanes (clang's autovectorised unsigned 64-bit compares) were not lifted: trap | `lift: cmhi/cmhs on 64-bit lanes` |
+| 15 | merge (alpine) | a table load that overwrites its own index (`ldrh w1, [x23, w1, uxtw #1]`, GCC) made the in-window range check "uncertain", so the table was read past its end | `Merge branch 'shlib'` (window_state) |
+| 16 | merge (alpine) | a hoisted table base defined above a loop that another path from the function entry bypasses: the path search reported a conflict and the `br` fell back to an indirect jump (Alpine sqlite3's printf): trap | `Merge branch 'shlib'` (const_at) |
+| 17 | merge (alpine) | a table base spilled once to `[sp, #off]` and reloaded far away, across branches (libcrypto's BIO printf, reached by CPython): trap | `Merge branch 'shlib'` (fn_slot_const) |
+| 18 | cfg | vector `scvtf`/`ucvtf`, `fsqrt`, `fcmeq`/`fcmge`/`fcmgt`, `fcvtzs`/`fcvtzu` (2d and 4s; clang autovectorised a floating-point loop at -O1..-O3) were not lifted: trap | `lift: vector fp conversions, fsqrt, fp compares` |
 
-Each fix has a regression: bugs 1-4 and 14 as raw sequences in `regress.rs`, 5-9 as C programs in `tests/fuzz/regress/`; 10-13 by the generated programs that found them, compiled at -O1 by the suite (`CFG_SEEDS` in `regress.rs`; each traps on the build before its fix).
+Bugs 15-17 showed up when the fuzz, startup and shlib branches' jump-table changes were merged; the `alpine` group (sqlite3 tests, CPython's py1.py) is their regression. Each fuzzer fix has a regression: bugs 1-4, 14 and 18 as raw sequences in `regress.rs`, 5-9 as C programs in `tests/fuzz/regress/`; 10-13 and 18 by the generated programs that found them, compiled at -O1 by the suite (`CFG_SEEDS` in `regress.rs`; each traps on the build before its fix).
 
 Bugs 5-13 are all one theme: tiru recovers jump tables by pattern-matching the code above each `br`, and clang at
 -O1..-O3 on large functions produces shapes the program suite never showed (tail-merged dispatch, spills, copies,

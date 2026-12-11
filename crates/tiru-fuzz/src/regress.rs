@@ -22,8 +22,14 @@ pub const INSN: &[(&str, u64, &[u32])] = &[
     // cmhi v2.2d, v0.2d, v1.2d ; cmhi v3.2d, v1.2d, v0.2d ; cmhs v4.2d, v0.2d, v1.2d ; cmhs v5.2d, v0.2d, v0.2d ; cmhi v6.2d, v0.2d, v0.2d
     ("cmhi/cmhs on 64-bit lanes (clang autovectorises unsigned 64-bit compares; Wasm has no unsigned i64x2 compare)", 3,
      &[0xd280_0020, 0x9280_0001, 0xd2f0_0002, 0x4e08_0c00, 0x4e18_1c20, 0x4e08_0c41, 0x4e18_1c01, 0x6ee1_3402, 0x6ee0_3423, 0x6ee1_3c04, 0x6ee0_3c05, 0x6ee0_3406]),
+    // movz x0, #1 ; movn x1, #0 ; dup v0.2d, x0 ; ins v0.d[1], x1 ; scvtf v2.2d, v0.2d ; ucvtf v3.2d, v0.2d ; scvtf v4.4s, v0.4s ;
+    // ucvtf v5.4s, v0.4s ; fsqrt v6.2d, v3.2d ; fsqrt v7.4s, v5.4s ; fcmgt v8.2d, v2.2d, v3.2d ; fcmge v9.2d, v3.2d, v2.2d ;
+    // fcmeq v10.2d, v2.2d, v2.2d ; fcmgt v11.4s, v4.4s, v5.4s ; fcvtzs v12.2d, v3.2d ; fcvtzu v13.2d, v2.2d ; fcvtzs v14.4s, v5.4s ;
+    // fcvtzu v15.4s, v4.4s ; fcmeq v16.4s, v7.4s, v7.4s ; fcmge v17.4s, v4.4s, v4.4s
+    ("vector scvtf/ucvtf, fsqrt, fcmeq/fcmge/fcmgt, fcvtzs/fcvtzu (2d and 4s; clang autovectorises fp loops)", 3,
+     &[0xd280_0020, 0x9280_0001, 0x4e08_0c00, 0x4e18_1c20, 0x4e61_d802, 0x6e61_d803, 0x4e21_d804, 0x6e21_d805, 0x6ee1_f866, 0x6ea1_f8a7, 0x6ee3_e448, 0x6e62_e469, 0x4e62_e44a, 0x6ea5_e48b, 0x4ee1_b86c, 0x6ee1_b84d, 0x4ea1_b8ae, 0x6ea1_b88f, 0x4e27_e4f0, 0x6e24_e491]),
 ];
 
 /// seeds of generated C programs that found control-flow bugs (switch tables found through copies and far spills,
 /// see docs/testing.md); the suite compiles them at -O1, where clang produced the shapes
-pub const CFG_SEEDS: &[u64] = &[0xd325_1e7d_f084_c1ee, 0xd656_c005_8cd9_a14a, 0xd81c_d38f_bfc4_548d, 0xe1eb_9bb6_6446_0c41, 0xb415_6434_36aa_d023, 0x33f0_9d6c_bd8e_f120];
+pub const CFG_SEEDS: &[u64] = &[0xd325_1e7d_f084_c1ee, 0xd656_c005_8cd9_a14a, 0xd81c_d38f_bfc4_548d, 0xe1eb_9bb6_6446_0c41, 0xb415_6434_36aa_d023, 0x33f0_9d6c_bd8e_f120, 0x2856_39cf_26cb_1db4];

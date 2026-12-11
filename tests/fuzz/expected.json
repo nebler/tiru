@@ -277,13 +277,14 @@
    ]
   },
   "regress.elf": {
-   "elf": "f91b78d84d3b874c88f9c2b0",
+   "elf": "acfc4324ab824401382bec9c",
    "records": [
     "d100de5e712034b15ae658f6",
     "22e03c733f61400a966db5ae",
     "6f038780441310cc9d5b415d",
     "4fe606dda5943f890576fce9",
-    "71465b852ebe3c151a97d2ce"
+    "71465b852ebe3c151a97d2ce",
+    "44ca9062458edd7ffe981f22"
    ]
   }
  },
@@ -317,6 +318,11 @@
    "seed": "0x33f09d6cbd8ef120",
    "code": 10,
    "out": "0 5050b4989ecc80cb\n1 1582c0bd5475c8bb\n2 7c2b38c02152d44f\n3 7957ed5ad225dd9a\ng e9dbe4524042148a\n"
+  },
+  "seed-285639cf26cb1db4": {
+   "seed": "0x285639cf26cb1db4",
+   "code": 24,
+   "out": "0 68c3a1ff62f0d7da\n1 d16a16b49dce5a1a\n2 ba4da4ec0736456a\n3 0000000000000002\ng 50076a9bdca52798\n"
   },
   "cfg0": {
    "seed": "0x1",
