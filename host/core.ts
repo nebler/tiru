@@ -7,7 +7,17 @@
 //
 // This is the union of the round 6 hosts (sqlite, jq, QuickJS, browser): about 60 system calls.
 
-export interface Meta { entry: number; brk: number; regmem?: boolean }
+export interface Meta {
+  entry: number; brk: number; regmem?: boolean;
+  /** translated in PIC mode (shared object, PIE or dynamically linked executable): imports memory, table, registers */
+  pic?: boolean; tbase?: number; text_lo?: number; text_hi?: number; interp?: boolean;
+}
+
+/** a translated ELF file: its compiled module and tiru's JSON output */
+export interface GuestModule { mod: WebAssembly.Module; meta: Meta }
+
+/** an ELF file placed in guest memory with its module instantiated */
+export interface LoadedElf { path: string; base: number; lo: number; hi: number; inst: WebAssembly.Instance }
 
 export interface StatLike {
   mode: number; size: number; ino: number | bigint; nlink: number; dev?: number | bigint; uid?: number; gid?: number;
@@ -69,14 +79,53 @@ export interface HostOptions {
   fntrace?: number;
   /** coverage probe hits (modules built with TIRU_COV) */
   onCoverage?: (pc: number) => void;
+  /** print x0-x30 on a trap */
+  regsOnTrap?: boolean;
+  /** guest path prefix -> `fs` path, longest prefix wins (e.g. {"/lib": "<sysroot>/lib", "/usr": "<sysroot>/usr"}) */
+  mounts?: Record<string, string>;
+  /**
+   * PIC guests: the translated module of an ELF file the process maps (its interpreter, and every library the
+   * guest's own dynamic linker mmaps). `fsPath` is the file as `fs` names it. Required when meta.pic is set.
+   */
+  loadModule?: (elf: Uint8Array, fsPath: string) => GuestModule;
 }
 
 export class GuestExit { code: number; constructor(code: number) { this.code = code; } }
+/** SYS_exit from a thread other than the first: unwinds that thread's nested run */
+class ThreadExit {}
+/** a host error that must end the guest rather than become an errno */
+class Fatal extends Error {}
+/** a thread created by clone, not yet run: its register file and CLONE_CHILD_CLEARTID address */
+interface Thread { tid: number; regs: (number | bigint)[]; ctid: number }
 
 const E = { PERM: -1, NOENT: -2, BADF: -9, NOMEM: -12, ACCES: -13, EXIST: -17, NOTDIR: -20, ISDIR: -21, INVAL: -22, NOTTY: -25, SPIPE: -29, RANGE: -34, NOSYS: -38, NOTEMPTY: -39, LOOP: -40 };
 const ERRNO: Record<string, number> = { EPERM: E.PERM, ENOENT: E.NOENT, EBADF: E.BADF, EACCES: E.ACCES, EEXIST: E.EXIST, ENOTDIR: E.NOTDIR, EISDIR: E.ISDIR, EINVAL: E.INVAL, ENOTEMPTY: E.NOTEMPTY, ELOOP: E.LOOP };
 const errno = (e: unknown, dflt = E.INVAL) => { const c = (e as { code?: string })?.code; return c && ERRNO[c] !== undefined ? ERRNO[c] : dflt; };
 const BRK_LIMIT = 0x0d000000, STACK_TOP = 0x0f000000, MMAP_BASE = 0x10000000, MMAP_LIMIT = 0xf0000000;
+// PIC guests: ELF files are placed in a code arena (one indirect-call table slot per 4 bytes from CODE_BASE, which
+// must equal tiru's TBASE); the heap (brk) starts above it
+const CODE_BASE = 0x00100000, CODE_LIMIT = 0x04000000, DYN_BRK = 0x04000000;
+const MAP_FIXED = 0x10;
+// register-file global types, as tiru's regtype(): x0-x30/sp i64, NZCV i32, vector low halves f64, high halves i64; pc, tpidr, fpcr, fpsr i64
+const NGLOBAL = 104;
+const regType = (g: number): "i64" | "i32" | "f64" => (g < 32 ? "i64" : g < 36 ? "i32" : g < 68 ? "f64" : "i64");
+interface ElfInfo { etype: number; entry: number; phoff: number; phent: number; phnum: number; loads: { off: number; va: number; fsz: number; msz: number }[]; interp?: string; phdrVa: number }
+/** program headers of an ELF64 file */
+export function elfInfo(elf: Uint8Array): ElfInfo {
+  const dv = new DataView(elf.buffer, elf.byteOffset, elf.byteLength);
+  const etype = dv.getUint16(16, true), entry = Number(dv.getBigUint64(24, true)), phoff = Number(dv.getBigUint64(32, true));
+  const phent = dv.getUint16(54, true), phnum = dv.getUint16(56, true);
+  const loads: ElfInfo["loads"] = []; let interp: string | undefined; let phdrVa = -1;
+  for (let i = 0; i < phnum; i++) {
+    const o = phoff + i * phent, ty = dv.getUint32(o, true);
+    const off = Number(dv.getBigUint64(o + 8, true)), va = Number(dv.getBigUint64(o + 16, true)), fsz = Number(dv.getBigUint64(o + 32, true)), msz = Number(dv.getBigUint64(o + 40, true));
+    if (ty === 1) loads.push({ off, va, fsz, msz });
+    if (ty === 3) interp = dec.decode(elf.subarray(off, off + fsz)).replace(/\0.*$/s, "");
+    if (ty === 6) phdrVa = va;
+  }
+  if (phdrVa < 0) { const l = loads.find((l) => phoff >= l.off && phoff < l.off + l.fsz); phdrVa = l ? l.va + phoff - l.off : 0; }
+  return { etype, entry, phoff, phent, phnum, loads, interp, phdrVa };
+}
 const AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_EMPTY_PATH = 0x1000;
 const O_DIRECTORY = 0o200000, O_TMPFILE = 0o20200000;
 const S_IFCHR = 0o020000, S_IFIFO = 0o010000, S_IFDIR = 0o040000;
@@ -99,7 +148,9 @@ export class LinuxHost {
   u8!: Uint8Array;
   dv!: DataView;
   fds = new Map<number, Ofd>();
-  brk0 = 0; brkCur = 0; mmapTop = MMAP_BASE;
+  brk0 = 0; brkCur = 0; mmapTop = MMAP_BASE; codeTop = CODE_BASE;
+  /** PIC mode: shared table, register globals and the ELF files placed so far */
+  tbl?: WebAssembly.Table; regs?: WebAssembly.Global[]; loaded: LoadedElf[] = [];
   freeMaps = new Map<number, number[]>();
   syscalls = 0;
   sysCount = new Map<number, number>();
@@ -107,6 +158,11 @@ export class LinuxHost {
   o: HostOptions;
   cwd: string;
   private stdinBuf: Uint8Array = new Uint8Array(0);
+  // Threads are cooperative and run to completion: clone records the new thread; when a thread would block on a
+  // futex (or yields), a waiting thread runs inside that system call until it exits, with the caller's register
+  // file saved and restored around it. No preemption: a thread that waits for a thread below it on the stack
+  // (for example for a lock its creator holds) cannot make progress and ends the process with an error.
+  private pending: Thread[] = []; private tid = 1; private nextTid = 2;
   constructor(o: HostOptions) {
     this.o = o; this.cwd = o.cwd ?? ".";
     this.fds.set(0, { kind: "stdin", h: -1, pos: null, refs: 1 });
@@ -127,9 +183,16 @@ export class LinuxHost {
   private allocFd(min = 3) { let fd = min; while (this.fds.has(fd)) fd++; return fd; }
   /** resolve a path argument relative to a directory fd */
   private at(dirfd: number, p: string) {
-    if (p.startsWith("/")) return p;
+    if (p.startsWith("/")) return this.mounted(p);
     if (dirfd === AT_FDCWD) return joinPath(this.cwd, p);
     const d = this.fds.get(dirfd); return joinPath(d?.path ?? this.cwd, p);
+  }
+  /** apply the mount table to an absolute guest path */
+  mounted(p: string): string {
+    const m = this.o.mounts; if (!m) return p;
+    let best = "";
+    for (const k of Object.keys(m)) if ((p === k || p.startsWith(k.endsWith("/") ? k : k + "/")) && k.length > best.length) best = k;
+    return best ? m[best] + p.slice(best.length) : p;
   }
   private putStat(p: number, st: Partial<StatLike> & { mode: number }) {
     const { u8, dv } = this; u8.fill(0, p, p + 128);
@@ -208,6 +271,111 @@ export class LinuxHost {
     const h = fs.openSync(p, flags, mode & 0o777);
     const fd = this.allocFd(); this.fds.set(fd, { kind: "file", h, pos: 0, path: p, refs: 1 }); return fd;
   }
+  /** mmap: anonymous memory or a private copy of a file. MAP_FIXED places it at addr. In PIC mode an ELF file mapped
+   *  from offset 0 (a dynamic linker loading a library) goes to the code arena and its translated module is instantiated. */
+  private mmap(addr0: number, size: number, flags: number, fd: number, off: number): number {
+    const len = Math.ceil(size / 4096) * 4096; let addr: number;
+    const f = fd >= 0 ? this.fds.get(fd) : undefined;
+    if (fd >= 0 && (!f || f.kind !== "file")) return E.BADF;
+    let elf: Uint8Array | null = null;
+    if (f && this.regs && off === 0 && !(flags & MAP_FIXED)) {
+      const head = new Uint8Array(64);
+      if (this.fsx.readSync(f.h, head, 0, 64, 0) === 64 && head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
+        const sz = this.fsx.fstatSync(f.h).size; elf = new Uint8Array(sz); this.fsx.readSync(f.h, elf, 0, sz, 0);
+      }
+    }
+    if (flags & MAP_FIXED) { addr = addr0; this.ensure(addr + len); this.u8.fill(0, addr, addr + len); }
+    else if (elf) { addr = this.codeTop; if (addr + len > CODE_LIMIT) return E.NOMEM; this.codeTop = Math.ceil((addr + len) / 65536) * 65536; this.ensure(this.codeTop); this.u8.fill(0, addr, addr + len); }
+    else {
+      const fl = this.freeMaps.get(len);
+      if (fl && fl.length) { addr = fl.pop()!; this.u8.fill(0, addr, addr + len); }
+      else { addr = this.mmapTop; if (addr + len > MMAP_LIMIT) return E.NOMEM; this.mmapTop += len; this.ensure(this.mmapTop); }
+    }
+    if (f) this.fsx.readSync(f.h, this.u8, addr, size, off);
+    if (elf) {
+      const info = elfInfo(elf);
+      const minVa = Math.min(...info.loads.map((l) => l.va)) & ~4095;
+      if (info.etype === 3) this.instantiate(elf, f!.path ?? `fd${fd}`, addr - minVa);
+    }
+    return addr;
+  }
+
+  /** the register file (raw global values; pc, tpidr, fpcr, fpsr included) */
+  private regFile(): (number | bigint)[] { return Array.from({ length: NGLOBAL }, (_, g) => (this.regs ? this.regs[g].value : this.ex["g" + g].value)); }
+  private setRegFile(v: (number | bigint)[]) { v.forEach((x, g) => { if (this.regs) this.regs[g].value = x; else this.ex["g" + g].value = x; }); }
+  /** clone of a thread (CLONE_VM): record it with the caller's registers, the new stack and TLS, x0 = 0 */
+  private clone(flags: number, stack: number, ptid: number, tls: number, ctid: number): number {
+    if (!(flags & 0x100) || this.o.meta.regmem) return E.NOSYS; // no fork
+    const tid = this.nextTid++; const regs = this.regFile();
+    regs[0] = 0n; regs[31] = BigInt(stack); if (flags & 0x80000) regs[101] = BigInt(tls); // CLONE_SETTLS
+    if (flags & 0x100000) this.dv.setInt32(ptid, tid, true); // CLONE_PARENT_SETTID
+    if (flags & 0x1000000) this.dv.setInt32(ctid, tid, true); // CLONE_CHILD_SETTID
+    this.pending.push({ tid, regs, ctid: flags & 0x200000 ? ctid : 0 }); // CLONE_CHILD_CLEARTID
+    return tid;
+  }
+  /** run a pending thread to its SYS_exit, nested inside the current system call */
+  private runThread(t: Thread) {
+    const saved = this.regFile(), savedTid = this.tid;
+    this.setRegFile(t.regs); this.tid = t.tid;
+    try { this.ex.run(); } catch (e) { if (!(e instanceof ThreadExit)) throw e; } finally { this.setRegFile(saved); this.tid = savedTid; this.refresh(); }
+    if (t.ctid) this.dv.setInt32(t.ctid, 0, true);
+  }
+
+  /** PIC mode: instantiate the translated module of an ELF file placed at `base` (shared memory, table, registers) */
+  private instantiate(elf: Uint8Array, path: string, base: number): LoadedElf {
+    if (!this.o.loadModule) throw new Error("PIC guest needs a loadModule option");
+    const gm = this.o.loadModule(elf, path); const m = gm.meta;
+    if (!m.pic || m.tbase !== CODE_BASE) throw new Error(`${path}: not translated in PIC mode for this host (tbase ${m.tbase})`);
+    const lo = m.text_lo ?? 0, hi = m.text_hi ?? 0;
+    const need = Math.ceil((base + hi - CODE_BASE) / 4) + 1;
+    if (this.tbl!.length < need) this.tbl!.grow(need - this.tbl!.length);
+    const env: Record<string, WebAssembly.ImportValue> = { sys: this.sys as unknown as WebAssembly.ImportValue, trap: this.trap, mem: this.mem, tbl: this.tbl! };
+    this.regs!.forEach((g, i) => (env["g" + i] = g));
+    env.base = new WebAssembly.Global({ value: "i64", mutable: false }, BigInt(base));
+    env.toff = new WebAssembly.Global({ value: "i32", mutable: false }, (base - CODE_BASE) / 4);
+    const inst = new WebAssembly.Instance(gm.mod, { env });
+    const le = { path, base, lo: base + lo, hi: base + hi, inst }; this.loaded.push(le); return le;
+  }
+
+  /** copy an ELF file's PT_LOAD segments to memory at `base` (0 for a fixed-address executable) */
+  private place(elf: Uint8Array, info: ElfInfo, base: number) {
+    for (const l of info.loads) { this.ensure(base + l.va + l.msz); this.u8.fill(0, base + l.va, base + l.va + l.msz); this.u8.set(elf.subarray(l.off, l.off + l.fsz), base + l.va); }
+  }
+  private arena(info: ElfInfo): number {
+    const lo = Math.min(...info.loads.map((l) => l.va)) & ~4095, hi = Math.max(...info.loads.map((l) => l.va + l.msz));
+    const base = this.codeTop - lo; this.codeTop = Math.ceil((base + hi) / 65536) * 65536; return base;
+  }
+
+  /**
+   * Start a PIC guest the way the kernel starts a dynamically linked program: place the executable (ET_DYN in the
+   * code arena, ET_EXEC at its link address) and its interpreter (PT_INTERP, read through `fs` and the mounts), point
+   * the auxiliary vector at both, and start in the interpreter. The guest's own (translated) dynamic linker then
+   * loads, relocates and initialises everything else. A static PIE has no interpreter and starts at its own entry.
+   */
+  bootDynamic(main: GuestModule) {
+    this.mem = new WebAssembly.Memory({ initial: 4096, maximum: 65536 }); this.refresh();
+    this.tbl = new WebAssembly.Table({ element: "anyfunc", initial: 0 });
+    this.regs = Array.from({ length: NGLOBAL }, (_, g) => new WebAssembly.Global({ value: regType(g), mutable: true }, regType(g) === "i64" ? 0n : 0));
+    const elf = this.o.elf; const info = elfInfo(elf);
+    const base = info.etype === 3 ? this.arena(info) : 0;
+    this.place(elf, info, base);
+    const exe = this.instantiateWith(main, elf, this.o.argv[0] ?? "main", base);
+    let entry = base + info.entry, atBase = 0;
+    if (info.interp) {
+      const ip = this.mounted(info.interp); const st = this.fsx.statSync(ip); const ib = new Uint8Array(st.size);
+      const h = this.fsx.openSync(ip, this.fsx.constants.O_RDONLY); try { this.fsx.readSync(h, ib, 0, st.size, 0); } finally { this.fsx.closeSync(h); }
+      const ii = elfInfo(ib); atBase = this.arena(ii); this.place(ib, ii, atBase);
+      this.instantiate(ib, ip, atBase); entry = atBase + ii.entry;
+    }
+    this.ex = exe.inst.exports as Record<string, any>;
+    this.brk0 = this.brkCur = DYN_BRK;
+    this.startStack(base + info.phdrVa, info.phent, info.phnum, base + info.entry, atBase, entry);
+  }
+  private instantiateWith(gm: GuestModule, elf: Uint8Array, path: string, base: number): LoadedElf {
+    const save = this.o.loadModule; this.o.loadModule = () => gm;
+    try { return this.instantiate(elf, path, base); } finally { this.o.loadModule = save; }
+  }
+
   private getdents(f: Ofd, p: number, max: number) {
     let off = 0;
     while (f.entries!.length) {
@@ -309,9 +477,23 @@ export class LinuxHost {
           if (x2) this.fsx.utimesSync(p, ts(0), ts(16)); else { const now = Date.now() / 1000; this.fsx.utimesSync(p, now, now); }
           return 0n;
         }
-        case 93: case 94: throw new GuestExit(x0 & 0xff); // exit, exit_group
-        case 96: case 172: case 178: return 1n; // set_tid_address, getpid, gettid
-        case 98: case 99: case 124: case 134: case 135: case 226: case 233: return 0n; // futex, set_robust_list, sched_yield, rt_sigaction, rt_sigprocmask, mprotect, madvise
+        case 93: if (this.tid !== 1) throw new ThreadExit(); throw new GuestExit(x0 & 0xff); // exit (a thread, or the process)
+        case 94: throw new GuestExit(x0 & 0xff); // exit_group
+        case 96: case 178: return B(this.tid); // set_tid_address, gettid
+        case 172: return 1n; // getpid
+        case 98: { // futex: a wait that would block runs a pending thread instead
+          const op = x1 & 0x7f;
+          if ((op === 0 || op === 9) && this.nextTid > 2) {
+            if (dv.getInt32(x0, true) !== Number(BigInt.asIntN(32, a2))) return B(-11); // EAGAIN
+            if (this.pending.length) { this.runThread(this.pending.shift()!); return 0n; }
+            if (x3) return B(-110); // ETIMEDOUT
+            throw new Fatal(`thread ${this.tid}: futex wait at 0x${x0.toString(16)} with no runnable thread (cooperative threads cannot wait for their creator)`);
+          }
+          return 0n;
+        }
+        case 124: { const t = this.pending.shift(); if (t) this.runThread(t); return 0n; } // sched_yield
+        case 220: return B(this.clone(x0, x1, x2, x3, Number(BigInt.asUintN(64, a4)))); // clone
+        case 99: case 134: case 135: case 226: case 233: return 0n; // set_robust_list, rt_sigaction, rt_sigprocmask, mprotect, madvise
         case 101: case 115: { // nanosleep, clock_nanosleep
           const p = n === 101 ? x0 : x2; const ms = Number(dv.getBigInt64(p, true)) * 1000 + Number(dv.getBigInt64(p + 8, true)) / 1e6;
           if (ms > 0 && this.o.sleep) this.o.sleep(ms); return 0n;
@@ -334,29 +516,24 @@ export class LinuxHost {
         case 169: { const t = BigInt(Date.now()) * 1000n; dv.setBigInt64(x0, t / 1000000n, true); dv.setBigInt64(x0 + 8, t % 1000000n, true); return 0n; } // gettimeofday
         case 174: case 175: case 176: case 177: return 0n; // getuid, geteuid, getgid, getegid
         case 214: { if (x0 >= this.brk0 && x0 <= BRK_LIMIT) { if (x0 > this.brkCur) u8.fill(0, this.brkCur, x0); this.brkCur = x0; } return B(this.brkCur); } // brk
-        case 215: { const len = Math.ceil(x1 / 4096) * 4096; if (!this.freeMaps.has(len)) this.freeMaps.set(len, []); this.freeMaps.get(len)!.push(x0); return 0n; } // munmap
+        case 215: { if (x0 < MMAP_BASE) return 0n; const len = Math.ceil(x1 / 4096) * 4096; if (!this.freeMaps.has(len)) this.freeMaps.set(len, []); this.freeMaps.get(len)!.push(x0); return 0n; } // munmap
         case 216: return B(E.NOMEM); // mremap: libc falls back to mmap + copy
-        case 222: { // mmap: anonymous, or a private copy of a file
-          const len = Math.ceil(x1 / 4096) * 4096; const fd = Number(BigInt.asIntN(32, a4)); let addr: number; const fl = this.freeMaps.get(len);
-          if (fl && fl.length) { addr = fl.pop()!; this.u8.fill(0, addr, addr + len); }
-          else { addr = this.mmapTop; if (addr + len > MMAP_LIMIT) return B(E.NOMEM); this.mmapTop += len; this.ensure(this.mmapTop); }
-          if (fd >= 0) { const f = this.fds.get(fd); if (!f || f.kind !== "file") return B(E.BADF); this.fsx.readSync(f.h, this.u8, addr, x1, Number(a5)); }
-          return B(addr);
-        }
+        case 222: return B(this.mmap(x0, x1, x3, Number(BigInt.asIntN(32, a4)), Number(a5)));
         case 261: { if (x0 === 0 && x1 === 3 && x3 !== 0) { dv.setBigUint64(x3, 8n << 20n, true); dv.setBigUint64(x3 + 8, 0xffffffffffffffffn, true); } return 0n; } // prlimit64 (RLIMIT_STACK: 8 MiB)
         case 278: { for (let i = 0; i < x1; i++) u8[x0 + i] = (i * 37 + 11) & 255; return B(x1); } // getrandom: deterministic
         case 293: return B(E.NOSYS); // rseq
         default: return B(E.NOSYS);
       }
     } catch (e) {
-      if (e instanceof GuestExit) throw e;
+      if (e instanceof GuestExit || e instanceof ThreadExit || e instanceof Fatal) throw e;
       return B(errno(e));
     }
   }
 
   trap = (pc: bigint) => {
     if (pc >> 62n === 1n) { this.o.onCoverage?.(Number(pc & 0xffffffffn)); return; }
-    throw new Error(`guest trap at 0x${pc.toString(16)}`);
+    const n = Number(pc); const l = this.loaded.find((l) => n >= l.base && n < l.hi);
+    throw new Error(`guest trap at 0x${pc.toString(16)}${l ? ` (${l.path}+0x${(n - l.base).toString(16)})` : ""}`);
   };
 
   imports(sys: unknown = this.sys): WebAssembly.Imports { return { env: { sys: sys as WebAssembly.ImportValue, trap: this.trap } }; }
@@ -373,7 +550,11 @@ export class LinuxHost {
       if (firstLoad === null) firstLoad = va - off; this.u8.set(elf.subarray(off, off + fsz), va);
     }
     this.brk0 = this.brkCur = Math.ceil(this.o.meta.brk / 4096) * 4096;
-    let sp = STACK_TOP;
+    this.startStack(firstLoad! + phoff, phent, phnum, this.o.meta.entry, 0, this.o.meta.entry);
+  }
+  /** initial stack (argv, envp, auxv) and registers; `pc` is where execution starts (the interpreter, if any) */
+  private startStack(phdr: number, phent: number, phnum: number, entry: number, atBase: number, pc: number) {
+    let sp = STACK_TOP; this.ensure(STACK_TOP);
     const push = (s: string) => { const b = enc.encode(s + "\0"); sp -= b.length; this.u8.set(b, sp); return sp; };
     const argv = this.o.argv.map(push);
     const envp = (this.o.env ?? ["PATH=/bin", "HOME=/", "TZ=UTC", "LC_ALL=C"]).map(push);
@@ -381,14 +562,15 @@ export class LinuxHost {
     const plat = push("aarch64");
     sp -= 16; const rnd = sp; for (let i = 0; i < 16; i++) this.u8[rnd + i] = i * 17 + 3;
     // AT_PHDR AT_PHENT AT_PHNUM AT_PAGESZ AT_ENTRY AT_UID AT_EUID AT_GID AT_EGID AT_HWCAP(0) AT_HWCAP2(0) AT_PLATFORM AT_CLKTCK AT_SECURE AT_RANDOM AT_EXECFN
-    const aux = [[3, firstLoad! + phoff], [4, phent], [5, phnum], [6, 4096], [9, this.o.meta.entry], [11, 0], [12, 0], [13, 0], [14, 0], [16, 0], [26, 0], [15, plat], [17, 100], [23, 0], [25, rnd], [31, execfn], [0, 0]];
+    // AT_BASE (7) only for PIC guests, so static guests see the exact stack layout they always did
+    const aux = [[3, phdr], [4, phent], [5, phnum], [6, 4096], ...(this.regs ? [[7, atBase]] : []), [9, entry], [11, 0], [12, 0], [13, 0], [14, 0], [16, 0], [26, 0], [15, plat], [17, 100], [23, 0], [25, rnd], [31, execfn], [0, 0]];
     const words = [argv.length, ...argv, 0, ...envp, 0, ...aux.flat()];
     sp = (sp - words.length * 8) & ~15;
     words.forEach((w, i) => this.dv.setBigUint64(sp + 8 * i, BigInt(w), true));
-    this.setReg(31, sp); this.setReg(100, this.o.meta.entry);
+    this.setReg(31, sp); this.setReg(100, pc);
   }
-  setReg(n: number, v: number | bigint) { if (this.o.meta.regmem) this.dv.setBigUint64(0x200 + 8 * n, BigInt(v), true); else this.ex["g" + n].value = BigInt(v); }
-  getReg(n: number): bigint { return this.o.meta.regmem ? new DataView(this.mem.buffer).getBigUint64(0x200 + 8 * n, true) : BigInt.asUintN(64, this.ex["g" + n].value); }
+  setReg(n: number, v: number | bigint) { if (this.regs) this.regs[n].value = BigInt(v); else if (this.o.meta.regmem) this.dv.setBigUint64(0x200 + 8 * n, BigInt(v), true); else this.ex["g" + n].value = BigInt(v); }
+  getReg(n: number): bigint { if (this.regs) return BigInt.asUintN(64, this.regs[n].value); return this.o.meta.regmem ? new DataView(this.mem.buffer).getBigUint64(0x200 + 8 * n, true) : BigInt.asUintN(64, this.ex["g" + n].value); }
   /** guest function calls so far (modules built with --count-calls) */
   guestCalls(): number | undefined { const g = this.ex.calls as WebAssembly.Global | undefined; return g ? Number(g.value) : undefined; }
 
@@ -402,7 +584,9 @@ export class LinuxHost {
   private closeAll() { for (const fd of [...this.fds.keys()]) { try { this.close(fd); } catch { /* ignore */ } } }
   private onThrow(e: unknown): number {
     if (e instanceof GuestExit) return e.code;
-    let msg = `[tiru] ${e}\n  pc=0x${this.getReg(100).toString(16)} x30=0x${this.getReg(30).toString(16)} sp=0x${this.getReg(31).toString(16)}\n`;
+    const where = (a: bigint) => { const n = Number(a); const l = this.loaded.find((l) => n >= l.base && n < l.hi); return `0x${a.toString(16)}${l ? ` (${l.path}+0x${(n - l.base).toString(16)})` : ""}`; };
+    let msg = `[tiru] ${e}\n  pc=${where(this.getReg(100))} x30=${where(this.getReg(30))} sp=0x${this.getReg(31).toString(16)}\n`;
+    if (this.o.regsOnTrap) msg += "  " + Array.from({ length: 31 }, (_, i) => `x${i}=${where(this.getReg(i))}`).join(" ") + "\n";
     const nt = this.o.fntrace ?? 0;
     if (nt) {
       const dv = new DataView(this.mem.buffer); const cur = dv.getUint32(0xff8, true);
@@ -415,7 +599,7 @@ export class LinuxHost {
 /** compile-once helper: instantiate `mod` with a fresh host and run the guest to exit */
 export function runGuest(mod: WebAssembly.Module, o: HostOptions): { code: number; host: LinuxHost } {
   const host = new LinuxHost(o);
-  const inst = new WebAssembly.Instance(mod, host.imports());
-  host.boot(inst);
+  if (o.meta.pic) host.bootDynamic({ mod, meta: o.meta });
+  else host.boot(new WebAssembly.Instance(mod, host.imports()));
   return { code: host.run(), host };
 }

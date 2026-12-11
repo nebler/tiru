@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // ------------------------------------------------------------------ ELF
 struct Seg { vaddr: u64, off: u64, filesz: u64, memsz: u64, flags: u32 }
-struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, symnames: HashMap<u64, String>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool, irel: Vec<u64> }
+struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, symnames: HashMap<u64, String>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool, interp: bool, irel: Vec<u64> }
 fn r16(d: &[u8], o: usize) -> u16 { u16::from_le_bytes(d[o..o + 2].try_into().unwrap()) }
 fn r32(d: &[u8], o: usize) -> u32 { u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) }
 fn r64(d: &[u8], o: usize) -> u64 { u64::from_le_bytes(d[o..o + 8].try_into().unwrap()) }
@@ -18,15 +18,16 @@ impl Elf {
         if d.len() < 64 || &d[0..4] != b"\x7fELF" || d[4] != 2 || r16(&d, 18) != 183 { return Err("not an aarch64 ELF64".into()) }
         let etype = r16(&d, 16); let entry = r64(&d, 24); let phoff = r64(&d, 32); let shoff = r64(&d, 40) as usize;
         let phent = r16(&d, 54); let phnum = r16(&d, 56); let shent = r16(&d, 58) as usize; let shnum = r16(&d, 60) as usize;
-        let mut segs = Vec::new(); let mut dynamic = None; let mut ehhdr = None;
+        let mut segs = Vec::new(); let mut dynamic = None; let mut ehhdr = None; let mut interp = false;
         for k in 0..phnum as usize {
             let o = phoff as usize + k * phent as usize;
             let ty = r32(&d, o);
             if ty == 1 { segs.push(Seg { flags: r32(&d, o + 4), off: r64(&d, o + 8), vaddr: r64(&d, o + 16), filesz: r64(&d, o + 32), memsz: r64(&d, o + 40) }) }
             if ty == 2 { dynamic = Some((r64(&d, o + 16), r64(&d, o + 40))) }
             if ty == 0x6474_e550 { ehhdr = Some(r64(&d, o + 16)) }
+            if ty == 3 { interp = true }
         }
-        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), symnames: HashMap::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some(), irel: Vec::new() };
+        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), symnames: HashMap::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some(), interp, irel: Vec::new() };
         if let Some((dv, dsz)) = dynamic {
             let mut tags: HashMap<u64, u64> = HashMap::new();
             let mut a = dv;
@@ -118,7 +119,8 @@ impl Elf {
     fn uleb(&self, a: &mut u64) -> u64 { let mut v = 0u64; let mut s = 0; loop { let b = self.u8at(*a).unwrap_or(0); *a += 1; v |= (b & 0x7F) << s; s += 7; if b & 0x80 == 0 || s > 63 { return v } } }
     fn enc_ptr(&self, a: &mut u64, enc: u8, pcrel_ok: bool) -> Option<u64> {
         let at = *a;
-        let raw = match enc & 0x0F { 0x0 | 0x4 | 0xC => { *a += 8; self.u64at(at)? } 0x3 => { *a += 4; self.u32at(at)? } 0xB => { *a += 4; self.u32at(at)? as u32 as i32 as i64 as u64 } 0x2 => { *a += 2; self.u16at(at)? } 0xA => { *a += 2; self.u16at(at)? as u16 as i16 as i64 as u64 } _ => return None };
+        let raw = match enc & 0x0F { 0x1 => self.uleb(a), 0x9 => { let mut v = 0i64; let mut sh = 0; loop { let b = self.u8at(*a).unwrap_or(0); *a += 1; v |= ((b & 0x7F) as i64) << sh; sh += 7; if b & 0x80 == 0 { if sh < 64 && b & 0x40 != 0 { v |= -1i64 << sh } break } if sh > 63 { break } } v as u64 }
+            0x0 | 0x4 | 0xC => { *a += 8; self.u64at(at)? } 0x3 => { *a += 4; self.u32at(at)? } 0xB => { *a += 4; self.u32at(at)? as u32 as i32 as i64 as u64 } 0x2 => { *a += 2; self.u16at(at)? } 0xA => { *a += 2; self.u16at(at)? as u16 as i16 as i64 as u64 } _ => return None };
         Some(if pcrel_ok && enc & 0x70 == 0x10 { at.wrapping_add(raw) } else { raw })
     }
     fn parse_eh_frame(&mut self, start: u64, end: u64) {
@@ -149,6 +151,63 @@ impl Elf {
         }
     }
     fn readonly(&self, a: u64, n: u64) -> bool { self.segs.iter().any(|s| a >= s.vaddr && a + n <= s.vaddr + s.filesz && s.flags & 2 == 0) }
+    /// C++ landing pads: walk .eh_frame, and for every FDE with an LSDA (augmentation 'L') read its call-site table.
+    /// An unwinder enters a landing pad with an indirect branch, so each one must be an entry point.
+    fn landing_pads(&self) -> Vec<u64> {
+        let Some((start, end)) = self.eh_frame_range() else { return Vec::new() };
+        let mut out = Vec::new(); let mut cies: HashMap<u64, (u8, Option<u8>)> = HashMap::new();
+        let mut a = start;
+        while a + 8 <= end {
+            let Some(len) = self.u32at(a) else { break };
+            if len == 0 || len == 0xFFFF_FFFF { break }
+            let idpos = a + 4; let next = idpos + len; let id = self.u32at(idpos).unwrap_or(0);
+            if id == 0 {
+                let mut q = idpos + 4; let ver = self.u8at(q).unwrap_or(1); q += 1;
+                let mut aug = String::new(); while let Some(c) = self.u8at(q) { q += 1; if c == 0 { break } aug.push(c as u8 as char) }
+                self.uleb(&mut q); self.uleb(&mut q); if ver == 1 { q += 1 } else { self.uleb(&mut q); }
+                let (mut renc, mut lenc) = (0u8, None);
+                if aug.starts_with('z') {
+                    self.uleb(&mut q);
+                    for ch in aug.chars().skip(1) { match ch { 'R' => { renc = self.u8at(q).unwrap_or(0) as u8; q += 1 } 'L' => { lenc = Some(self.u8at(q).unwrap_or(0) as u8); q += 1 } 'P' => { let pe = self.u8at(q).unwrap_or(0) as u8; q += 1; let _ = self.enc_ptr(&mut q, pe & 0x7F, false); } _ => {} } }
+                }
+                cies.insert(a, (renc, lenc));
+            } else if let Some(&(renc, Some(lenc))) = cies.get(&(idpos - id)) {
+                let mut q = idpos + 4;
+                if let (Some(begin), Some(_)) = (self.enc_ptr(&mut q, renc, true), self.enc_ptr(&mut q, renc & 0x0F, false)) {
+                    self.uleb(&mut q);
+                    if let Some(lsda) = self.enc_ptr(&mut q, lenc & 0x7F, true).filter(|&l| l != 0) { self.lsda_pads(lsda, begin, &mut out) }
+                }
+            }
+            a = next;
+        }
+        out
+    }
+    fn lsda_pads(&self, lsda: u64, func: u64, out: &mut Vec<u64>) {
+        let mut q = lsda;
+        let lpenc = self.u8at(q).unwrap_or(0xFF) as u8; q += 1;
+        let lpstart = if lpenc != 0xFF { self.enc_ptr(&mut q, lpenc, true).unwrap_or(func) } else { func };
+        let tenc = self.u8at(q).unwrap_or(0xFF) as u8; q += 1; if tenc != 0xFF { self.uleb(&mut q); }
+        let csenc = self.u8at(q).unwrap_or(0xFF) as u8; q += 1; let cslen = self.uleb(&mut q); let csend = q + cslen;
+        while q < csend {
+            let (Some(_), Some(_), Some(lp)) = (self.enc_ptr(&mut q, csenc, false), self.enc_ptr(&mut q, csenc, false), self.enc_ptr(&mut q, csenc, false)) else { break };
+            self.uleb(&mut q);
+            if lp != 0 { out.push(lpstart.wrapping_add(lp)) }
+        }
+    }
+    /// .eh_frame from its section header, or through .eh_frame_hdr's eh_frame_ptr (end: the segment's end)
+    fn eh_frame_range(&self) -> Option<(u64, u64)> {
+        let (shoff, shnum, shent) = (r64(&self.d, 40) as usize, r16(&self.d, 60) as usize, r16(&self.d, 58) as usize);
+        if shoff != 0 && shoff + shnum * shent <= self.d.len() {
+            let shstr = r16(&self.d, 62) as usize;
+            let stro = if shstr < shnum { r64(&self.d, shoff + shstr * shent + 24) as usize } else { 0 };
+            for k in 0..shnum {
+                let o = shoff + k * shent;
+                let mut q = stro + r32(&self.d, o) as usize; let mut nm = String::new(); while q < self.d.len() && self.d[q] != 0 { nm.push(self.d[q] as char); q += 1 }
+                if nm == ".eh_frame" { let a = r64(&self.d, o + 16); return Some((a, a + r64(&self.d, o + 32))) }
+            }
+        }
+        None
+    }
     fn file_off(&self, a: u64, n: u64) -> Option<usize> {
         for s in &self.segs { if a >= s.vaddr && a + n <= s.vaddr + s.filesz { return Some((s.off + a - s.vaddr) as usize) } }
         None
@@ -193,7 +252,7 @@ enum Sym { Unk, Const(u64, u64), /// a code address loaded from one fixed slot o
 /// the constant `reg` holds when control reaches `from`, if every path into it (fall-through and direct branches,
 /// followed backwards) defines it as the same constant. A join point can merge different values: clang tail-merges
 /// the identical dispatch code of two computed gotos (`ldr x8, [x9, x8, lsl #3]; br x8` reached with x9 = either
-/// label table). None also when a path reaches a function entry or the search gets too long.
+/// label table). None also when only paths from a function entry reach `from`, or the search gets too long.
 fn nearest_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>) -> Option<u64> {
     match const_at(p, from, reg, calls, preds) {
         Cv::Val(v) => Some(v),
@@ -212,10 +271,14 @@ enum Cv { Val(u64), Conflict, NoInfo }
 // a loop, which a bounded recursion would give up on)
 fn const_at(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>) -> Cv {
     let mut val: Option<u64> = None;
+    // a path that reaches the function's entry without a definition: the register holds the caller's value there,
+    // which no correct program uses as a table base, so such paths only count when no path has a value (GCC hoists
+    // the adrp/add of a jump-table base into the block before a loop that some other path from the entry bypasses)
+    let mut entry = false;
     let mut work = vec![(from, reg, 0u64)]; let mut seen: HashSet<(u64, usize, u64)> = HashSet::new(); let mut budget = 16384;
     while let Some((pos, reg, add)) = work.pop() {
         if !seen.insert((pos, reg, add)) { continue }
-        if pos <= p.lo || calls.contains(&pos) { return Cv::Conflict }
+        if pos <= p.lo || calls.contains(&pos) { entry = true; continue }
         // the instructions that can execute right before `pos`: the one before it if it falls through, and every
         // direct branch to it. A position reached only through indirect jumps (a jump-table case) ends the path
         // without a value
@@ -242,7 +305,7 @@ fn const_at(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>, preds: &HashM
             val = Some(v);
         }
     }
-    match val { Some(v) => Cv::Val(v), None => Cv::NoInfo }
+    match val { Some(v) => Cv::Val(v), None if entry => Cv::Conflict, None => Cv::NoInfo }
 }
 
 fn linear_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Option<u64> {
@@ -261,6 +324,8 @@ fn linear_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Op
             if w & 0xFFC0_0000 == 0x9100_0000 && ((w >> 5) & 31) as usize == reg && a >= p.lo + 4 {
                 let prev = p.info(a - 4);
                 if let Some((r, v)) = prev.konst { if r as usize == reg && prev.word >> 31 == 1 { return Some(v + ((w >> 10) & 0xFFF) as u64) } }
+                // adrp and its add scheduled apart: look further back for the page (adrp only)
+                if let Some(pa) = nearest_adrp(p, a, reg, calls) { return Some(pa + ((w >> 10) & 0xFFF) as u64) }
             }
             return None;
         }
@@ -286,6 +351,52 @@ fn spill_reload_above(p: &Prog, idx: usize, reg: usize, preds: &HashMap<u64, Vec
         }
     }
     None
+}
+
+// a constant spilled to a stack slot: the nearest `str xS, [sp, #off]` before `from`, and xS's constant there
+// (GCC keeps jump-table bases in the frame across a switch inside a loop)
+fn slot_const(p: &Prog, from: u64, off: u32, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>) -> Option<u64> {
+    let mut a = from;
+    for _ in 0..512 {
+        if a <= p.lo || calls.contains(&a) { return None }
+        a -= 4;
+        let inf = p.info(a);
+        if !inf.ok || (inf.defs >> 31) & 1 == 1 { return None }
+        // a branch ends the straight-line search: then every store to the slot in the function decides
+        if matches!(inf.ctl, Ctl::Jump(_) | Ctl::JumpReg(_) | Ctl::Ret(_) | Ctl::Trap) { return fn_slot_const(p, from, off, calls, preds) }
+        let w = inf.word;
+        if w & 0xFFC0_03E0 == 0xF900_03E0 && (w >> 10) & 0xFFF == off { let r = (w & 31) as usize; return if r == 31 { None } else { nearest_const_def(p, a, r, calls, preds) } }
+    }
+    None
+}
+
+/// the constant in stack slot [sp + 8*off] if every 64-bit store to it in the function (FDE) around `from` stores
+/// that same constant (GCC spills a jump-table base once, before a loop, and reloads it in the loop far away). None if
+/// the function adjusts sp by a register (alloca: offsets would not name one slot) or stores anything else there.
+fn fn_slot_const(p: &Prog, from: u64, off: u32, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>) -> Option<u64> {
+    let (fs, fe) = p.elf.fde_of(from)?;
+    let (k0, k1) = (((fs.max(p.lo) - p.lo) / 4) as usize, ((fe.min(p.hi) - p.lo) / 4) as usize);
+    let byte = off as u64 * 8; let mut val: Option<u64> = None;
+    for k in k0..k1.min(p.infos.len()) {
+        let inf = &p.infos[k]; let w = inf.word;
+        if !inf.ok { continue }
+        if w & 0xFFE0_03FF == 0xCB20_03FF { return None } // sub sp, sp, xN (extended register)
+        if (w >> 5) & 31 != 31 { continue }
+        let r = match w & 0xFFC0_0000 {
+            0xF900_0000 if ((w >> 10) & 0xFFF) as u64 * 8 == byte => (w & 31) as usize,
+            0xA900_0000 | 0xA980_0000 | 0xA880_0000 => {
+                let pi = ((((w >> 15) & 0x7F) as i64) << 57 >> 54) as u64;
+                if w & 0xFFC0_0000 != 0xA900_0000 { if pi != 0 && (pi == byte || pi.wrapping_add(8) == byte) { return None } continue }
+                if pi == byte { (w & 31) as usize } else if pi.wrapping_add(8) == byte { ((w >> 10) & 31) as usize } else { continue }
+            }
+            _ => continue,
+        };
+        if r == 31 { return None }
+        let v = nearest_const_def(p, p.lo + 4 * k as u64, r, calls, preds)?;
+        if val.is_some_and(|x| x != v) { return None }
+        val = Some(v);
+    }
+    val
 }
 
 /// window_state's result: register values, table bound, stack-slot origins, and (table index register, window start)
@@ -335,6 +446,8 @@ fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64,
         let inf = &p.infos[k]; let w = inf.word; let a = p.lo + 4 * k as u64;
         for r in 0..31 { if (inf.defs >> r) & 1 == 1 { origin[r] = None } }
         let rd = (w & 31) as usize; let rn = ((w >> 5) & 31) as usize; let rm = ((w >> 16) & 31) as usize;
+        // the compared registers before this instruction: a table load may overwrite its own index (`ldrh w1, [x23, w1, uxtw #1]`)
+        let bound_reg_in = bound_reg;
         if let Some(m) = bound_reg {
             // `mov wd, ws` / `mov xd, xs` of a compared register adds a copy; any other definition removes the register
             let cp = (w & 0x7FE0_FFE0 == 0x2A00_03E0) && (m >> ((w >> 16) & 31)) & 1 == 1;
@@ -363,7 +476,11 @@ fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64,
             let rt2 = ((w >> 10) & 31) as usize; let u = ((w >> 10) & 0xFFF) as u64 * 8; let pi = ((((w >> 15) & 0x7F) as i64) << 57 >> 54) as u64;
             match w & 0xFFC0_0000 {
                 0xF900_0000 => { slots.insert(u, if rd == 31 { Sym::Unk } else { st[rd] }); continue } // str xt, [sp, #u]
-                0xF940_0000 => { if rd != 31 { st[rd] = slots.get(&u).copied().unwrap_or(Sym::Unk); if !slots.contains_key(&u) { origin[rd] = Some(u) } } continue } // ldr xt, [sp, #u]
+                0xF940_0000 => { if rd != 31 { st[rd] = slots.get(&u).copied().unwrap_or(Sym::Unk); if !slots.contains_key(&u) {
+                    origin[rd] = Some(u);
+                    // a constant spilled before the window (GCC keeps jump-table bases in the frame across a switch in a loop)
+                    if let Some(c) = slot_const(p, a, (w >> 10) & 0xFFF, calls, preds) { st[rd] = Sym::Const(c, 0) }
+                } } continue } // ldr xt, [sp, #u]
                 0xA900_0000 => { slots.insert(pi, if rd == 31 { Sym::Unk } else { st[rd] }); slots.insert(pi.wrapping_add(8), if rt2 == 31 { Sym::Unk } else { st[rt2] }); continue } // stp
                 0xA940_0000 => { for (r, o) in [(rd, pi), (rt2, pi.wrapping_add(8))] { if r != 31 { st[r] = slots.get(&o).copied().unwrap_or(Sym::Unk); if !slots.contains_key(&o) { origin[r] = Some(o) } } } continue } // ldp
                 _ => slots.clear(), // any other access through sp (or writeback): forget the slots
@@ -382,7 +499,7 @@ fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64,
             let scaled_ok = (sbit == 1) || size == 0;
             let (base, hoisted) = match st[rn] { Sym::Const(c, ai) => (Some(c), ai == 0), _ => (ncd(p, p.lo + 4 * s as u64, rn, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1)), true) };
             // the first table load decides (later redefinitions of the compared register do not matter)
-            if let Some(m) = bound_reg { certain = (m >> rm) & 1 == 1 }
+            if let Some(m) = bound_reg_in { certain = (m >> rm) & 1 == 1 }
             bound_reg = None;
             // index extension: uxtw -> 0 (u32), sxtw -> 1 (i32), lsl/uxtx -> 2 (u64), sxtx -> 3 (i64)
             let ix = match (w >> 13) & 7 { 2 => Some(0u8), 6 => Some(1), 3 => Some(2), 7 => Some(3), _ => None }.filter(|_| rm != 31).map(|x| (rm as u8, x, k));
@@ -433,6 +550,18 @@ fn pred_bound(p: &Prog, cond_to: &HashMap<u64, Vec<usize>>, s: usize, ir: usize)
         }
     }
     best
+}
+
+fn nearest_adrp(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Option<u64> {
+    let mut a = from;
+    for _ in 0..64 {
+        if a <= p.lo || calls.contains(&a) { return None }
+        a -= 4;
+        let inf = p.info(a);
+        if !inf.ok { return None }
+        if (inf.defs >> reg) & 1 == 1 { return match inf.konst { Some((r, v)) if r as usize == reg && inf.word >> 31 == 1 => Some(v), _ => None } }
+    }
+    None
 }
 
 fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>, labelsets: bool) {
@@ -657,11 +786,10 @@ fn fix_irreducible(f: &mut Func) -> u32 {
 // Wasm function of its own (a "loop function": a new entry block, then everything reachable from the loop header),
 // and the rest of the function tail-calls it where it entered the loop. The loop counts its back-edges, and every
 // REENTRY_PERIOD of them stores its dirty registers and tail-calls itself, which runs whatever code V8 has
-// installed for it by then. A shared dispatch block's jump target is passed through G_JTSAVE.
+// installed for it by then. A shared dispatch block's jump target is passed through a global (g_jtsave, and g_jksave
+// for the saved table index; after the call counter, so after the imported globals in PIC modules).
 const REENTRY_MIN_BLOCKS: usize = 40;
 const REENTRY_PERIOD: i32 = 4096;
-const G_JTSAVE: u32 = NGLOBAL + 1;
-const G_JKSAVE: u32 = NGLOBAL + 2;
 /// pseudo guest address of the loop function in the outer function's function-index map
 const LOOP_FN: u64 = u64::MAX - 3;
 
@@ -1096,10 +1224,10 @@ impl<'a> FnCtx<'a> {
         for r in 0..NREG { if (set >> r) & 1 == 1 { let l = self.em.local_of(r); self.em.sget(r as u32); self.em.lset(l); stats.reload_regs += 1 } }
     }
     // after a call: if the callee did not return to `ret` (a longjmp unwinds), return too. At a call the x30 local
-    // still holds the return address, which is shorter to compare against than the constant.
+    // still holds the return address (base + ret in PIC mode), which is shorter to compare against than the constant.
     fn pc_check(&mut self, ret: u64, x30_is_ret: bool) {
-        let catch = self.catch; let lo = self.p.lo; let tc = self.opts.tailcalls; let l30 = self.em.local_of(30);
-        let e = &mut self.em; e.sget(G_PC); if x30_is_ret { e.lget(l30) } else { e.i64c(ret as i64) } e.op(0x52); e.op(0x04); e.op(0x40);
+        let catch = self.catch; let lo = self.tlo(); let tc = self.opts.tailcalls; let l30 = self.em.local_of(30);
+        let e = &mut self.em; e.sget(G_PC); if x30_is_ret { e.lget(l30) } else { e.addr64(ret as i64) } e.op(0x52); e.op(0x04); e.op(0x40);
         if let Some(sp0) = catch {
             // this activation called setjmp: a longjmp that restores our stack pointer re-enters at the saved pc
             e.sget(31); e.lget(sp0); e.op(0x51); e.op(0x04); e.op(0x40);
@@ -1109,7 +1237,9 @@ impl<'a> FnCtx<'a> {
         }
         e.op(0x0F); e.op(0x0B);
     }
-    fn table_index(&mut self, l: u32) { let e = &mut self.em; e.lget(l); e.i64c(self.p.lo as i64); e.op(0x7D); e.i64c(2); e.op(0x88); e.op(0xA7); }
+    /// guest address that table slot 0 stands for: the module's text start, or the shared code arena (PIC)
+    fn tlo(&self) -> u64 { if self.opts.pic { TBASE } else { self.p.lo } }
+    fn table_index(&mut self, l: u32) { let lo = self.tlo(); let e = &mut self.em; e.lget(l); e.i64c(lo as i64); e.op(0x7D); e.i64c(2); e.op(0x88); e.op(0xA7); }
 
     fn emit_body(&mut self, bi: usize, stats: &mut Stats) {
         let b = &self.f.blocks[bi]; let (s, e) = self.body_range(b);
@@ -1138,16 +1268,16 @@ impl<'a> FnCtx<'a> {
             match inf.ctl {
                 Ctl::Call(t) => {
                     stats.calls += 1;
-                    self.em.i64c((a + 4) as i64); self.em.rset(30);
+                    self.em.addr64((a + 4) as i64); self.em.rset(30);
                     let fl = self.flush[&a]; self.flush_regs(fl, stats);
-                    match self.fidx.get(&t) { Some(&fi) => self.em.call(fi), None => { self.em.i64c(t as i64); self.em.call(F_TRAP) } }
+                    match self.fidx.get(&t) { Some(&fi) => self.em.call(fi), None => { self.em.addr64(t as i64); self.em.call(F_TRAP) } }
                     self.pc_check(a + 4, true);
                     let rl = self.reload[&a]; self.reload_regs(rl, stats); self.em.fsrc = FSrc::None;
                 }
                 Ctl::CallReg(r) => {
                     stats.callregs += 1;
                     let t = self.em.tmp(I64); let l = self.em.local_of(r as usize); self.em.lget(l); self.em.lset(t);
-                    self.em.i64c((a + 4) as i64); self.em.rset(30);
+                    self.em.addr64((a + 4) as i64); self.em.rset(30);
                     let fl = self.flush[&a]; self.flush_regs(fl, stats);
                     self.table_index(t); self.em.op(0x11); self.em.u(0); self.em.u(0);
                     self.pc_check(a + 4, true);
@@ -1155,7 +1285,7 @@ impl<'a> FnCtx<'a> {
                 }
                 Ctl::Svc => {
                     let fl = self.flush[&a]; self.flush_regs(fl, stats);
-                    self.em.sset_pre(G_PC); self.em.i64c((a + 4) as i64); self.em.sset_post(G_PC); self.em.sset_pre(0);
+                    self.em.sset_pre(G_PC); self.em.addr64((a + 4) as i64); self.em.sset_post(G_PC); self.em.sset_pre(0);
                     for r in [8usize, 0, 1, 2, 3, 4, 5] { let l = self.em.local_of(r); self.em.lget(l) }
                     self.em.call(F_SYS); self.em.sset_post(0);
                     self.pc_check(a + 4, false);
@@ -1182,14 +1312,14 @@ impl<'a> FnCtx<'a> {
     fn tail_jump(&mut self, x: usize, t: u64, stats: &mut Stats) {
         let fl = self.term_flush[x]; self.flush_regs(fl, stats);
         if t == LOOP_FN && matches!(self.f.blocks[x].term, Term::TableJump(..)) {
-            let j = self.reg_local(JT); self.em.lget(j); self.em.gset(G_JTSAVE);
-            if self.jk != u32::MAX { let k = self.reg_local(JK); self.em.lget(k); self.em.gset(G_JKSAVE) }
+            let j = self.reg_local(JT); self.em.lget(j); self.em.gset(g_jtsave(self.opts));
+            if self.jk != u32::MAX { let k = self.reg_local(JK); self.em.lget(k); self.em.gset(g_jksave(self.opts)) }
         }
         let fi = if t == LOOP_FN { self.loop_fn } else { self.fidx.get(&t).copied() };
         match fi.as_ref() {
             Some(&fi) if self.opts.tailcalls => { self.em.op(0x12); self.em.u(fi as u64) }
             Some(&fi) => { self.em.call(fi); self.em.op(0x0F) }
-            None => { self.em.sset_pre(G_PC); self.em.i64c(t as i64); self.em.sset_post(G_PC); self.em.op(0x0F) }
+            None => { self.em.sset_pre(G_PC); self.em.addr64(t as i64); self.em.sset_post(G_PC); self.em.op(0x0F) }
         }
     }
     fn do_edge(&mut self, x: usize, e: Edge, stats: &mut Stats) {
@@ -1230,8 +1360,8 @@ impl<'a> FnCtx<'a> {
     fn dispatch_state(&self, h: usize) -> (bool, bool) { match &self.f.blocks[h].term { Term::Table { reg: JT, ix, .. } => (true, ix.is_some()), _ => (false, false) } }
     fn save_dispatch(&mut self, h: usize) {
         let (jt, jk) = self.dispatch_state(h);
-        if jt { let j = self.reg_local(JT); self.em.lget(j); self.em.gset(G_JTSAVE) }
-        if jk { let j = self.reg_local(JK); self.em.lget(j); self.em.gset(G_JKSAVE) }
+        if jt { let j = self.reg_local(JT); self.em.lget(j); self.em.gset(g_jtsave(self.opts)) }
+        if jk { let j = self.reg_local(JK); self.em.lget(j); self.em.gset(g_jksave(self.opts)) }
     }
     fn ind_tail_l(&mut self, x: usize, l: u32, stats: &mut Stats) {
         let fl = self.term_flush[x]; self.flush_regs(fl, stats); self.em.sset_pre(G_PC); self.em.lget(l); self.em.sset_post(G_PC);
@@ -1265,8 +1395,8 @@ impl<'a> FnCtx<'a> {
                 // entry of a loop function: the dispatch target, if the header is a shared dispatch block
                 if let Some(t) = edge_tgt(&e) {
                     let (jt, jk) = self.dispatch_state(t);
-                    if jt { let j = self.reg_local(JT); self.em.gget(G_JTSAVE); self.em.lset(j) }
-                    if jk { let j = self.reg_local(JK); self.em.gget(G_JKSAVE); self.em.lset(j) }
+                    if jt { let j = self.reg_local(JT); self.em.gget(g_jtsave(self.opts)); self.em.lset(j) }
+                    if jk { let j = self.reg_local(JK); self.em.gget(g_jksave(self.opts)); self.em.lset(j) }
                 }
                 self.do_edge(x, e, stats);
             }
@@ -1304,10 +1434,10 @@ impl<'a> FnCtx<'a> {
                     for _ in 0..=m { self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX)); }
                     let e = &mut self.em;
                     if n > BR_TABLE_MAX {
-                        for (k, s) in slots.iter().enumerate() { if let Some(b) = s { let d = distinct.iter().position(|q| q == b).unwrap(); e.lget(l); e.i64c((lo + 4 * k as u64) as i64); e.op(0x51); e.op(0x0D); e.u(d as u64) } }
+                        for (k, s) in slots.iter().enumerate() { if let Some(b) = s { let d = distinct.iter().position(|q| q == b).unwrap(); e.lget(l); e.addr64((lo + 4 * k as u64) as i64); e.op(0x51); e.op(0x0D); e.u(d as u64) } }
                         e.op(0x0C); e.u(m as u64);
                     } else {
-                        e.lget(l); e.i64c(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
+                        e.lget(l); e.addr64(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
                         e.op(0x0E); e.u(n as u64);
                         for s in &slots { let d = match s { Some(k) => distinct.iter().position(|q| q == k).unwrap(), None => m }; e.u(d as u64) }
                         e.u(m as u64);
@@ -1323,9 +1453,9 @@ impl<'a> FnCtx<'a> {
                     let depths: Vec<u32> = slots.iter().map(|s| match s { Some(k) => self.br_depth(x, Edge::Blk(*k)).expect("table target label"), None => 0 }).collect();
                     let e = &mut self.em;
                     if n > BR_TABLE_MAX {
-                        for (k, s) in slots.iter().enumerate() { if s.is_some() { e.lget(l); e.i64c((lo + 4 * k as u64) as i64); e.op(0x51); e.op(0x0D); e.u(depths[k] as u64) } }
+                        for (k, s) in slots.iter().enumerate() { if s.is_some() { e.lget(l); e.addr64((lo + 4 * k as u64) as i64); e.op(0x51); e.op(0x0D); e.u(depths[k] as u64) } }
                     } else {
-                        e.lget(l); e.i64c(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
+                        e.lget(l); e.addr64(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
                         e.op(0x0E); e.u(n as u64);
                         for d in &depths { e.u(*d as u64) }
                         e.u(0);
@@ -1334,7 +1464,7 @@ impl<'a> FnCtx<'a> {
                 }
                 self.ind_tail(x, reg, stats);
             }
-            Term::Trap => { self.em.i64c(last as i64); self.em.call(F_TRAP); self.em.op(0x00) }
+            Term::Trap => { self.em.addr64(last as i64); self.em.call(F_TRAP); self.em.op(0x00) }
             Term::Halt => { self.em.op(0x00) }
             Term::Switch(ts) => {
                 let l = self.lab(x);
@@ -1386,7 +1516,16 @@ impl<'a> FnCtx<'a> {
 }
 
 
-struct Opts { summaries: bool, reentry: bool, reentry_period: i32, fntrace: bool, count_calls: bool, no_share_tables: bool, regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
+/// PIC modules: table slot k stands for guest address TBASE + 4k (one table shared by every loaded module; the host
+/// places position-independent files in a code arena starting here)
+const TBASE: u64 = 0x0010_0000;
+/// index of the --count-calls counter global (after the imported globals in PIC modules); the loop-function
+/// save globals (see REENTRY_PERIOD) follow it
+fn g_calls(o: &Opts) -> u32 { if o.pic { NGLOBAL + 2 } else { NGLOBAL } }
+fn g_jtsave(o: &Opts) -> u32 { g_calls(o) + 1 }
+fn g_jksave(o: &Opts) -> u32 { g_calls(o) + 2 }
+
+struct Opts { pic: bool, summaries: bool, reentry: bool, reentry_period: i32, fntrace: bool, count_calls: bool, no_share_tables: bool, regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
 
 // Computed-goto interpreters (`goto *tbl[op]` at the end of every handler) give one indirect jump per handler, all
 // through the same table: an all-to-all mesh with one entry per handler, which is irreducible. Route every such site
@@ -1478,7 +1617,7 @@ fn plan_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
 
 fn unit_ctx<'a>(p: &'a Prog, u: &'a Unit, fidx: &'a HashMap<u64, u32>, opts: &'a Opts, summ: Option<&'a [Summ]>) -> FnCtx<'a> {
     let mut c = FnCtx::new(p, &u.f, fidx, opts);
-    c.dispatch = opts.dispatch; c.em.fuse = opts.fuse; c.em.regmem = opts.regmem; c.loop_fn = u.loop_fn; c.summ = summ;
+    c.dispatch = opts.dispatch; c.em.fuse = opts.fuse; c.em.regmem = opts.regmem; c.em.pic = opts.pic; c.loop_fn = u.loop_fn; c.summ = summ;
     if let Some((h, i)) = u.reenter { c.reenter = Some(h); c.loop_idx = i; c.resume = true }
     // indexed dispatch: the table loads of blocks that end in an indexed table or jump to an indexed shared one
     let indexed_d: HashSet<usize> = u.f.blocks.iter().enumerate().filter(|(_, b)| matches!(b.term, Term::Table { reg: JT, ix: Some(_), .. })).map(|(k, _)| k).collect();
@@ -1554,6 +1693,8 @@ struct LoopFn { entry: u64, body: Vec<u8>, marks: Vec<(u64, u32)> }
 /// emit the Wasm function body of a unit. Emission runs twice: the first pass counts accesses per local, the second
 /// numbers the locals so that the 127 most used ones get one-byte indices and the declarations group by type.
 fn emit_unit(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, summ: Option<&[Summ]>, stats: &mut Stats, marks: &mut Vec<(u64, u32)>) -> Vec<u8> {
+    // --stats-only stops before the body: one pass, nothing to number
+    if opts.stats_only { return emit_unit_pass(p, u, fidx, opts, summ, stats, marks, None).0 }
     let (_, ltypes, counts) = emit_unit_pass(p, u, fidx, opts, summ, &mut Stats::default(), &mut Vec::new(), None);
     let n = ltypes.len();
     let mut order: Vec<usize> = (0..n).collect();
@@ -1592,7 +1733,7 @@ fn emit_unit_pass(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, sum
         e.lget(t); e.i32c(4); e.op(0x74); e.i32c(0x1008); e.op(0x6A); e.sget(30); e.op(0x37); e.op(3); e.op(0);
         e.i32c(0xFF8); e.lget(t); e.i32c(1); e.op(0x6A); e.i32c(0x1FFF); e.op(0x71); e.op(0x36); e.op(2); e.op(0);
     }
-    if opts.count_calls { c.em.gget(NGLOBAL); c.em.i64c(1); c.em.op(0x7C); c.em.gset(NGLOBAL) }
+    if opts.count_calls { let g = g_calls(opts); c.em.gget(g); c.em.i64c(1); c.em.op(0x7C); c.em.gset(g) }
     let el = c.entry_load; c.reload_regs(el, &mut Stats::default());
     if c.reenter.is_some() { c.fuel = c.em.new_local(I32); c.em.i32c(opts.reentry_period); c.em.lset(c.fuel) }
     if el & TEMPS != 0 && p.true_entries.contains(&f.entry) && !u.is_loop { stats.temp_livein_true += 1 }
@@ -1640,17 +1781,20 @@ fn helper_umulh(signed: bool) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--map map.json] [--no-names] [--stats-only] [--syms] [--count-calls] [--fntrace]\n       ablations: [--trust-abi] [--lazy-flush] [--eager-flush] [--dispatch] [--no-irr-fix] [--no-share-tables] [--no-fuse] [--no-tailcalls] [--no-summaries] [--no-reentry] [--reentry-period N] [--regmem]\n       prints translation statistics as JSON on stdout (the host needs its entry and brk)"); std::process::exit(2) }
-    let mut opts = Opts { summaries: true, reentry: true, reentry_period: REENTRY_PERIOD, fntrace: false, count_calls: false, no_share_tables: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
-    let mut outp: Option<String> = None; let mut mapp: Option<String> = None; let mut names = true;
+    if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--map map.json] [--no-names] [--no-pic] [--stats-only] [--syms] [--count-calls] [--fntrace]\n       ablations: [--trust-abi] [--lazy-flush] [--eager-flush] [--dispatch] [--no-irr-fix] [--no-share-tables] [--no-fuse] [--no-tailcalls] [--no-summaries] [--no-reentry] [--reentry-period N] [--regmem]\n       prints translation statistics as JSON on stdout (the host needs its entry and brk)"); std::process::exit(2) }
+    let mut opts = Opts { pic: false, summaries: true, reentry: true, reentry_period: REENTRY_PERIOD, fntrace: false, count_calls: false, no_share_tables: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
+    let mut outp: Option<String> = None; let mut mapp: Option<String> = None; let mut names = true; let mut no_pic = false;
     let mut k = 2;
     while k < args.len() {
-        match args[k].as_str() { "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--map" => { mapp = Some(args[k + 1].clone()); k += 1 } "--names" => names = true, "--no-names" => names = false, "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false, "--no-reentry" => opts.reentry = false, "--no-summaries" => opts.summaries = false, "--reentry-period" => { opts.reentry_period = args[k + 1].parse().expect("--reentry-period N"); k += 1 }
+        match args[k].as_str() { "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--map" => { mapp = Some(args[k + 1].clone()); k += 1 } "--names" => names = true, "--no-pic" => no_pic = true, "--no-names" => names = false, "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false, "--no-reentry" => opts.reentry = false, "--no-summaries" => opts.summaries = false, "--reentry-period" => { opts.reentry_period = args[k + 1].parse().expect("--reentry-period N"); k += 1 }
             "--syms" => opts.syms = true, "--fntrace" => opts.fntrace = true, "--stats-only" => opts.stats_only = true, "--eager-flush" => opts.eager_flush = true, "--no-share-tables" => opts.no_share_tables = true, "--count-calls" => opts.count_calls = true, x => { eprintln!("unknown arg {}", x); std::process::exit(2) } }
         k += 1;
     }
     let t0 = std::time::Instant::now();
     let elf = Elf::parse(std::fs::read(&args[1]).expect("read")).expect("parse");
+    // position-independent files (shared objects, PIEs) and dynamically linked executables are loaded by the guest's
+    // own dynamic linker at a base chosen at run time: translate them in PIC mode
+    if !no_pic && (elf.etype == 3 || elf.interp) { opts.pic = true }
     let lo = elf.segs.iter().filter(|s| s.flags & 1 != 0).map(|s| s.vaddr).min().expect("no exec segment");
     let hi = elf.segs.iter().filter(|s| s.flags & 1 != 0).map(|s| s.vaddr + s.filesz).max().unwrap();
     let lo = lo & !3; let hi = (hi + 3) & !3;
@@ -1713,7 +1857,7 @@ fn main() {
         let inf = &p.infos[k]; let a = lo + 4 * k as u64;
         let Some((r, v)) = inf.konst else { continue };
         if inf.word >> 31 == 0 { if p.intext(v) && !anchors.contains(&a) && p.info(v).ok && seeds.insert(v) { n_code_taken += 1 } }
-        else { for j in k + 1..(k + 4).min(p.infos.len()) { let w = p.infos[j].word; if w & 0xFFC0_0000 == 0x9100_0000 && ((w >> 5) & 31) as u8 == r { let t = v + ((w >> 10) & 0xFFF) as u64; if p.intext(t) && p.info(t).ok && !anchors.contains(&a) && seeds.insert(t) { n_code_taken += 1 } } if (p.infos[j].defs >> r) & 1 == 1 { break } } }
+        else { for j in k + 1..(k + 16).min(p.infos.len()) { let w = p.infos[j].word; if w & 0xFFC0_0000 == 0x9100_0000 && ((w >> 5) & 31) as u8 == r { let t = v + ((w >> 10) & 0xFFF) as u64; if p.intext(t) && p.info(t).ok && !anchors.contains(&a) && seeds.insert(t) { n_code_taken += 1 } } if (p.infos[j].defs >> r) & 1 == 1 { break } } }
     }
     let in_abs_table = |loc: u64| p.tables.values().any(|t| t.absolute && loc >= t.tbl && loc < t.tbl + 8 * t.targets.len() as u64);
     for &(wher, add) in &data_taken { if !in_abs_table(wher) && !label_targets.contains(&add) && seeds.insert(add) { n_data_taken += 1 } }
@@ -1735,6 +1879,15 @@ fn main() {
     let mut true_entries: HashSet<u64> = seeds.iter().copied().collect(); true_entries.extend(calls.iter().copied());
     // return sites of setjmp become entry points so a longjmp can re-enter there
     for k in 0..p.infos.len() { if let Ctl::Call(t) = p.infos[k].ctl { if p.infos[k].ok && setjmp_fns.contains(&t) { let r = lo + 4 * k as u64 + 4; if p.intext(r) { p.setjmp_sites.insert(r); seeds.insert(r); } } } }
+    // the instruction after `svc` with x8 = SYS_clone is where a new thread starts (the host runs threads from there)
+    for k in 0..p.infos.len() {
+        if !p.infos[k].ok || !matches!(p.infos[k].ctl, Ctl::Svc) { continue }
+        let mut j = k;
+        while j > 0 && k - j < 8 { j -= 1; let i = &p.infos[j]; if !i.ok || !matches!(i.ctl, Ctl::Next) { break } if (i.defs >> 8) & 1 == 1 { if i.word & 0x7FFF_FFFF == 0x5280_1B88 { let r = lo + 4 * k as u64 + 4; if p.intext(r) { seeds.insert(r); } } break } }
+    }
+    // C++ landing pads (the unwinder branches to them)
+    let pads = p.elf.landing_pads(); let mut n_pads = 0;
+    for &a in &pads { if p.intext(a) && p.info(a).ok && seeds.insert(a) { n_pads += 1 } }
     let mut fde_unreferenced = 0;
     if use_fde { for f in &p.elf.fdes { if p.intext(f.0) && p.info(f.0).ok { if !true_entries.contains(&f.0) { fde_unreferenced += 1 } seeds.insert(f.0); } } }
     p.true_entries = true_entries;
@@ -1794,33 +1947,59 @@ fn main() {
         e.op(0x60); e.u(1); e.op(I64); e.u(0);
         e.op(0x60); e.u(2); e.op(I64); e.op(I64); e.u(1); e.op(I64);
         section(&mut module, 1, &e.c);
-        let mut e = Em::new(); e.u(2); name(&mut e, "env"); name(&mut e, "sys"); e.op(0); e.u(1); name(&mut e, "env"); name(&mut e, "trap"); e.op(0); e.u(2);
-        section(&mut module, 2, &e.c);
+        let gtype = |g: u32| if (g as usize) < NREG { regtype(g as usize) } else { I64 };
+        if !opts.pic {
+            let mut e = Em::new(); e.u(2); name(&mut e, "env"); name(&mut e, "sys"); e.op(0); e.u(1); name(&mut e, "env"); name(&mut e, "trap"); e.op(0); e.u(2);
+            section(&mut module, 2, &e.c);
+        } else {
+            // PIC: memory, the indirect-call table and the guest register file are shared by every module of the
+            // process, so they are imports; `base` and `toff` say where the loader placed this file
+            let mut e = Em::new(); e.u(2 + 2 + NGLOBAL as u64 + 2);
+            name(&mut e, "env"); name(&mut e, "sys"); e.op(0); e.u(1); name(&mut e, "env"); name(&mut e, "trap"); e.op(0); e.u(2);
+            name(&mut e, "env"); name(&mut e, "mem"); e.op(2); e.op(0); e.u(0);
+            name(&mut e, "env"); name(&mut e, "tbl"); e.op(1); e.op(0x70); e.op(0); e.u(0);
+            for g in 0..NGLOBAL { name(&mut e, "env"); name(&mut e, &format!("g{}", g)); e.op(3); e.op(gtype(g)); e.op(1) }
+            name(&mut e, "env"); name(&mut e, "base"); e.op(3); e.op(I64); e.op(0);
+            name(&mut e, "env"); name(&mut e, "toff"); e.op(3); e.op(I32); e.op(0);
+            section(&mut module, 2, &e.c);
+        }
         let mut e = Em::new(); e.u(3 + (funcs.len() + loops.len()) as u64); e.u(3); e.u(3); e.u(0); for _ in 0..funcs.len() + loops.len() { e.u(0) }
         section(&mut module, 3, &e.c);
-        let mut e = Em::new(); e.u(1); e.op(0x70); e.op(0); e.u(ntab);
-        section(&mut module, 4, &e.c);
-        let mut e = Em::new(); e.u(1); e.op(1); e.u(4096); e.u(65536);
-        section(&mut module, 5, &e.c);
-        let mut e = Em::new(); e.u(NGLOBAL as u64 + 3);
-        for g in 0..NGLOBAL as usize { let t = if g < NREG { regtype(g) } else { I64 }; e.op(t); e.op(1);
-            match t { I32 => e.i32c(0), F64 => { e.op(0x44); e.ops(&0f64.to_le_bytes()) } _ => e.i64c(0) } e.op(0x0B); }
-        e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); // extra global: guest call counter (--count-calls)
-        e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); // G_JTSAVE, G_JKSAVE
-        section(&mut module, 6, &e.c);
-        let mut e = Em::new(); e.u(4 + NGLOBAL as u64);
-        name(&mut e, "mem"); e.op(2); e.u(0); name(&mut e, "tbl"); e.op(1); e.u(0); name(&mut e, "run"); e.op(0); e.u(4);
-        for g in 0..NGLOBAL { name(&mut e, &format!("g{}", g)); e.op(3); e.u(g as u64) }
-        name(&mut e, "calls"); e.op(3); e.u(NGLOBAL as u64);
-        section(&mut module, 7, &e.c);
-        let mut e = Em::new(); e.u(funcs.len() as u64);
-        for (k, f) in funcs.iter().enumerate() { e.op(0); e.i32c(((f.entry - lo) / 4) as i32); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
-        section(&mut module, 9, &e.c);
+        // the module's own globals after the register file (own or imported): guest call counter (--count-calls),
+        // then the loop-function save globals (g_jtsave, g_jksave)
+        let own_globals = |e: &mut Em| { for _ in 0..3 { e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); } };
+        if !opts.pic {
+            let mut e = Em::new(); e.u(1); e.op(0x70); e.op(0); e.u(ntab);
+            section(&mut module, 4, &e.c);
+            let mut e = Em::new(); e.u(1); e.op(1); e.u(4096); e.u(65536);
+            section(&mut module, 5, &e.c);
+            let mut e = Em::new(); e.u(NGLOBAL as u64 + 3);
+            for g in 0..NGLOBAL { let t = gtype(g); e.op(t); e.op(1);
+                match t { I32 => e.i32c(0), F64 => { e.op(0x44); e.ops(&0f64.to_le_bytes()) } _ => e.i64c(0) } e.op(0x0B); }
+            own_globals(&mut e); section(&mut module, 6, &e.c);
+            let mut e = Em::new(); e.u(4 + NGLOBAL as u64);
+            name(&mut e, "mem"); e.op(2); e.u(0); name(&mut e, "tbl"); e.op(1); e.u(0); name(&mut e, "run"); e.op(0); e.u(4);
+            for g in 0..NGLOBAL { name(&mut e, &format!("g{}", g)); e.op(3); e.u(g as u64) }
+            name(&mut e, "calls"); e.op(3); e.u(g_calls(&opts) as u64);
+            section(&mut module, 7, &e.c);
+            let mut e = Em::new(); e.u(funcs.len() as u64);
+            for (k, f) in funcs.iter().enumerate() { e.op(0); e.i32c(((f.entry - lo) / 4) as i32); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
+            section(&mut module, 9, &e.c);
+        } else {
+            let mut e = Em::new(); e.u(3); own_globals(&mut e); section(&mut module, 6, &e.c);
+            let mut e = Em::new(); e.u(2);
+            name(&mut e, "run"); e.op(0); e.u(4); name(&mut e, "calls"); e.op(3); e.u(g_calls(&opts) as u64);
+            section(&mut module, 7, &e.c);
+            // one active segment per function at toff + entry/4 (extended constant expression)
+            let mut e = Em::new(); e.u(funcs.len() as u64);
+            for (k, f) in funcs.iter().enumerate() { e.op(0); e.gget(G_TOFF); e.i32c((f.entry / 4) as i32); e.op(0x6A); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
+            section(&mut module, 9, &e.c);
+        }
         // code
         let mut e = Em::new(); e.u(3 + (funcs.len() + loops.len()) as u64);
         for b in [helper_umulh(false), helper_umulh(true)] { e.u(b.len() as u64); e.ops(&b) }
         let mut r = Em::new(); r.u(0);
-        r.regmem = opts.regmem; r.op(0x03); r.op(0x40); r.sget(G_PC); r.i64c(lo as i64); r.op(0x7D); r.i64c(2); r.op(0x88); r.op(0xA7); r.op(0x11); r.u(0); r.u(0); r.op(0x0C); r.u(0); r.op(0x0B); r.op(0x0B);
+        r.regmem = opts.regmem; r.op(0x03); r.op(0x40); r.sget(G_PC); r.i64c(if opts.pic { TBASE } else { lo } as i64); r.op(0x7D); r.i64c(2); r.op(0x88); r.op(0xA7); r.op(0x11); r.u(0); r.u(0); r.op(0x0C); r.u(0); r.op(0x0B); r.op(0x0B);
         e.u(r.c.len() as u64); e.ops(&r.c);
         let mut body_at: Vec<usize> = Vec::new(); // offset of each guest function body inside the code section payload
         for b in bodies.iter().chain(loops.iter().map(|l| &l.body)) { e.u(b.len() as u64); body_at.push(e.c.len()); e.ops(b) }
@@ -1870,10 +2049,11 @@ fn main() {
     for f in &funcs { for b in &f.blocks { let mut a = b.start; while a < b.end { reach_insns += 1; let i = p.info(a); if !i.ok { *reach_bad.entry(i.word).or_insert(0) += 1 } a += 4 } } }
     let brk = p.elf.segs.iter().map(|s| s.vaddr + s.memsz).max().unwrap();
     println!("{{");
+    println!("  \"pic\": {}, \"tbase\": {}, \"interp\": {},", opts.pic, TBASE, p.elf.interp);
     println!("  \"regmem\": {}, \"file\": \"{}\", \"etype\": {}, \"text_lo\": {}, \"text_hi\": {}, \"entry\": {}, \"brk\": {}, \"phoff\": {}, \"phnum\": {}, \"phent\": {},", opts.regmem, args[1], p.elf.etype, lo, hi, p.elf.entry, brk, p.elf.phoff, p.elf.phnum, p.elf.phent);
     println!("  \"text_words\": {}, \"undecodable_words_linear\": {}, \"reachable_insns\": {}, \"reachable_unsupported\": {}, \"reachable_unsupported_distinct\": {},", total_words, stats.bad_insns, reach_insns, reach_bad.values().sum::<u32>(), reach_bad.len());
     println!("  \"funcs\": {}, \"blocks\": {}, \"max_blocks_in_func\": {}, \"discovery_rounds\": {}, \"seeds_code_taken\": {}, \"seeds_data_taken\": {}, \"direct_call_targets\": {},", stats.funcs, stats.blocks, stats.max_blocks, stats.discovery_rounds, n_code_taken, n_data_taken, calls.len());
-    println!("  \"br_total\": {}, \"br_jump_table\": {}, \"tables_labelset\": {}, \"fdes\": {}, \"fde_unreferenced\": {}, \"halt_after_calls\": {}, \"br_plt\": {}, \"noreturn_funcs\": {}, \"br_tail_or_unknown\": {}, \"br_tablelike_unresolved\": {}, \"tables_bounded\": {}, \"tables_hoisted_base\": {}, \"tables_absolute\": {}, \"funcs_with_br\": {}, \"funcs_with_table\": {}, \"blr_total\": {}, \"funcs_with_blr\": {},", br_total, br_table, n_labelset, p.elf.fdes.len(), fde_unreferenced, p.halt_after.len(), br_plt, stats.noreturn_funcs, br_tail, br_tablelike_unres, tbl_bounded, tbl_hoisted, tbl_abs, stats.funcs_with_br, fn_with_table, blr_total, fn_with_blr);
+    println!("  \"br_total\": {}, \"br_jump_table\": {}, \"tables_labelset\": {}, \"fdes\": {}, \"fde_unreferenced\": {}, \"landing_pads\": {}, \"halt_after_calls\": {}, \"br_plt\": {}, \"noreturn_funcs\": {}, \"br_tail_or_unknown\": {}, \"br_tablelike_unresolved\": {}, \"tables_bounded\": {}, \"tables_hoisted_base\": {}, \"tables_absolute\": {}, \"funcs_with_br\": {}, \"funcs_with_table\": {}, \"blr_total\": {}, \"funcs_with_blr\": {},", br_total, br_table, n_labelset, p.elf.fdes.len(), fde_unreferenced, n_pads, p.halt_after.len(), br_plt, stats.noreturn_funcs, br_tail, br_tablelike_unres, tbl_bounded, tbl_hoisted, tbl_abs, stats.funcs_with_br, fn_with_table, blr_total, fn_with_blr);
     println!("  \"irreducible_funcs\": {}, \"irreducible_repaired\": {}, \"irr_dispatch_blocks\": {}, \"dispatch_funcs\": {}, \"calls\": {}, \"callregs\": {}, \"flush_regs\": {}, \"reload_regs\": {}, \"temp_livein_funcs\": {}, \"temp_livein_true_entries\": {}, \"plt_stubs\": {}, \"noret_rounds\": {}, \"shared_table_funcs\": {}, \"reentry_funcs\": {}, \"max_table_slots\": {}, \"max_body_bytes\": {},", stats.irreducible + stats.irr_fixed, stats.irr_fixed, stats.irr_dispatch_blocks, stats.dispatch_funcs, stats.calls, stats.callregs, stats.flush_regs, stats.reload_regs, stats.temp_livein_funcs, stats.temp_livein_true, stats.plt_stubs, stats.noret_rounds, stats.shared_tables, stats.reentry_funcs, stats.max_table_slots, stats.max_body_bytes);
     println!("  \"wasm_bytes\": {}, \"code_bytes\": {}, \"text_bytes\": {}, \"ms_analysis\": {:.1}, \"ms_emit\": {:.1}, \"ms_total\": {:.1}", module.len(), stats.code_bytes, hi - lo, t_analysis.as_secs_f64() * 1e3, (t_emit - t_analysis).as_secs_f64() * 1e3, t_total.as_secs_f64() * 1e3);
     println!("}}");

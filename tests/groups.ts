@@ -7,9 +7,9 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { LinuxHost } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
-import { loadProgram, runNode, type Program } from "../host/node.ts";
+import { ModuleCache, loadProgram, rootProgram, runNode, type Program } from "../host/node.ts";
 import { runFuzzGroup } from "./fuzz/group.ts";
-import { DEFAULT_ENV, T, jqDiffCases, jqTestFiles, outDir, programsBin, quickjsCases, root, workDir, type Run } from "./cases.ts";
+import { DEFAULT_ENV, T, alpineCases, alpineRoot, jqDiffCases, jqTestFiles, outDir, prepareAlpineWork, programsBin, quickjsCases, root, workDir, type Run } from "./cases.ts";
 
 export interface Failure { name: string; msg: string }
 export interface GroupResult { group: string; passed: number; total: number; failures: Failure[]; notes: string[]; cpuMs: number }
@@ -142,6 +142,8 @@ const groups: Record<string, (g: Group) => void> = {
     g.check("jq -n 1 whole process < 1.2 s CPU", r.status !== 0 || r.stdout !== "1\n" ? `exit ${r.status}: ${r.stdout} ${r.stderr.slice(-300)}` : cpu < 1.2 ? null : `${cpu.toFixed(2)} s CPU`);
     g.r.notes.push(`jq -n 1: ${cpu.toFixed(2)} s CPU`);
   },
+  alpine(g) { alpine(g, "alpine"); },
+  "alpine-jq"(g) { alpine(g, "alpine-jq"); },
 
   neon(g) {
     const r = run("neontest", { args: [], cwd: outDir });
@@ -154,6 +156,36 @@ const groups: Record<string, (g: Group) => void> = {
   // fixed-seed instruction-sequence cases and random C programs (crates/tiru-fuzz, tests/fuzz/group.ts)
   fuzz(g) { for (const c of runFuzzGroup(g.r.notes)) g.check(c.name, c.err); },
 };
+
+/** compare against a recording stored as a latin1 string (one char per byte) */
+const sameBytes = (got: Buffer, want: string, maskHeap = false) => {
+  const m = (s: string) => (maskHeap ? s.replace(/table: 0x[0-9a-f]+/g, "table: 0x?") : s);
+  const g = m(got.toString("latin1")), w = m(want); return g === w ? null : firstDiff(g, w);
+};
+
+// stock Alpine packages, dynamically linked: the guest's own musl ld.so loads the translated libraries
+function alpine(g: Group, group: string) {
+  if (!fs.existsSync(path.join(alpineRoot, "lib", "ld-musl-aarch64.so.1"))) { g.check("(setup)", `no Alpine root at ${alpineRoot}: run node programs/alpine.ts`); return; }
+  const want = JSON.parse(fs.readFileSync(T("alpine", "expected-native.json"), "utf8")) as { cases: Record<string, { code: number; out: string; err: string }>; sqliteMd5: string; sqliteFiles: string };
+  const files: Record<string, string> = JSON.parse(fs.readFileSync(T("alpine", "files.json"), "utf8"));
+  const changed = Object.entries(files).filter(([f, h]) => { const p = path.join(alpineRoot, f); return !fs.existsSync(p) || sha256(fs.readFileSync(p)) !== h; }).map(([f]) => f);
+  if (changed.length) g.r.notes.push(`WARNING: ${changed.length} files differ from the natively recorded ones (${changed.slice(0, 3).join(", ")}); re-run tests/record-native.ts alpine`);
+  prepareAlpineWork(group);
+  const cache = new ModuleCache(); const progs = new Map<string, Program>();
+  for (const c of alpineCases().filter((c) => c.group === group)) {
+    if (!progs.has(c.prog)) progs.set(c.prog, rootProgram(alpineRoot, c.prog, cache));
+    const r = runNode(progs.get(c.prog)!, { argv: [c.prog, ...c.args], cwd: c.cwd, env: c.env ?? DEFAULT_ENV, stdin: c.stdin ? { path: c.stdin } : { bytes: new Uint8Array(0) } });
+    const w = want.cases[c.name];
+    const err = !w ? "no native recording (node tests/record-native.ts alpine)" : r.code !== w.code ? `exit ${r.code}, want ${w.code}: ${r.stderr.toString().slice(0, 300)}` : sameBytes(r.stdout, w.out, c.maskHeap) ?? sameBytes(r.stderr, w.err);
+    const n = c.count ?? 1; g.r.total += n; if (err) g.r.failures.push({ name: c.name, msg: err }); else g.r.passed += n;
+  }
+  if (group === "alpine") {
+    const dir = path.join(workDir, "alpine", "sqlite");
+    const md5s = fs.readdirSync(dir).filter((f) => f.endsWith(".db")).sort().map((f) => `${md5(fs.readFileSync(path.join(dir, f)))}  ${f}`).join("\n") + "\n";
+    g.check("sqlite3 database files md5 = native", md5s === want.sqliteMd5 ? null : `got ${md5s}, want ${want.sqliteMd5}`);
+  }
+  if (cache.translated.length) g.r.notes.push(`translated ${cache.translated.length} files on first use`);
+}
 
 function quickjs(g: Group, dir: "bellard" | "ng") {
   const want: Record<string, { code: number; out: string; err: string }> = JSON.parse(fs.readFileSync(T("quickjs", "expected.json"), "utf8"));
@@ -169,7 +201,7 @@ function quickjs(g: Group, dir: "bellard" | "ng") {
 
 export const groupNames = Object.keys(groups);
 /** which translated programs a group needs */
-export const groupPrograms: Record<string, string[]> = { lua: ["lua"], sqlite: ["sqlite3"], "browser-host": ["lua", "sqlite3"], "jq-upstream": ["jq"], "jq-diff": ["jq"], "quickjs-bellard": ["qjs"], "quickjs-ng": ["ngqjs"], neon: ["neontest"], fuzz: [], startup: ["lua", "sqlite3", "jq", "qjs", "ngqjs"] };
+export const groupPrograms: Record<string, string[]> = { lua: ["lua"], sqlite: ["sqlite3"], "browser-host": ["lua", "sqlite3"], "jq-upstream": ["jq"], "jq-diff": ["jq"], "quickjs-bellard": ["qjs"], "quickjs-ng": ["ngqjs"], neon: ["neontest"], fuzz: [], startup: ["lua", "sqlite3", "jq", "qjs", "ngqjs"], alpine: [], "alpine-jq": [] };
 
 export function runGroup(name: string): GroupResult {
   const g = new Group(name); const c0 = process.threadCpuUsage();

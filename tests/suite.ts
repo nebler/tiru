@@ -12,7 +12,9 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { outDir, programsBin, root } from "./cases.ts";
+import { alpineRoot, outDir, programsBin, root } from "./cases.ts";
+import { ModuleCache } from "../host/node.ts";
+import { elfFiles } from "../programs/alpine.ts";
 import { groupNames, groupPrograms, runGroup, type GroupResult } from "./groups.ts";
 
 if (!isMainThread) {
@@ -35,6 +37,29 @@ function translate(name: string, tiru: string): Promise<{ name: string; ok: bool
       res({ name, ok: true, ms, stats: JSON.parse(out) });
     });
   });
+}
+
+/** translate every ELF file of the Alpine root into the module cache (in parallel), so guests find them there */
+async function pretranslateAlpine(tiru: string) {
+  const cache = new ModuleCache(undefined, tiru);
+  const pruned = cache.prune();
+  const files = elfFiles(alpineRoot);
+  const rows: string[] = []; let totalMs = 0, totalIn = 0, totalOut = 0;
+  const t0 = performance.now();
+  const one = (f: string) => new Promise<void>((res, rej) => {
+    const e = cache.entry(fs.readFileSync(f), f);
+    const show = (s: Record<string, number>, ms: number | null) => { totalIn += s.text_bytes; totalOut += s.wasm_bytes; if (ms !== null) totalMs += ms; rows.push(`  ${path.relative(alpineRoot, f).padEnd(40)} ${ms === null ? " cached" : `${ms.toFixed(0).padStart(4)} ms`}  ${String(s.reachable_insns).padStart(7)} insns  ${String(s.funcs).padStart(5)} funcs  ${(s.text_bytes / 1e6).toFixed(2)} MB text -> ${(s.wasm_bytes / 1e6).toFixed(2).padStart(5)} MB wasm  unsupported ${s.reachable_unsupported}`); };
+    if (fs.existsSync(e.wasm) && fs.existsSync(e.json)) { show(JSON.parse(fs.readFileSync(e.json, "utf8")), null); return res(); }
+    const c = cache.command(f, e); const ts = performance.now();
+    const p = spawn(tiru, c.argv, { stdio: ["ignore", "pipe", "pipe"] }); let out = "", err = "";
+    p.stdout.on("data", (d) => (out += d)); p.stderr.on("data", (d) => (err += d));
+    p.on("close", (code) => { if (code !== 0) return rej(new Error(`tiru ${f}: ${err}`)); show(c.finish(out), performance.now() - ts); res(); });
+  });
+  const queue = [...files]; const workers = Array.from({ length: 6 }, async () => { while (queue.length) await one(queue.shift()!); });
+  await Promise.all(workers);
+  console.log(`\nAlpine root: ${files.length} ELF files (PIC mode, module cache ${path.relative(root, cache.dir)}${pruned ? `, ${pruned} stale files removed` : ""})`);
+  for (const r of rows.sort()) console.log(r);
+  console.log(`  total ${(totalIn / 1e6).toFixed(1)} MB text -> ${(totalOut / 1e6).toFixed(1)} MB wasm, ${(totalMs / 1000).toFixed(1)} s translation CPU (wall ${((performance.now() - t0) / 1000).toFixed(1)} s)`);
 }
 
 async function main() {
@@ -61,6 +86,8 @@ async function main() {
     const s = t.stats!;
     console.log(`  ${t.name.padEnd(9)} ${t.ms.toFixed(0).padStart(5)} ms  ${String(s.reachable_insns).padStart(7)} insns  ${String(s.funcs).padStart(5)} funcs  ${(s.wasm_bytes / 1e6).toFixed(2).padStart(5)} MB  unsupported ${s.reachable_unsupported}  irreducible ${s.irreducible_funcs} (dispatch ${s.dispatch_funcs})`);
   }
+
+  if (only.some((g) => g.startsWith("alpine")) && fs.existsSync(alpineRoot)) await pretranslateAlpine(tiru);
 
   console.log(`\nrunning ${only.length} groups${args.includes("--serial") ? " serially" : " in parallel"}`);
   const results: GroupResult[] = [];
