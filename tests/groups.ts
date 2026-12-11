@@ -7,6 +7,7 @@ import zlib from "node:zlib";
 import { LinuxHost } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
 import { loadProgram, runNode, type Program } from "../host/node.ts";
+import { runFuzzGroup } from "./fuzz/group.ts";
 import { DEFAULT_ENV, T, jqDiffCases, jqTestFiles, outDir, programsBin, quickjsCases, workDir, type Run } from "./cases.ts";
 
 export interface Failure { name: string; msg: string }
@@ -125,6 +126,9 @@ const groups: Record<string, (g: Group) => void> = {
     // one check per (instruction, input) line; the first 510 are the round 6 recording
     for (let i = 0; i < want.length - 1; i++) g.check(want[i].split(" #")[0].trim() + ` #${i % 6}`, got[i] === want[i] ? null : `got ${got[i]}\n  want ${want[i]}`);
   },
+
+  // fixed-seed instruction-sequence cases and random C programs (crates/tiru-fuzz, tests/fuzz/group.ts)
+  fuzz(g) { for (const c of runFuzzGroup(g.r.notes)) g.check(c.name, c.err); },
 };
 
 function quickjs(g: Group, dir: "bellard" | "ng") {
@@ -141,7 +145,7 @@ function quickjs(g: Group, dir: "bellard" | "ng") {
 
 export const groupNames = Object.keys(groups);
 /** which translated programs a group needs */
-export const groupPrograms: Record<string, string[]> = { lua: ["lua"], sqlite: ["sqlite3"], "browser-host": ["lua", "sqlite3"], "jq-upstream": ["jq"], "jq-diff": ["jq"], "quickjs-bellard": ["qjs"], "quickjs-ng": ["ngqjs"], neon: ["neontest"] };
+export const groupPrograms: Record<string, string[]> = { lua: ["lua"], sqlite: ["sqlite3"], "browser-host": ["lua", "sqlite3"], "jq-upstream": ["jq"], "jq-diff": ["jq"], "quickjs-bellard": ["qjs"], "quickjs-ng": ["ngqjs"], neon: ["neontest"], fuzz: [] };
 
 export function runGroup(name: string): GroupResult {
   const g = new Group(name); const c0 = process.threadCpuUsage();

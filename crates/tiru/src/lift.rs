@@ -683,8 +683,8 @@ fn dpreg(e: &mut Em, i: u32) -> Result<(), String> {
         4 => {
             let op = (i >> 30) & 1; let op2 = (i >> 10) & 3; let c = (i >> 12) & 15;
             if (i >> 29) & 1 == 1 || op2 > 1 { return bad() }
-            if rn == 31 && rm == 31 && (op2 == 1) != (op == 1) {
-                // cset / csetm
+            if rn == 31 && rm == 31 && (op2 == 1) != (op == 1) && c < 14 {
+                // cset / csetm (AL and NV always select rn: the result is 0, handled by the general path)
                 if op == 1 { e.kc(sf, 0) }
                 e.cond(c ^ 1); if sf { e.op(0xAD) }
                 if op == 1 { e.ar(sf, 0x6B) }
@@ -758,11 +758,11 @@ fn fpsimd(e: &mut Em, i: u32) -> Result<(), String> {
         let o1 = (i >> 21) & 1; let o0 = (i >> 15) & 1;
         // n*m + a with variations, via relaxed fused multiply-add on lane 0
         let sp = |e: &mut Em, r: usize, neg: bool| { e.fp(dbl, r); if neg { e.fop(dbl, 0x8C) } e.simd(if dbl { 0x14 } else { 0x13 }) };
-        sp(e, rn, false); sp(e, rm, false); sp(e, ra, o1 == 1 && o0 == 1);
-        // o1=0,o0=0: a+n*m (madd) ; o0=1: a-n*m (nmadd) ; o1=1,o0=0: -(a+n*m) ; o1=1,o0=1: n*m-a
+        // fmadd a+n*m ; fmsub a-n*m (relaxed nmadd) ; fnmadd (-a)+(-n)*m ; fnmsub (-a)+n*m. The operands are negated, not
+        // the result, as in the architecture: a default NaN (inf*0) stays positive and the sign of an exact zero sum is right
+        sp(e, rn, o1 == 1 && o0 == 0); sp(e, rm, false); sp(e, ra, o1 == 1);
         let relaxed = match (o1, o0) { (0, 1) => if dbl { 0x108 } else { 0x106 }, _ => if dbl { 0x107 } else { 0x105 } };
         e.simd(relaxed); e.simd(if dbl { 0x21 } else { 0x1F }); e.op(0);
-        if o1 == 1 && o0 == 0 { e.fop(dbl, 0x8C) }
         e.setfp(dbl, rd); return Ok(());
     }
     if i & 0x5F20_0000 == 0x1E00_0000 {
@@ -856,8 +856,14 @@ fn fpsimd(e: &mut Em, i: u32) -> Result<(), String> {
                     6 | 7 => {
                         let t = if dbl { F64 } else { F32 }; let ta = e.tmp(t); let tb = e.tmp(t);
                         e.fp(dbl, rn); e.lset(ta); e.fp(dbl, rm); e.lset(tb);
-                        e.lget(ta); e.lget(tb); e.fop(dbl, if opcode == 6 { 0x97 } else { 0x96 }); e.lget(ta); e.lget(tb); e.lget(tb); e.op(if dbl { 0x61 } else { 0x5B }); e.op(0x1B);
-                        e.lget(tb); e.lget(ta); e.lget(ta); e.op(if dbl { 0x61 } else { 0x5B }); e.op(0x1B);
+                        // fmaxnm/fminnm: a quiet NaN facing a number is replaced by that number; otherwise (numbers,
+                        // two NaNs, or a signalling NaN) the result is fmax/fmin's, which propagates the NaN quieted
+                        let qnan = |e: &mut Em, l: u32| { e.lget(l); if dbl { e.op(0xBD); e.i64c(0x7FF8_0000_0000_0000); e.op(0x83); e.i64c(0x7FF8_0000_0000_0000); e.op(0x51) } else { e.op(0xBC); e.i32c(0x7FC0_0000); e.op(0x71); e.i32c(0x7FC0_0000); e.op(0x46) } };
+                        let eq = if dbl { 0x61 } else { 0x5B };
+                        let (na, nb) = (e.tmp(t), e.tmp(t));
+                        e.lget(tb); e.lget(ta); qnan(e, ta); e.lget(tb); e.lget(tb); e.op(eq); e.op(0x71); e.op(0x1B); e.lset(na);
+                        e.lget(ta); e.lget(tb); qnan(e, tb); e.lget(ta); e.lget(ta); e.op(eq); e.op(0x71); e.op(0x1B); e.lset(nb);
+                        e.lget(na); e.lget(nb); e.fop(dbl, if opcode == 6 { 0x97 } else { 0x96 });
                     }
                     _ => return bad(),
                 }
@@ -1042,8 +1048,15 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
             (1, 16) => e.simd(sh(0x71, size).unwrap()), // sub
             (1, 17) => { e.simd([0x23, 0x2D, 0x37, 0xD6][size as usize]) } // cmeq
             (0, 17) => { e.simd(0x4E); e.i64c(0); e.simd(0x12); e.simd([0x24, 0x2E, 0x38, 0xD7][size as usize]) } // round 6: cmtst
-            (1, 6) => { if size == 3 { return bad() } e.simd([0x28, 0x32, 0x3C][size as usize]) } // cmhi
-            (1, 7) => { if size == 3 { return bad() } e.simd([0x2C, 0x36, 0x40][size as usize]) } // cmhs
+            (1, 6) | (1, 7) if size == 3 => {
+                // cmhi / cmhs .2d: Wasm has no unsigned i64x2 compare; flip both sign bits and compare signed
+                let tb = e.tmp(V128); e.lset(tb);
+                e.i64c(i64::MIN); e.simd(0x12); e.simd(0x51);
+                e.lget(tb); e.i64c(i64::MIN); e.simd(0x12); e.simd(0x51);
+                e.simd(if opcode == 6 { 0xD9 } else { 0xDB });
+            }
+            (1, 6) => { e.simd([0x28, 0x32, 0x3C][size as usize]) } // cmhi
+            (1, 7) => { e.simd([0x2C, 0x36, 0x40][size as usize]) } // cmhs
             (0, 6) => { e.simd([0x27, 0x31, 0x3B, 0xD9][size as usize]) } // cmgt
             (0, 7) => { e.simd([0x2B, 0x35, 0x3F, 0xDB][size as usize]) } // cmge
             (0, 19) => { if size == 0 || size == 3 { return bad() } e.simd(if size == 1 { 0x95 } else { 0xB5 }) } // mul

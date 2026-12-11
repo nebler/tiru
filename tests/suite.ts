@@ -1,6 +1,6 @@
 // The differential suite: one command, one build.
 //
-//   node tests/suite.ts [--only lua,sqlite,jq-upstream,jq-diff,quickjs-bellard,quickjs-ng,neon] [--serial] [--no-build]
+//   node tests/suite.ts [--only lua,sqlite,jq-upstream,jq-diff,quickjs-bellard,quickjs-ng,neon,fuzz] [--serial] [--no-build]
 //
 // 1. builds tiru (cargo build --release),
 // 2. translates every program in programs/bin (see programs/fetch.ts) into out/,
@@ -43,7 +43,7 @@ async function main() {
 
   if (!args.includes("--no-build")) {
     console.log("building tiru (cargo build --release)");
-    const b = spawnSync("cargo", ["build", "--release", "-q", "-p", "tiru"], { cwd: root, stdio: "inherit" });
+    const b = spawnSync("cargo", ["build", "--release", "-q", "-p", "tiru", "-p", "tiru-fuzz"], { cwd: root, stdio: "inherit" });
     if (b.status !== 0) process.exit(1);
   }
   const tiru = path.join(root, "target", "release", "tiru");

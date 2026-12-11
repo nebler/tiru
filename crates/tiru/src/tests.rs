@@ -102,6 +102,8 @@ const SUPPORTED: &[(u32, &str)] = &[
         (0x4ea1a402, "smaxp v2.4s, v0.4s, v1.4s"),
         (0x0e21ac02, "sminp v2.8b, v0.8b, v1.8b"),
         (0x4ee1bc02, "addp v2.2d, v0.2d, v1.2d"),
+        (0x6ee13402, "cmhi v2.2d, v0.2d, v1.2d"),
+        (0x6ee13c04, "cmhs v4.2d, v0.2d, v1.2d"),
         (0x4ea1bc02, "addp v2.4s, v0.4s, v1.4s"),
         (0x0e21bc02, "addp v2.8b, v0.8b, v1.8b"),
         (0x2e61a402, "umaxp v2.4h, v0.4h, v1.4h"),
