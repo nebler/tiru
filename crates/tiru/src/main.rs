@@ -307,7 +307,10 @@ fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64,
     let mut slots: HashMap<u64, Sym> = HashMap::new();
     let memo: std::cell::RefCell<[Option<Option<u64>>; 32]> = std::cell::RefCell::new([None; 32]);
     let ncd = |p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>| -> Option<u64> { let mut m = memo.borrow_mut(); if m[reg].is_none() { m[reg] = Some(nearest_const_def(p, from, reg, calls, preds)) } m[reg].unwrap() };
-    let mut bound: Option<u64> = None; let mut last_cmp: Option<(usize, u64)> = None;
+    // the bound is `certain` when the table load indexes with the register the compare tested (`bound_reg`) and that
+    // register was not redefined in between; otherwise it is only a hint (see read_table)
+    // (bound_reg is a mask: copies of the compared register count)
+    let mut bound: Option<u64> = None; let mut bound_reg: Option<u32> = None; let mut certain = false; let mut last_cmp: Option<(usize, u64, usize)> = None;
     // a window that starts at a join point reached only by one conditional branch (`cmp wN, #imm; b.ls table_code`)
     // takes its bound from that compare
     if let Some(ps) = preds.get(&(p.lo + 4 * s as u64)) {
@@ -318,6 +321,7 @@ fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64,
                 if let Some(ck) = (bk.saturating_sub(4)..bk).rev().find(|&j| p.infos[j].word & 0x7F80_001F == 0x7100_001F) {
                     let imm = ((p.infos[ck].word >> 10) & 0xFFF) as u64;
                     match bw & 15 { 9 => bound = Some(imm + 1), 3 => bound = Some(imm), _ => {} }
+                    bound_reg = Some(1 << ((p.infos[ck].word >> 5) & 31));
                 }
             }
         }
@@ -326,8 +330,14 @@ fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64,
         let inf = &p.infos[k]; let w = inf.word; let a = p.lo + 4 * k as u64;
         for r in 0..31 { if (inf.defs >> r) & 1 == 1 { origin[r] = None } }
         let rd = (w & 31) as usize; let rn = ((w >> 5) & 31) as usize; let rm = ((w >> 16) & 31) as usize;
-        if w & 0x7F80_001F == 0x7100_001F { last_cmp = Some((k, ((w >> 10) & 0xFFF) as u64)); continue }
-        if w & 0xFF00_0010 == 0x5400_0000 { if let Some((ck, imm)) = last_cmp { if k - ck <= 4 { match w & 15 { 8 => bound = Some(imm + 1), 2 => bound = Some(imm), _ => {} } } } continue }
+        if let Some(m) = bound_reg {
+            // `mov wd, ws` / `mov xd, xs` of a compared register adds a copy; any other definition removes the register
+            let cp = (w & 0x7FE0_FFE0 == 0x2A00_03E0) && (m >> ((w >> 16) & 31)) & 1 == 1;
+            let m = if cp { m | (1 << (w & 31)) } else { m & !(inf.defs as u32) };
+            bound_reg = if m == 0 { None } else { Some(m) };
+        }
+        if w & 0x7F80_001F == 0x7100_001F { last_cmp = Some((k, ((w >> 10) & 0xFFF) as u64, rn)); continue }
+        if w & 0xFF00_0010 == 0x5400_0000 { if let Some((ck, imm, cr)) = last_cmp { if k - ck <= 4 { match w & 15 { 8 => { bound = Some(imm + 1); bound_reg = Some(1 << cr) } 2 => { bound = Some(imm); bound_reg = Some(1 << cr) } _ => {} } } } continue }
         if let Some((r, v)) = inf.konst { st[r as usize] = Sym::Const(v, a); continue }
         if w & 0xFFC0_0000 == 0x9100_0000 && rd != 31 {
             let imm = ((w >> 10) & 0xFFF) as u64;
@@ -358,6 +368,9 @@ fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64,
             let size = w >> 30; let opc = (w >> 22) & 3; let sbit = (w >> 12) & 1;
             let scaled_ok = (sbit == 1) || size == 0;
             let (base, hoisted) = match st[rn] { Sym::Const(c, ai) => (Some(c), ai == 0), _ => (ncd(p, p.lo + 4 * s as u64, rn, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1)), true) };
+            // the first table load decides (later redefinitions of the compared register do not matter)
+            if let Some(m) = bound_reg { certain = (m >> rm) & 1 == 1 }
+            bound_reg = None;
             st[rd] = match base { Some(c) if scaled_ok && (opc == 1 || opc == 2) => Sym::Load { tbl: c, esize: 1 << size, signed: opc == 2, hoisted }, _ => Sym::Unk };
             continue;
         }
@@ -376,8 +389,13 @@ fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64,
         if matches!(inf.ctl, Ctl::Call(_) | Ctl::CallReg(_)) { dm |= 0x4007_FFFF }
         for r in 0..31 { if (dm >> r) & 1 == 1 { st[r] = Sym::Unk; origin[r] = None } }
     }
-    (st, bound, origin)
+    (st, bound.map(|b| if certain { b } else { b | UNCERTAIN }), origin)
 }
+
+/// flag on a table bound that comes from a compare of another register (a two-level dispatch `ldrb w0, [map, w1];
+/// ldr x1, [labels, x0, lsl #3]`, or an unrelated compare): read_table then reads up to the larger of the bound and the
+/// next known table, and stops at an invalid entry instead of failing
+const UNCERTAIN: u64 = 1 << 63;
 
 fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>, labelsets: bool) {
     let n = p.infos.len();
@@ -420,34 +438,69 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>, labelsets: bool) {
     let mut starts: BTreeSet<u64> = BTreeSet::new();
     for (_, s, _) in &found { match s { Sym::Load { tbl, .. } | Sym::Target { tbl, .. } => { starts.insert(*tbl); } _ => {} } }
     for (a, s, bound) in found {
-        let (tbl, esize, signed, absolute, anchor, shift, hoisted, anchor_insn) = match s {
-            Sym::Load { hoisted: true, esize: 8, .. } | Sym::Slot { hoisted: true, .. } if labelsets => { p.unresolved_tablelike.push(a); continue }
-            Sym::Load { tbl, esize: 8, hoisted, .. } => (tbl, 8u8, false, true, 0u64, 0u8, hoisted, 0u64),
-            Sym::Slot { addr, hoisted } => (addr, 8u8, false, true, 0u64, 0u8, hoisted, 0u64),
-            Sym::Target { anchor, tbl, esize, signed, shift, hoisted, anchor_insn } => (tbl, esize, signed, false, anchor, shift, hoisted, anchor_insn),
-            _ => continue,
-        };
-        let next_tbl = starts.range(tbl + 1..).next().copied().unwrap_or(u64::MAX);
-        let bound = if matches!(s, Sym::Slot { .. }) { Some(1) } else { bound };
-        let mut targets = Vec::new(); let mut k = 0u64; let mut okay = true;
-        loop {
-            if let Some(b) = bound { if k >= b { break } } else if k >= 1024 || tbl + k * esize as u64 >= next_tbl { break }
-            let ea = tbl + k * esize as u64;
-            let raw = match esize { 1 => p.elf.u8at(ea), 2 => p.elf.u16at(ea), 4 => p.elf.u32at(ea), _ => p.elf.relmap.get(&ea).copied().or(p.elf.u64at(ea)) };
-            let Some(raw) = raw else { if bound.is_some() { okay = false } break };
-            let v = if signed { match esize { 1 => raw as i8 as i64, 2 => raw as i16 as i64, 4 => raw as i32 as i64, _ => raw as i64 } } else { raw as i64 };
-            let t = if absolute { raw } else { (anchor as i64).wrapping_add(v << shift) as u64 };
-            if !p.intext(t) || !p.info(t).ok { if bound.is_some() { okay = false } break }
-            targets.push(t); k += 1;
-        }
-        if !okay || targets.is_empty() { failed.insert(a); p.unresolved_tablelike.push(a); continue }
+        if matches!(s, Sym::Load { hoisted: true, esize: 8, .. } | Sym::Slot { hoisted: true, .. }) && labelsets { p.unresolved_tablelike.push(a); continue }
+        let Some(r) = read_table(p, s, bound, &starts) else { if matches!(s, Sym::Load { esize: 8, .. } | Sym::Slot { .. } | Sym::Target { .. }) { failed.insert(a); p.unresolved_tablelike.push(a) } continue };
         // several entries for one site (a reloaded spill slot written from several tables): the union of their targets
         match p.tables.get_mut(&a) {
-            Some(t) => { for x in targets { if !t.targets.contains(&x) { t.targets.push(x) } } }
-            None => { p.tables.insert(a, Table { labelset: false, targets, tbl, esize, absolute, bounded: bound.is_some(), hoisted, anchor_insn }); }
+            Some(t) => { for x in r.targets { if !t.targets.contains(&x) { t.targets.push(x) } } }
+            None => { p.tables.insert(a, r); }
         }
     }
     for a in failed { p.tables.remove(&a); }
+    if labelsets {
+        // an unresolved br in a function that computes switch targets elsewhere (kept in a register or a spill slot
+        // across a long stretch of code) may go to any of them: it gets the union of the switch tables computed in its
+        // function (the label-set fallback in main adds the address-taken labels). A real tail call through such a br
+        // still leaves through the indirect-jump fallback.
+        let mut per_fn: HashMap<(u64, u64), Vec<u64>> = HashMap::new();
+        for idx in 0..n {
+            let a = p.lo + 4 * idx as u64;
+            if !matches!(p.infos[idx].ctl, Ctl::JumpReg(_)) || !p.infos[idx].ok || p.tables.contains_key(&a) { continue }
+            let Some(f) = p.elf.fde_of(a) else { continue };
+            if !per_fn.contains_key(&f) { let t = switch_targets_in(p, f, calls, &preds, &starts); per_fn.insert(f, t); }
+            let targets = per_fn[&f].clone();
+            if !targets.is_empty() { p.tables.insert(a, Table { labelset: true, targets, tbl: 0, esize: 4, absolute: false, bounded: false, hoisted: true, anchor_insn: 0 }); }
+        }
+    }
+}
+
+/// the targets of a jump table described by a symbolic value (None if it is not a table or does not read as one)
+fn read_table(p: &Prog, s: Sym, bound: Option<u64>, starts: &BTreeSet<u64>) -> Option<Table> {
+    let (tbl, esize, signed, absolute, anchor, shift, hoisted, anchor_insn) = match s {
+        Sym::Load { tbl, esize: 8, hoisted, .. } => (tbl, 8u8, false, true, 0u64, 0u8, hoisted, 0u64),
+        Sym::Slot { addr, hoisted } => (addr, 8u8, false, true, 0u64, 0u8, hoisted, 0u64),
+        Sym::Target { anchor, tbl, esize, signed, shift, hoisted, anchor_insn } => (tbl, esize, signed, false, anchor, shift, hoisted, anchor_insn),
+        _ => return None,
+    };
+    let next_tbl = starts.range(tbl + 1..).next().copied().unwrap_or(u64::MAX);
+    let bound = if matches!(s, Sym::Slot { .. }) { Some(1) } else { bound };
+    let (bound, limit) = match bound { Some(b) if b & UNCERTAIN != 0 => (None, (b & !UNCERTAIN).max(next_tbl.saturating_sub(tbl) / esize as u64).min(1024)), b => (b, ((next_tbl.saturating_sub(tbl)) / esize as u64).min(1024)) };
+    let mut targets = Vec::new(); let mut k = 0u64;
+    loop {
+        if let Some(b) = bound { if k >= b { break } } else if k >= limit { break }
+        let ea = tbl + k * esize as u64;
+        let raw = match esize { 1 => p.elf.u8at(ea), 2 => p.elf.u16at(ea), 4 => p.elf.u32at(ea), _ => p.elf.relmap.get(&ea).copied().or(p.elf.u64at(ea)) };
+        let Some(raw) = raw else { if bound.is_some() { return None } break };
+        let v = if signed { match esize { 1 => raw as i8 as i64, 2 => raw as i16 as i64, 4 => raw as i32 as i64, _ => raw as i64 } } else { raw as i64 };
+        let t = if absolute { raw } else { (anchor as i64).wrapping_add(v << shift) as u64 };
+        if !p.intext(t) || !p.info(t).ok { if bound.is_some() { return None } break }
+        targets.push(t); k += 1;
+    }
+    if targets.is_empty() { return None }
+    Some(Table { labelset: false, targets, tbl, esize, absolute, bounded: bound.is_some(), hoisted, anchor_insn })
+}
+
+/// every relative switch-table target computed (adr + table load + add) inside the function range `f`
+fn switch_targets_in(p: &Prog, f: (u64, u64), calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>, starts: &BTreeSet<u64>) -> Vec<u64> {
+    let (k0, k1) = (((f.0.max(p.lo) - p.lo) / 4) as usize, ((f.1.min(p.hi) - p.lo) / 4) as usize);
+    let mut out: Vec<u64> = Vec::new();
+    for k in k0..k1.min(p.infos.len()) {
+        let w = p.infos[k].word; let rd = (w & 31) as usize;
+        if !p.infos[k].ok || rd == 31 || !(w & 0xFF20_0000 == 0x8B00_0000 || w & 0xFFE0_0000 == 0x8B20_0000) { continue }
+        let (st, b, _) = window_state(p, k + 1, calls, preds, 40);
+        if let s @ Sym::Target { .. } = st[rd] { if let Some(t) = read_table(p, s, b, starts) { for x in t.targets { if !out.contains(&x) { out.push(x) } } } }
+    }
+    out
 }
 
 // ------------------------------------------------------------------ functions and CFG
@@ -1227,12 +1280,15 @@ fn main() {
         let taken: BTreeSet<u64> = data_taken.iter().map(|x| x.1).collect();
         for k in 3..p.infos.len() {
             let a = lo + 4 * k as u64;
-            if !matches!(p.infos[k].ctl, Ctl::JumpReg(_)) || !p.infos[k].ok || p.tables.contains_key(&a) { continue }
+            if !matches!(p.infos[k].ctl, Ctl::JumpReg(_)) || !p.infos[k].ok || p.tables.get(&a).is_some_and(|t| !t.labelset) { continue }
             let Some((fs, fe)) = p.elf.fde_of(a) else { continue };
             let targets: Vec<u64> = taken.range(fs + 4..fe).copied().filter(|t| !fde_starts.contains(t) && !calls.contains(t)).collect();
-            if targets.is_empty() { continue }
-            label_targets.extend(targets.iter().copied()); n_labelset += 1;
-            p.tables.insert(a, Table { labelset: true, targets, tbl: 0, esize: 8, absolute: false, bounded: false, hoisted: false, anchor_insn: 0 });
+            label_targets.extend(targets.iter().copied());
+            match p.tables.get_mut(&a) {
+                Some(t) => { for x in targets { if !t.targets.contains(&x) { t.targets.push(x) } } n_labelset += 1 }
+                None if !targets.is_empty() => { n_labelset += 1; p.tables.insert(a, Table { labelset: true, targets, tbl: 0, esize: 8, absolute: false, bounded: false, hoisted: false, anchor_insn: 0 }); }
+                None => {}
+            }
         }
     }
     // address-taken candidates
