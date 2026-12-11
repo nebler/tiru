@@ -305,7 +305,7 @@ fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64,
     // before the br (`str x11, [sp, #8]; ... ldp x8, x26, [sp]; br x26`)
     let mut slots: HashMap<u64, Sym> = HashMap::new();
     let memo: std::cell::RefCell<[Option<Option<u64>>; 32]> = std::cell::RefCell::new([None; 32]);
-    let ncd = |p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>| -> Option<u64> { let mut m = memo.borrow_mut(); if m[reg].is_none() { m[reg] = Some(nearest_const_def(p, from, reg, calls, &preds)) } m[reg].unwrap() };
+    let ncd = |p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>| -> Option<u64> { let mut m = memo.borrow_mut(); if m[reg].is_none() { m[reg] = Some(nearest_const_def(p, from, reg, calls, preds)) } m[reg].unwrap() };
     let mut bound: Option<u64> = None; let mut last_cmp: Option<(usize, u64)> = None;
     // a window that starts at a join point reached only by one conditional branch (`cmp wN, #imm; b.ls table_code`)
     // takes its bound from that compare
