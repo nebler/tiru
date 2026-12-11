@@ -307,6 +307,16 @@
    "code": 40,
    "out": "0 f2a98082aa4d2c28\n1 09276eb3bd0579a3\n2 51a1cb6ba0881a5d\n3 a0d986c9a08eb01e\n4 75f40122d067f4ff\n5 000000000000db15\ng 52ad84dc2ea110a8\n"
   },
+  "seed-b415643436aad023": {
+   "seed": "0xb415643436aad023",
+   "code": 26,
+   "out": "0 ec1e36c01b4fec96\n1 0c00000000000005\n2 ca0465e9f81fa11c\n3 3477f0f26274ccd9\n4 9ad7b945f56955c4\n5 9b308e09e44dbfd4\n6 000000000c50bfb7\n7 7d3ec3d40a41e7ae\n8 07cdfaeaa7074b3c\n9 4eea01a112b52c8f\ng f1a172e4896f769a\n"
+  },
+  "seed-33f09d6cbd8ef120": {
+   "seed": "0x33f09d6cbd8ef120",
+   "code": 10,
+   "out": "0 5050b4989ecc80cb\n1 1582c0bd5475c8bb\n2 7c2b38c02152d44f\n3 7957ed5ad225dd9a\ng e9dbe4524042148a\n"
+  },
   "cfg0": {
    "seed": "0x1",
    "code": 15,
