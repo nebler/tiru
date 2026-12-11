@@ -457,8 +457,7 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>, labelsets: bool) {
             let a = p.lo + 4 * idx as u64;
             if !matches!(p.infos[idx].ctl, Ctl::JumpReg(_)) || !p.infos[idx].ok || p.tables.contains_key(&a) { continue }
             let Some(f) = p.elf.fde_of(a) else { continue };
-            if !per_fn.contains_key(&f) { let t = switch_targets_in(p, f, calls, &preds, &starts); per_fn.insert(f, t); }
-            let targets = per_fn[&f].clone();
+            let targets = per_fn.entry(f).or_insert_with(|| switch_targets_in(p, f, calls, &preds, &starts)).clone();
             if !targets.is_empty() { p.tables.insert(a, Table { labelset: true, targets, tbl: 0, esize: 4, absolute: false, bounded: false, hoisted: true, anchor_insn: 0 }); }
         }
     }
