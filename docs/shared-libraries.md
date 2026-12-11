@@ -1,11 +1,12 @@
 # Shared libraries: running unmodified dynamically linked Alpine packages
 
-Status (branch `shlib`): stock Alpine 3.22 aarch64 packages run through tiru with output byte-identical to the
+Status (merged into main): stock Alpine 3.22 aarch64 packages run through tiru with output byte-identical to the
 same files running natively on arm64 Linux. That covers jq 1.8.2 (`libjq`, `libonig`), the sqlite3 3.49.2 shell
 (`libsqlite3`, `libreadline`, `libncursesw`), Lua 5.4.7 (`liblua`), CPython 3.12.16 (`libpython`, extension
 modules loaded with `dlopen`, OpenSSL's `libcrypto`, `libmpdec`), and C++ through `libstdc++`/`libgcc_s` with
 exceptions. In every case the dynamic linker is musl's own `ld-musl-aarch64.so.1`, translated like any other file.
-`node tests/suite.ts` runs 2592 checks; 942 of them are new and run dynamically linked programs (see "What works").
+`node tests/suite.ts` runs 2922 checks; 918 of them (groups `alpine` and `alpine-jq`) run dynamically linked
+programs (see "What works").
 
 Prior art: elfconv, the only other ahead-of-time ELF to Wasm translator, supports static binaries only
 ("No support for Linux shared objects"). As far as I know this is the first AOT translator that runs real shared

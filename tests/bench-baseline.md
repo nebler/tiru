@@ -1,52 +1,49 @@
-# Baseline performance
+# Performance baseline (merged main)
 
-Recorded by `node tests/bench.ts -n 3`. 2026-12-11T00:01Z, Apple M4 Pro, Node v24.22.0, min of 3 runs, 1-min load average 6.8–12.7.
-"warm" runs the same compiled module three times in one process and takes the best CPU of runs 2–3 (TurboFan tier-up done); it excludes compile. "tiru" is the whole process with V8's default flags, compile included.
+Recorded 2026-12-11T08:19–08:26Z on the merged tree (fuzz + startup + shlib + showcase), Apple M4 Pro, Node
+v24.22.0. **CPU time** (user+sys) of whole processes, **minimum of 3 runs**. The Mac was shared and loaded (1-min load
+average 3.5–7.9, other agents running), so absolute milliseconds move by tens of percent between runs, native ones
+included; compare ratios within a row. Static rows: `node tests/bench.ts -n 3`; dynamic rows: `node tests/bench-alpine.ts`.
 
-| program | benchmark | native CPU ms | tiru CPU ms (V8 default, whole process) | tiru warm CPU ms (steady state) | tiru ÷ native | warm ÷ native |
-|---|---|---|---|---|---|---|
-| lua | bench.lua (5 rows x 3 reps) | 1470 (macOS) | 6590 | 6126 | 4.48× | 4.17× |
-| sqlite3 | compute.sql (Mandelbrot CTE + 200k printf) | 350 (macOS) | 2180 | 1327 | 6.23× | 3.79× |
-| jq | reduce range(2000000) (bytecode VM) | 528 (Linux VM) | 3210 | 3064 | 6.08× | 5.80× |
-| qjs | bench.js, 10 benchmarks x 1 | 580 (macOS) | 2940 | 2065 | 5.07× | 3.56× |
-| ngqjs | bench.js, 10 benchmarks x 1 | 600 (macOS) | 3100 | 2166 | 5.17× | 3.61× |
+- **whole** = `node host/node.ts …` with V8's default flags: what a user gets, Wasm compile and tier-up included.
+- **warm** = the same compiled module run 3 times in one process, best CPU of runs 2–3 (TurboFan done, compile excluded).
+- **native** = the same source built for macOS (lua, sqlite3, qjs, ngqjs), or the same ELF in Docker's arm64 Linux VM
+  (jq, and every dynamic row).
+- **dynamic** = stock Alpine 3.22 packages (gcc -O2, musl `ld.so` + shared libraries, each ELF its own PIC module).
+  Different compiler and version than the static build, so compare each row with its own native run.
 
-## Startup work (branch `startup`): before and after
+| program | build | benchmark | native CPU ms | tiru whole CPU ms | tiru warm CPU ms | whole ÷ native | warm ÷ native |
+|---|---|---|---|---|---|---|---|
+| lua | static | bench.lua (5 rows x 3 reps) | 1370 (macOS) | 6430 | 6032 | 4.69× | 4.40× |
+| sqlite3 | static | compute.sql (Mandelbrot CTE + 200k printf) | 330 (macOS) | 1770 | 1301 | 5.36× | 3.94× |
+| jq | static (release binary, glibc) | reduce range(2000000) | 505 (Linux VM) | 3160 | 1857 | 6.26× | 3.68× |
+| qjs | static | bench.js, 10 benchmarks x 1 | 310 (macOS) | 1790 | 1326 | 5.77× | 4.28× |
+| ngqjs | static | bench.js, 10 benchmarks x 1 | 390 (macOS) | 3160 | 2310 | 8.10× | 5.92× |
+| lua | dynamic (liblua) | bench.lua | 2030 (Linux VM) | 8370 | 8040 | 4.12× | 3.96× |
+| sqlite3 | dynamic (libsqlite3) | compute.sql | 570 (Linux VM) | 2680 | 2060 | 4.70× | 3.61× |
+| jq | dynamic (libjq, oniguruma) | reduce range(2000000) | 760 (Linux VM) | 6310 | 5951 | 8.30× | 7.83× |
+| python3 | dynamic (libpython, dlopen'ed extensions) | py1.py (stdlib) | 30 (Linux VM) | 1120 | 315 | 37× | 10.5× |
+| jq | static / dynamic | startup: `jq -n 1` | <10 | 250 / 300 | 28 / 46 | – | – |
 
-Same host, same machine, measured back to back: modules from the translator before the branch (`d3e6ad9`) and
-after it. The Mac was loaded (1-min load average 7–13, other agents compiling), so absolute numbers are higher
-than in the previous recording (2026-12-10T22:56Z: lua 10880 / 5743, sqlite3 1640 / 890, jq 4420 / 2035, qjs
-2010 / 1391, ngqjs 2040 / 1452); compare within a row. Native times move with the load too (jq's Docker VM most).
+Noise check: a second run of qjs and ngqjs right after gave native 520 / 600 ms, whole 2990 / 3150, warm 2216 / 2311,
+i.e. 5.75× / 5.25× whole and 4.26× / 3.85× warm. The ngqjs ratio in the table is inflated by a fast native run.
 
-| program | whole process before | whole process after | warm before | warm after | whole ÷ warm before | whole ÷ warm after |
-|---|---|---|---|---|---|---|
-| lua | 12430 | 6590 | 6645 | 6126 | 1.87 | 1.08 |
-| sqlite3 | 3030 | 2180 | 1456 | 1327 | 2.08 | 1.64 |
-| jq | 8640 | 3210 | 3318 | 3064 | 2.60 | 1.05 |
-| qjs | 3380 | 2940 | 2321 | 2065 | 1.46 | 1.42 |
-| ngqjs | 3430 | 3100 | 2361 | 2166 | 1.45 | 1.43 |
+In short: steady state **3.7–5.9× native** for the static programs (4–8× dynamic, where every cross-library call is a
+`call_indirect` through the shared table), and **4.7–6.3× for a whole cold process** (8.1× ngqjs, see above). The
+interpreter loops run as loop functions that re-enter every 4096 back-edges, so whole-process times are close to warm
+ones for lua and jq; sqlite3 and the QuickJS engines still spend 0.4–0.9 s in TurboFan in a short run. The python3
+row is dominated by start-up (instantiating libpython and the extension modules from the module cache).
 
-(CPU ms, min of 3; before table at 2026-12-10T23:58Z, load 8.7–12.7.) Warm speed did not get worse: 7–11% faster.
+## History
 
-`jq -n 1`, whole process, V8 default flags, min of 3: **2.95 s → 0.26 s CPU** (user+sys). Of the 0.26 s, about
-0.15 s is Node stripping the host's TypeScript; with `NODE_COMPILE_CACHE` set it is **0.12 s**.
+| date | tree | lua whole / warm | sqlite3 | jq | qjs | ngqjs | note |
+|---|---|---|---|---|---|---|---|
+| 2026-12-10T22:56Z | main `d3e6ad9` (before the branches) | 10880 / 5743 | 1640 / 890 | 4420 / 2035 | 2010 / 1391 | 2040 / 1452 | load 9.8–28.9 |
+| 2026-12-11T00:01Z | branch `startup` | 6590 / 6126 | 2180 / 1327 | 3210 / 3064 | 2940 / 2065 | 3100 / 2166 | load 6.8–12.7 |
+| 2026-12-11T08:19Z | merged main | 6430 / 6032 | 1770 / 1301 | 3160 / 1857 | 1790 / 1326 | 3160 / 2310 | load 3.5–7.9 (table above) |
 
-What changed, in order of effect:
-
-- **jq's jump tables** (GCC puts the switch range check in a predecessor; tiru read 1024 entries, the garbage became
-  bogus targets): br_tables of up to 65k entries, 12 s of TurboFan for one function, 2.7 s for `jq_next` paid at
-  every exit. Bounded from the predecessor's check: 4905 → 2596 functions, eager TurboFan of the module 35.6 → 3.6
-  CPU s.
-- **Loop functions**: an interpreter loop that runs for the whole activation never left Liftoff code (no on-stack
-  replacement in Wasm). The dispatch loop is now its own Wasm function that tail-calls itself every 4096
-  back-edges, so it picks up TurboFan code: lua's whole-process time went from 1.9× to 1.1× its warm time.
-- **Jump tables switch on the guest's table index** (one br_table entry per table entry, not per 4 bytes of code):
-  sqlite3's largest br_table 9590 → 348 entries, TurboFan of its VDBE loop about −35%.
-- **Smaller code**: local.tee peephole, loads/stores without address temporaries, the return check against the x30
-  local, locals numbered by use. Code section over the whole branch: lua 1.22 → 1.05 MB, sqlite3 5.65 → 5.00, jq
-  5.00 → 3.99, qjs 3.32 → 2.94, ngqjs 3.67 → 3.27 (−11 to −20%).
-- **Call summaries** (registers a direct callee may read/write): −10% register reloads, small.
-
-Remaining gap: sqlite3 and the QuickJS engines still pay 0.4–0.9 s of TurboFan for their hot functions in a short
-run (V8 compiles in background threads, which counts as process CPU). QuickJS's shared dispatch table keeps 10k
-entries because some of its computed-goto sites load from a table tiru cannot identify (label sets).
+CPU ms; absolute values track the machine's load more than the code. Measured back to back on the `startup` branch
+(same load): whole-process ÷ warm went from 1.87 → 1.08 (lua), 2.08 → 1.64 (sqlite3), 2.60 → 1.05 (jq), and a whole
+`jq -n 1` from 2.95 s → 0.26 s CPU (0.12 s with `NODE_COMPILE_CACHE`), from bounding GCC jump tables by the range
+check in a predecessor, loop functions, guest-index table dispatch, smaller code and call summaries. The static vs
+dynamic comparison (`tests/bench-alpine.md`, first recorded on the `shlib` branch) is folded into the table above.
