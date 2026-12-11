@@ -194,7 +194,7 @@ enum Sym { Unk, Const(u64, u64), /// a code address loaded from one fixed slot o
 /// the identical dispatch code of two computed gotos (`ldr x8, [x9, x8, lsl #3]; br x8` reached with x9 = either
 /// label table). None also when a path reaches a function entry or the search gets too long.
 fn nearest_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>) -> Option<u64> {
-    match const_at(p, from, reg, calls, preds, 3) {
+    match const_at(p, from, reg, calls, preds) {
         Cv::Val(v) => Some(v),
         Cv::Conflict => None,
         // no path reached a definition (they all start at jump-table targets, e.g. inside a computed-goto interpreter):
@@ -206,13 +206,14 @@ fn nearest_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>, pred
 #[derive(Clone, Copy, PartialEq)]
 enum Cv { Val(u64), Conflict, NoInfo }
 
-// `add xd, xn, #imm` and `mov xd, xn` definitions are followed into xn up to `depth` times (adrp and add are often
-// scheduled apart; a hoisted base may be copied between registers)
-fn const_at(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>, depth: u32) -> Cv {
+// The search state is (position, register, addend): `add xd, xn, #imm` and `mov xd, xn` definitions continue the path
+// with xn (adrp and add are often scheduled apart; a hoisted base may be copied back and forth between registers in
+// a loop, which a bounded recursion would give up on)
+fn const_at(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>) -> Cv {
     let mut val: Option<u64> = None;
-    let mut work = vec![from]; let mut seen: HashSet<u64> = HashSet::new(); let mut budget = 8192;
-    while let Some(pos) = work.pop() {
-        if !seen.insert(pos) { continue }
+    let mut work = vec![(from, reg, 0u64)]; let mut seen: HashSet<(u64, usize, u64)> = HashSet::new(); let mut budget = 16384;
+    while let Some((pos, reg, add)) = work.pop() {
+        if !seen.insert((pos, reg, add)) { continue }
         if pos <= p.lo || calls.contains(&pos) { return Cv::Conflict }
         // the instructions that can execute right before `pos`: the one before it if it falls through, and every
         // direct branch to it. A position reached only through indirect jumps (a jump-table case) ends the path
@@ -227,14 +228,14 @@ fn const_at(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>, preds: &HashM
             let inf = p.info(a);
             if !inf.ok { return Cv::Conflict }
             let w = inf.word;
-            if (inf.defs >> reg) & 1 == 0 { work.push(a); continue }
+            if (inf.defs >> reg) & 1 == 0 { work.push((a, reg, add)); continue }
             // a load from the stack (a spill reload or callee-save restore) ends this path without a value: assume it restores
             // what the other paths establish
             let is_load_sp = ((w & 0x3A00_0000 == 0x2800_0000) || (w & 0x3A00_0000 == 0x3800_0000)) && (w >> 5) & 31 == 31 && (w >> 26) & 1 == 0;
             if is_load_sp { continue }
-            let v = if let Some((_, v)) = inf.konst { v }
-                else if w & 0xFF80_0000 == 0x9100_0000 && (w >> 5) & 31 != 31 && depth > 0 { match const_at(p, a, ((w >> 5) & 31) as usize, calls, preds, depth - 1) { Cv::Val(b) => b + ((((w >> 10) & 0xFFF) as u64) << (if (w >> 22) & 1 == 1 { 12 } else { 0 })), Cv::NoInfo => continue, Cv::Conflict => return Cv::Conflict } }
-                else if w & 0xFFE0_FFE0 == 0xAA00_03E0 && (w >> 16) & 31 != 31 && depth > 0 { match const_at(p, a, ((w >> 16) & 31) as usize, calls, preds, depth - 1) { Cv::Val(b) => b, Cv::NoInfo => continue, Cv::Conflict => return Cv::Conflict } } // mov xd, xm
+            let v = if let Some((_, v)) = inf.konst { v.wrapping_add(add) }
+                else if w & 0xFF80_0000 == 0x9100_0000 && (w >> 5) & 31 != 31 { let imm = (((w >> 10) & 0xFFF) as u64) << (if (w >> 22) & 1 == 1 { 12 } else { 0 }); work.push((a, ((w >> 5) & 31) as usize, add.wrapping_add(imm))); continue }
+                else if w & 0xFFE0_FFE0 == 0xAA00_03E0 && (w >> 16) & 31 != 31 { work.push((a, ((w >> 16) & 31) as usize, add)); continue } // mov xd, xm
                 else { return Cv::Conflict };
             if val.is_some_and(|x| x != v) { return Cv::Conflict }
             val = Some(v);
