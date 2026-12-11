@@ -269,14 +269,31 @@ fn linear_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Op
 // `labelsets`: unresolved brs will get the label-set fallback (FDEs known), so label tables whose base register comes from
 // outside the straight-line window are left to it: clang tail-merges the dispatch code of computed gotos, and the
 // blocks that reach such a merged dispatch can be entered through other tables, where the backward search cannot see
+/// if `reg` was last set, in straight-line code above `idx` (no join point, no branch), by a 64-bit reload from the
+/// stack `ldr reg, [sp, #off]`, that offset
+fn spill_reload_above(p: &Prog, idx: usize, reg: usize, preds: &HashMap<u64, Vec<u64>>) -> Option<u64> {
+    let mut k = idx;
+    for _ in 0..4096 {
+        if k == 0 || preds.contains_key(&(p.lo + 4 * k as u64)) { return None }
+        k -= 1;
+        let inf = p.info(p.lo + 4 * k as u64);
+        if !inf.ok || !matches!(inf.ctl, Ctl::Next) { return None }
+        if (inf.defs >> reg) & 1 == 1 {
+            let w = inf.word;
+            return if w & 0xFFC0_03E0 == 0xF940_03E0 { Some(((w >> 10) & 0xFFF) as u64 * 8) } else { None };
+        }
+    }
+    None
+}
+
 /// symbolic register state right before instruction `idx`, from a straight-line window above it: register values
 /// (constants, table loads, table targets), the bound from a preceding `cmp #imm; b.hi/b.hs/b.ls/b.lo`, and for a
 /// register reloaded from a stack slot the window did not write, that slot's offset from sp
-fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>) -> ([Sym; 32], Option<u64>, [Option<u64>; 32]) {
+fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>, max: usize) -> ([Sym; 32], Option<u64>, [Option<u64>; 32]) {
     let mut origin: [Option<u64>; 32] = [None; 32];
     // window start
     let mut s = idx;
-    while s > 0 && idx - s < 40 {
+    while s > 0 && idx - s < max {
         // a join point ends the window: values computed before it may differ by path (nearest_const_def handles them)
         if preds.contains_key(&(p.lo + 4 * s as u64)) { break }
         let pi = &p.infos[s - 1];
@@ -371,8 +388,9 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>, labelsets: bool) {
         let Ctl::JumpReg(reg) = p.infos[idx].ctl else { continue };
         if !p.infos[idx].ok { continue }
         let a = p.lo + 4 * idx as u64;
-        let (st, bound, origin) = window_state(p, idx, calls, &preds);
+        let (st, bound, mut origin) = window_state(p, idx, calls, &preds, 40);
         let sym = st[reg as usize];
+        if let (Sym::Unk, None) = (sym, origin[reg as usize]) { origin[reg as usize] = spill_reload_above(p, idx, reg as usize, &preds) }
         if let (Sym::Unk, Some(off)) = (sym, origin[reg as usize]) {
             // the target was reloaded from a stack slot written outside the window (a switch target computed in one
             // block and kept in a spill slot): every store to that slot in the function must hold a table target,
@@ -388,7 +406,8 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>, labelsets: bool) {
                     0xA900_0000 | 0xA980_0000 | 0xA880_0000 => { let pi = ((((w >> 15) & 0x7F) as i64) << 57 >> 54) as u64; if w & 0xFFC0_0000 != 0xA900_0000 && pi != 0 { all = false; continue } if pi == off { (w & 31) as usize } else if pi.wrapping_add(8) == off { ((w >> 10) & 31) as usize } else { continue } }
                     _ => continue,
                 };
-                let (st2, b2, _) = window_state(p, j, calls, &preds);
+                // a long window: the target may be computed well before it is spilled
+                let (st2, b2, _) = window_state(p, j, calls, &preds, 400);
                 match st2[r] { s @ (Sym::Target { .. } | Sym::Load { esize: 8, .. }) => parts.push((s, b2)), _ => all = false }
             }
             if all && !parts.is_empty() { for (s, b) in parts { found.push((a, s, b)) } }
