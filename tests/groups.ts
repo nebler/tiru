@@ -1,5 +1,6 @@
 // Test groups of the differential suite. Each group runs translated guests in-process (one compiled module,
 // a fresh instance per guest process) and compares against recorded reference outputs.
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,7 +9,7 @@ import { LinuxHost } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
 import { loadProgram, runNode, type Program } from "../host/node.ts";
 import { runFuzzGroup } from "./fuzz/group.ts";
-import { DEFAULT_ENV, T, jqDiffCases, jqTestFiles, outDir, programsBin, quickjsCases, workDir, type Run } from "./cases.ts";
+import { DEFAULT_ENV, T, jqDiffCases, jqTestFiles, outDir, programsBin, quickjsCases, root, workDir, type Run } from "./cases.ts";
 
 export interface Failure { name: string; msg: string }
 export interface GroupResult { group: string; passed: number; total: number; failures: Failure[]; notes: string[]; cpuMs: number }
@@ -119,6 +120,29 @@ const groups: Record<string, (g: Group) => void> = {
   "quickjs-bellard"(g) { quickjs(g, "bellard"); },
   "quickjs-ng"(g) { quickjs(g, "ng"); },
 
+  // startup regressions: deterministic budgets from the translator's statistics, and one timed short run.
+  // jq used to pay seconds of TurboFan for 65k-entry br_tables built from misread jump tables (fixed by bounding
+  // them and by switching on the table index); interpreter loops must stay split into loop functions.
+  startup(g) {
+    for (const name of ["lua", "sqlite3", "jq", "qjs", "ngqjs"]) {
+      const s = JSON.parse(fs.readFileSync(path.join(outDir, `${name}.json`), "utf8"));
+      g.check(`${name} largest br_table <= 16384 entries`, s.max_table_slots <= 16384 ? null : `${s.max_table_slots} entries`);
+      g.check(`${name} largest function <= 256 KB`, s.max_body_bytes <= 256 << 10 ? null : `${s.max_body_bytes} bytes`);
+      g.check(`${name} has loop functions`, s.reentry_funcs > 0 ? null : "no interpreter loop was split off (reentry_funcs 0)");
+    }
+    // jq is the sha256-pinned release binary, so its size is stable: 5.0 MB of code before, 4.0 MB now
+    const jq = JSON.parse(fs.readFileSync(path.join(outDir, "jq.json"), "utf8"));
+    g.check("jq code <= 4.4 MB", jq.code_bytes <= 4.4e6 ? null : `${jq.code_bytes} bytes`);
+    // a whole `jq -n 1` process with V8's default flags: about 3 s CPU before, 0.26 s now (0.12 s with a Node
+    // compile cache, which is off here); the bound leaves room for a loaded machine
+    const noCache: NodeJS.ProcessEnv = { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" }; delete noCache.NODE_COMPILE_CACHE;
+    const r = spawnSync("/usr/bin/time", ["-p", process.execPath, path.join(root, "host", "node.ts"), path.join(outDir, "jq.wasm"), path.join(outDir, "jq.json"), path.join(programsBin, "jq.guest"), "-n", "1"], { encoding: "utf8", env: noCache });
+    const u = /^user\s+([\d.]+)/m.exec(r.stderr), sy = /^sys\s+([\d.]+)/m.exec(r.stderr);
+    const cpu = u && sy ? +u[1] + +sy[1] : NaN;
+    g.check("jq -n 1 whole process < 1.2 s CPU", r.status !== 0 || r.stdout !== "1\n" ? `exit ${r.status}: ${r.stdout} ${r.stderr.slice(-300)}` : cpu < 1.2 ? null : `${cpu.toFixed(2)} s CPU`);
+    g.r.notes.push(`jq -n 1: ${cpu.toFixed(2)} s CPU`);
+  },
+
   neon(g) {
     const r = run("neontest", { args: [], cwd: outDir });
     const want = fs.readFileSync(T("neon", "expected.txt"), "utf8").split("\n"), got = r.stdout.toString().split("\n");
@@ -145,7 +169,7 @@ function quickjs(g: Group, dir: "bellard" | "ng") {
 
 export const groupNames = Object.keys(groups);
 /** which translated programs a group needs */
-export const groupPrograms: Record<string, string[]> = { lua: ["lua"], sqlite: ["sqlite3"], "browser-host": ["lua", "sqlite3"], "jq-upstream": ["jq"], "jq-diff": ["jq"], "quickjs-bellard": ["qjs"], "quickjs-ng": ["ngqjs"], neon: ["neontest"], fuzz: [] };
+export const groupPrograms: Record<string, string[]> = { lua: ["lua"], sqlite: ["sqlite3"], "browser-host": ["lua", "sqlite3"], "jq-upstream": ["jq"], "jq-diff": ["jq"], "quickjs-bellard": ["qjs"], "quickjs-ng": ["ngqjs"], neon: ["neontest"], fuzz: [], startup: ["lua", "sqlite3", "jq", "qjs", "ngqjs"] };
 
 export function runGroup(name: string): GroupResult {
   const g = new Group(name); const c0 = process.threadCpuUsage();

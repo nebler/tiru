@@ -37,8 +37,12 @@ node host/node.ts out/lua.wasm out/lua.json programs/bin/lua.guest -e 'print(_VE
 
 `tiru --help`-style usage is printed when run without arguments. Useful flags: `--map out.json` (guest pc → Wasm
 offset map), `--no-names`, `--count-calls`, `--fntrace`; ablations `--trust-abi`, `--dispatch`, `--no-irr-fix`,
-`--no-share-tables`, `--eager-flush`. Host knobs are listed at the top of `host/node.ts` (`TIRU_TIME`, `TIRU_TTY`,
+`--no-share-tables`, `--eager-flush`, `--no-reentry` (no loop functions), `--reentry-period N` (default 4096),
+`--no-summaries` (no call summaries). Host knobs are listed at the top of `host/node.ts` (`TIRU_TIME`, `TIRU_TTY`,
 `TIRU_STRACE`, …).
+
+Node strips the host's TypeScript on every start, about 0.15 s CPU; `export NODE_COMPILE_CACHE=~/.cache/node`
+(any directory) caches that, and a whole `jq -n 1` then takes about 0.12 s CPU instead of 0.26 s.
 
 Browser demo: `node web/prepare.ts && node web/serve.ts`, then open `http://127.0.0.1:8737/web/` (REPL) or
 `/web/map.html?fn=luaV_execute`. `node web/check.ts` is a headless smoke test if `playwright-core` is available.
@@ -48,6 +52,7 @@ Browser demo: `node web/prepare.ts && node web/serve.ts`, then open `http://127.
 ```sh
 node tests/suite.ts            # builds tiru, translates all programs, runs every group in parallel worker threads
 node tests/suite.ts --only jq-upstream,neon --no-build
+TIRU_FLAGS="--reentry-period 1" node tests/suite.ts    # extra translator flags, e.g. re-enter on every back-edge
 cargo test && cargo clippy --all-targets
 ```
 
@@ -64,16 +69,22 @@ round 6 binaries and on binaries rebuilt from source by `programs/fetch.ts` alik
 | `browser-host` | Lua and the sqlite file database through `host/memfs.ts` (the browser path) | as above |
 | `neon` | 116 NEON instructions × 6 inputs in inline asm, one line per result | the program run natively on the Mac; the first 510 lines are round 6's recording |
 | `fuzz` | 256 fixed-seed random instruction-sequence cases and 5 regressions, 50 compiled random C programs (6 seeds at -O0..-O3, the programs of the bugs the fuzzers found); needs zig | the same ELFs on native arm64 Linux (Docker), `node tests/record-native.ts fuzz` |
+| `startup` | budgets from the translator's statistics (largest `br_table`, largest function, loop functions present, jq code size) and a whole `jq -n 1` process under 1.2 s CPU | regression guard for startup time |
 
-All **1961 / 1961** checks pass. A failure prints where the output first differs. The fuzzers behind the `fuzz` group
+All **1978 / 1978** checks pass. A failure prints where the output first differs. The fuzzers behind the `fuzz` group
 run with a time budget: `target/release/tiru-fuzz all --time 600` (details, and the bugs they found, in
 `docs/testing.md`).
 
 ## Performance baseline
 
 `node tests/bench.ts --write` records `tests/bench-baseline.md`. Numbers are CPU time on a shared, loaded Mac;
-compare ratios. In short: translated code runs **3.8–5.9× native** in steady state (5.4–12.9× for a whole cold process), and V8's tier-up and compile
-of large translated modules add a lot for short runs (jq is the worst case).
+compare ratios. In short: translated code runs **3.6–5.8× native** in steady state and **4.5–6.2×** for a whole cold
+process (before the startup work: 5.4–12.9×). A whole `jq -n 1` takes 0.26 s CPU (it was 2.95 s). What is left
+between cold and warm is mostly TurboFan compiling the hot functions of sqlite3 and QuickJS (0.4–0.9 s). Two
+things in the translator matter most for that: big interpreter loops become **loop functions** that tail-call
+themselves every 4096 back-edges (Wasm has no on-stack replacement, so a loop that runs for the whole activation
+would otherwise stay in Liftoff code), and jump tables switch on the guest's table index (V8's compile time grows
+faster than linearly in br_table size).
 
 ## Current limits
 
@@ -89,7 +100,8 @@ of large translated modules add a lot for short runs (jq is the worst case).
   CPU, so x86-64 hosts may differ. Rounding modes and FP exception flags are not modelled.
 - **Speed vs building from source:** about 2–3.5× slower than the same program compiled from source to Wasm on
   the same engine, mostly because guest registers cross calls through Wasm globals (calling-convention recovery is
-  the known fix, not built) and because translated functions are large and compile slowly in V8. Against an
+  the known fix, not built; direct calls already skip registers the callee provably does not touch) and because
+  translated functions are large and compile slowly in V8. Against an
   emulator (unkernel's JIT) it is 4–9× faster.
 - Guest addresses are wrapped to 32 bits; programs that tag high pointer bits break.
 - Run-time code generation (JITs) cannot be translated ahead of time.
