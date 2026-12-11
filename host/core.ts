@@ -65,6 +65,8 @@ export interface HostOptions {
   stdin?: Stdin;
   /** answer TCGETS/TIOCGWINSZ on fds 0-2 as a terminal (stdio becomes line-buffered in libc) */
   tty?: boolean;
+  /** terminal size reported by TIOCGWINSZ when `tty` (default 24 x 80) */
+  winsize?: { rows: number; cols: number };
   /** process CPU time in ns (CLOCK_PROCESS/THREAD_CPUTIME_ID, getrusage). Default: monotonic wall time */
   cpuNs?: () => bigint;
   /** CLOCK_MONOTONIC reports process CPU time too (in-guest benchmark timers then measure CPU) */
@@ -430,7 +432,7 @@ export class LinuxHost {
         case 29: { // ioctl
           if (this.o.tty && x0 >= 0 && x0 <= 2) {
             if (x1 === 0x5401) { u8.fill(0, x2, x2 + 36); return 0n; } // TCGETS: kernel termios is 36 bytes
-            if (x1 === 0x5413) { dv.setUint16(x2, 24, true); dv.setUint16(x2 + 2, 80, true); dv.setUint32(x2 + 4, 0, true); return 0n; } // TIOCGWINSZ
+            if (x1 === 0x5413) { dv.setUint16(x2, this.o.winsize?.rows ?? 24, true); dv.setUint16(x2 + 2, this.o.winsize?.cols ?? 80, true); dv.setUint32(x2 + 4, 0, true); return 0n; } // TIOCGWINSZ
           }
           return B(E.NOTTY);
         }
@@ -460,6 +462,21 @@ export class LinuxHost {
         case 65: case 66: { const f = this.fds.get(x0); if (!f) return B(E.BADF); return big(this.iov(f, x1, x2, n === 65)); }
         case 67: { const f = this.fds.get(x0); if (!f) return B(E.BADF); return big(this.read(f, x1, x2, Number(BigInt.asIntN(64, a3)))); } // pread64
         case 68: { const f = this.fds.get(x0); if (!f) return B(E.BADF); return B(this.write(f, x1, x2, Number(BigInt.asIntN(64, a3)))); } // pwrite64
+        case 72: { // pselect6: stdin and files always count as readable (a read then blocks or returns), stdout/stderr/files as writable
+          const nfds = Math.min(x0, 1024), sets = [x1, x2, x3, Number(BigInt.asUintN(64, a3))];
+          let ready = 0;
+          for (let k = 0; k < 3; k++) {
+            const p = sets[k]; if (!p) continue;
+            for (let fd = 0; fd < nfds; fd++) {
+              const byte = p + (fd >> 3), bit = 1 << (fd & 7); if (!(u8[byte] & bit)) continue;
+              const f = this.fds.get(fd);
+              const ok = !!f && k < 2 && (k === 0 ? f.kind === "stdin" || f.kind === "file" : f.kind !== "stdin" && f.kind !== "dir");
+              if (ok) ready++; else u8[byte] &= ~bit;
+            }
+          }
+          if (!ready && sets[3] && this.o.sleep) { const ms = Number(dv.getBigInt64(sets[3], true)) * 1000 + Number(dv.getBigInt64(sets[3] + 8, true)) / 1e6; if (ms > 0) this.o.sleep(ms); }
+          return B(ready);
+        }
         case 73: { for (let i = 0; i < x1; i++) dv.setInt16(x0 + 8 * i + 6, 0, true); return 0n; } // ppoll: nothing pending
         case 78: { // readlinkat: real symlinks only
           const t = enc.encode(this.fsx.readlinkSync(this.at(d0, this.cstr(x1)))); const k = Math.min(t.length, x3); u8.set(t.subarray(0, k), x2); return B(k);

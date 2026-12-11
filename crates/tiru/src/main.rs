@@ -1218,15 +1218,20 @@ impl<'a> FnCtx<'a> {
     }
 
     fn flush_regs(&mut self, set: u128, stats: &mut Stats) {
+        let s0 = self.em.c.len();
         for r in 0..NREG { if (set >> r) & 1 == 1 { let l = self.em.local_of(r); self.em.sset_pre(r as u32); self.em.lget(l); self.em.sset_post(r as u32); stats.flush_regs += 1 } }
+        self.em.span(s0, 1);
     }
     fn reload_regs(&mut self, set: u128, stats: &mut Stats) {
+        let s0 = self.em.c.len();
         for r in 0..NREG { if (set >> r) & 1 == 1 { let l = self.em.local_of(r); self.em.sget(r as u32); self.em.lset(l); stats.reload_regs += 1 } }
+        self.em.span(s0, 2);
     }
     // after a call: if the callee did not return to `ret` (a longjmp unwinds), return too. At a call the x30 local
     // still holds the return address (base + ret in PIC mode), which is shorter to compare against than the constant.
     fn pc_check(&mut self, ret: u64, x30_is_ret: bool) {
         let catch = self.catch; let lo = self.tlo(); let tc = self.opts.tailcalls; let l30 = self.em.local_of(30);
+        let s0 = self.em.c.len();
         let e = &mut self.em; e.sget(G_PC); if x30_is_ret { e.lget(l30) } else { e.addr64(ret as i64) } e.op(0x52); e.op(0x04); e.op(0x40);
         if let Some(sp0) = catch {
             // this activation called setjmp: a longjmp that restores our stack pointer re-enters at the saved pc
@@ -1236,6 +1241,7 @@ impl<'a> FnCtx<'a> {
             e.op(0x0B);
         }
         e.op(0x0F); e.op(0x0B);
+        self.em.span(s0, 3);
     }
     /// guest address that table slot 0 stands for: the module's text start, or the shared code arena (PIC)
     fn tlo(&self) -> u64 { if self.opts.pic { TBASE } else { self.p.lo } }
@@ -1563,6 +1569,10 @@ fn share_tables(p: &Prog, f: &Func) -> Option<Func> {
     Some(g)
 }
 
+/// per-function address-map data for --map: pc marks, glue spans, and the recovered CFG as a JSON fragment
+#[derive(Default)]
+struct FnMap { want: bool, marks: Vec<(u64, u32)>, spans: Vec<(u32, u32, u8)>, cfg: String }
+
 /// Wasm function index of the first guest function (after the two imports and umulh, smulh, run)
 const FBASE: u32 = 5;
 
@@ -1576,7 +1586,8 @@ struct Summ { reads: u128, writes: u128 }
 impl Summ { const ALL: Summ = Summ { reads: ALLREGS, writes: ALLREGS }; }
 
 /// one Wasm function to emit: a guest function (minus its loop function, if split) or a loop function
-struct Unit { f: Func, idx: u32, reenter: Option<(usize, u32)>, loop_fn: Option<u32>, is_loop: bool }
+/// (`irr`: an irreducible region was repaired, for the address map)
+struct Unit { f: Func, idx: u32, reenter: Option<(usize, u32)>, loop_fn: Option<u32>, is_loop: bool, irr: bool }
 
 /// restructure guest function `f0` (shared jump tables, irreducible regions, loop function split) into the units to
 /// emit; a loop function gets index `loop_base + *nloops`
@@ -1592,6 +1603,7 @@ fn plan_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
         let mut probe = FnCtx::new(p, f0, fidx, opts);
         if !probe.structure() { let mut g = f0.clone(); let r = fix_irreducible(&mut g); recompute_succs(&mut g); stats.irr_fixed += 1; stats.irr_dispatch_blocks += r; fixed = Some(g) }
     }
+    let irr = fixed.is_some();
     let f: &Func = fixed.as_ref().unwrap_or(f0);
     // can a loop function with entry block 0 (Term::Resume) and header `h` be emitted? (no flags live at the header,
     // reducible, `h` a loop header; none of this depends on the call summaries)
@@ -1601,18 +1613,18 @@ fn plan_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
             if h == 0 {
                 // the function is its own loop function
                 let g = restrict(f, 0, true);
-                if viable(&g, 1) { stats.reentry_funcs += 1; return (Unit { f: g, idx, reenter: Some((1, idx)), loop_fn: None, is_loop: false }, None) }
+                if viable(&g, 1) { stats.reentry_funcs += 1; return (Unit { f: g, idx, reenter: Some((1, idx)), loop_fn: None, is_loop: false, irr }, None) }
             } else if let Some(outer) = cut_loop(f, h) {
                 let g = restrict(f, h, true);
                 if viable(&g, 1) {
                     stats.reentry_funcs += 1;
                     let gi = loop_base + *nloops; *nloops += 1;
-                    return (Unit { f: outer, idx, reenter: None, loop_fn: Some(gi), is_loop: false }, Some(Unit { f: g, idx: gi, reenter: Some((1, gi)), loop_fn: None, is_loop: true }));
+                    return (Unit { f: outer, idx, reenter: None, loop_fn: Some(gi), is_loop: false, irr }, Some(Unit { f: g, idx: gi, reenter: Some((1, gi)), loop_fn: None, is_loop: true, irr }));
                 }
             }
         }
     }
-    (Unit { f: f.clone(), idx, reenter: None, loop_fn: None, is_loop: false }, None)
+    (Unit { f: f.clone(), idx, reenter: None, loop_fn: None, is_loop: false, irr }, None)
 }
 
 fn unit_ctx<'a>(p: &'a Prog, u: &'a Unit, fidx: &'a HashMap<u64, u32>, opts: &'a Opts, summ: Option<&'a [Summ]>) -> FnCtx<'a> {
@@ -1687,27 +1699,27 @@ fn summarize(p: &Prog, units: &[&Unit], fidx: &HashMap<u64, u32>, opts: &Opts) -
     s
 }
 
-/// a loop function's emitted body: its guest entry (for names), body and address marks
-struct LoopFn { entry: u64, body: Vec<u8>, marks: Vec<(u64, u32)> }
+/// a loop function's emitted body: its guest entry (for names), body, block count and address-map data
+struct LoopFn { entry: u64, body: Vec<u8>, blocks: usize, fm: FnMap }
 
 /// emit the Wasm function body of a unit. Emission runs twice: the first pass counts accesses per local, the second
 /// numbers the locals so that the 127 most used ones get one-byte indices and the declarations group by type.
-fn emit_unit(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, summ: Option<&[Summ]>, stats: &mut Stats, marks: &mut Vec<(u64, u32)>) -> Vec<u8> {
+fn emit_unit(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, summ: Option<&[Summ]>, stats: &mut Stats, fm: &mut FnMap) -> Vec<u8> {
     // --stats-only stops before the body: one pass, nothing to number
-    if opts.stats_only { return emit_unit_pass(p, u, fidx, opts, summ, stats, marks, None).0 }
-    let (_, ltypes, counts) = emit_unit_pass(p, u, fidx, opts, summ, &mut Stats::default(), &mut Vec::new(), None);
+    if opts.stats_only { return emit_unit_pass(p, u, fidx, opts, summ, stats, fm, None).0 }
+    let (_, ltypes, counts) = emit_unit_pass(p, u, fidx, opts, summ, &mut Stats::default(), &mut FnMap::default(), None);
     let n = ltypes.len();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(counts[i]), i));
     let (hot, cold) = order.split_at_mut(n.min(127));
     hot.sort_by_key(|&i| (ltypes[i], i)); cold.sort_by_key(|&i| (ltypes[i], i));
     let mut remap = vec![0u32; n]; for (k, &i) in order.iter().enumerate() { remap[i] = k as u32 }
-    let (body, _, _) = emit_unit_pass(p, u, fidx, opts, summ, stats, marks, Some(remap));
+    let (body, _, _) = emit_unit_pass(p, u, fidx, opts, summ, stats, fm, Some(remap));
     body
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_unit_pass(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, summ: Option<&[Summ]>, stats: &mut Stats, marks: &mut Vec<(u64, u32)>, remap: Option<Vec<u32>>) -> (Vec<u8>, Vec<u8>, Vec<u32>) {
+fn emit_unit_pass(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, summ: Option<&[Summ]>, stats: &mut Stats, fm: &mut FnMap, remap: Option<Vec<u32>>) -> (Vec<u8>, Vec<u8>, Vec<u32>) {
     let f = &u.f;
     let mut c = unit_ctx(p, u, fidx, opts, summ);
     let ordered = remap.is_some(); c.em.remap = remap;
@@ -1734,7 +1746,8 @@ fn emit_unit_pass(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, sum
         e.i32c(0xFF8); e.lget(t); e.i32c(1); e.op(0x6A); e.i32c(0x1FFF); e.op(0x71); e.op(0x36); e.op(2); e.op(0);
     }
     if opts.count_calls { let g = g_calls(opts); c.em.gget(g); c.em.i64c(1); c.em.op(0x7C); c.em.gset(g) }
-    let el = c.entry_load; c.reload_regs(el, &mut Stats::default());
+    let el = c.entry_load; let s0 = c.em.c.len(); c.reload_regs(el, &mut Stats::default());
+    if c.em.spans.last().is_some_and(|s| s.0 as usize == s0) { c.em.spans.last_mut().unwrap().2 = 4 }
     if c.reenter.is_some() { c.fuel = c.em.new_local(I32); c.em.i32c(opts.reentry_period); c.em.lset(c.fuel) }
     if el & TEMPS != 0 && p.true_entries.contains(&f.entry) && !u.is_loop { stats.temp_livein_true += 1 }
     if el & TEMPS != 0 { stats.temp_livein_funcs += 1; if std::env::var("TIRU_IRR").is_ok() { eprintln!("TEMPIN {:x} {:x}", f.entry, el & TEMPS) } }
@@ -1751,7 +1764,30 @@ fn emit_unit_pass(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, sum
     for (k, t) in &runs { out.u(*k as u64); out.op(*t) }
     // address map: guest pc -> byte offset inside this function body (locals header included)
     let hdr = out.c.len() as u32;
-    marks.extend(c.em.marks.iter().map(|&(a, o)| (a, o + hdr)));
+    if fm.want {
+        fm.marks.extend(c.em.marks.iter().map(|&(a, o)| (a, o + hdr)));
+        fm.spans.extend(c.em.spans.iter().map(|&(s, e, k)| (s + hdr, e + hdr, k)));
+        // recovered control flow: blocks [start, end] relative to the entry (null for blocks the translator added),
+        // terminator kind, loop header flag, successors; jump tables [br, anchor, targets, flags]
+        let rel = |a: u64| if a == 0 { "null".to_string() } else { (a as i64 - f.entry as i64).to_string() };
+        let mut o = String::from("\"bb\":[");
+        let mut jt = String::new();
+        for (k, b) in f.blocks.iter().enumerate() {
+            let kind = match &b.term { Term::Jump(_) => "j", Term::Cond(..) => "c", Term::Table { .. } => "t", Term::IndTail(_) => "i", Term::Ret(_) => "r", Term::Trap => "x", Term::Halt => "h", Term::Switch(_) => "s", Term::TableJump(..) => "tj", Term::Resume(_) => "re" };
+            let succ: Vec<String> = b.succs.iter().map(|s| s.to_string()).collect();
+            if k > 0 { o.push(',') }
+            o.push_str(&format!("[{},{},\"{}\",{},[{}]]", rel(b.start), rel(b.end), kind, c.is_loop.get(k).copied().unwrap_or(false) as u8, succ.join(",")));
+            if b.has_term_insn && matches!(b.term, Term::Table { .. } | Term::TableJump(..)) {
+                if let Some(t) = p.tables.get(&(b.end - 4)) {
+                    let fl = (t.labelset as u8) | ((t.bounded as u8) << 1) | ((t.hoisted as u8) << 2) | ((t.absolute as u8) << 3) | ((matches!(b.term, Term::TableJump(..)) as u8) << 4);
+                    if !jt.is_empty() { jt.push(',') }
+                    jt.push_str(&format!("[{},{},{},{}]", b.end - 4 - f.entry, t.anchor_insn as i64 - f.entry as i64, t.targets.len(), fl));
+                }
+            }
+        }
+        o.push_str(&format!("],\"jt\":[{}],\"irr\":{},\"dispatch\":{}", jt, u.irr as u8, c.dispatch as u8));
+        fm.cfg = o;
+    }
     out.c.extend_from_slice(&c.em.c);
     let lt = std::mem::take(&mut c.em.ltypes); let lc = std::mem::take(&mut c.em.lcount);
     (out.c, lt, lc)
@@ -1915,7 +1951,7 @@ fn main() {
     }
     // emit
     let mut bodies: Vec<Vec<u8>> = Vec::new();
-    let pref = &p; let fref = &funcs; let fidxr = &fidx; let optr = &opts;
+    let pref = &p; let fref = &funcs; let fidxr = &fidx; let optr = &opts; let wantmap = mapp.is_some();
     let loop_base = fbase + funcs.len() as u32;
     let (bodies2, mut stats, fmarks, loops) = std::thread::scope(|sc| {
         std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(sc, move || {
@@ -1926,10 +1962,10 @@ fn main() {
             let summ = if optr.summaries && !optr.eager_flush { Some(summarize(pref, &all, fidxr, optr)) } else { None };
             let mut bodies = Vec::new(); let mut fmarks = Vec::new(); let mut loops: Vec<LoopFn> = Vec::new();
             for u in &all {
-                let mut m = Vec::new();
+                let mut m = FnMap { want: wantmap, ..Default::default() };
                 let b = emit_unit(pref, u, fidxr, optr, summ.as_deref(), &mut stats, &mut m);
                 stats.code_bytes += b.len() as u64; stats.max_body_bytes = stats.max_body_bytes.max(b.len() as u32);
-                if u.is_loop { loops.push(LoopFn { entry: u.f.entry, body: b, marks: m }) } else { bodies.push(b); fmarks.push(m) }
+                if u.is_loop { loops.push(LoopFn { entry: u.f.entry, body: b, blocks: u.f.blocks.len(), fm: m }) } else { bodies.push(b); fmarks.push(m) }
             }
             (bodies, stats, fmarks, loops)
         }).unwrap().join().unwrap()
@@ -2020,20 +2056,28 @@ fn main() {
         if let Some(mp) = &mapp {
             // JSON address map. Per function: wasm index, guest entry, symbol, module-absolute body start/end,
             // and pairs [guest pc - entry, wasm offset - body start] in emission order.
-            let mut o = String::from("{\"version\":1,\"text_lo\":"); o.push_str(&format!("{},\"text_hi\":{},\"funcs\":[\n", lo, hi));
+            let mut o = String::from("{\"version\":2,\"text_lo\":"); o.push_str(&format!("{},\"text_hi\":{},\"funcs\":[\n", lo, hi));
+            let mapfrag = |o: &mut String, m: &FnMap, entry: u64| {
+                let ps: Vec<String> = m.marks.iter().map(|&(a, off)| format!("{},{}", a as i64 - entry as i64, off)).collect();
+                o.push_str(&ps.join(","));
+                o.push_str("],\"spans\":[");
+                let sp: Vec<String> = m.spans.iter().map(|(s, e, kd)| format!("{},{},{}", s, e, kd)).collect();
+                o.push_str(&sp.join(","));
+                o.push_str("],"); o.push_str(&m.cfg);
+            };
             for (k, f) in funcs.iter().enumerate() {
                 let start = payload0 + body_at[k]; let end = start + bodies[k].len();
                 o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":\"{}\",\"start\":{},\"end\":{},\"blocks\":{},\"pairs\":[", fbase as usize + k, f.entry, fname(f).replace('"', ""), start, end, f.blocks.len()));
-                let mut first = true;
-                for &(a, off) in &fmarks[k] { if !first { o.push(',') } first = false; o.push_str(&format!("{},{}", a as i64 - f.entry as i64, off)) }
-                o.push_str(if k + 1 < funcs.len() + loops.len() { "]},\n" } else { "]}\n" });
+                mapfrag(&mut o, &fmarks[k], f.entry);
+                o.push_str(if k + 1 < funcs.len() + loops.len() { "},\n" } else { "}\n" });
             }
+            // loop functions (split off a guest function, see REENTRY_PERIOD): same entry, name with ".loop"
             for (j, l) in loops.iter().enumerate() {
                 let k = funcs.len() + j; let start = payload0 + body_at[k]; let end = start + l.body.len();
                 let nm = p.elf.symnames.get(&l.entry).cloned().unwrap_or_else(|| format!("sub_{:x}", l.entry)).replace('"', "");
-                o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":\"{}.loop\",\"start\":{},\"end\":{},\"blocks\":0,\"pairs\":[", loop_base as usize + j, l.entry, nm, start, end));
-                let ps: Vec<String> = l.marks.iter().map(|&(a, off)| format!("{},{}", a as i64 - l.entry as i64, off)).collect();
-                o.push_str(&ps.join(",")); o.push_str(if j + 1 < loops.len() { "]},\n" } else { "]}\n" });
+                o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":\"{}.loop\",\"start\":{},\"end\":{},\"blocks\":{},\"loop\":1,\"pairs\":[", loop_base as usize + j, l.entry, nm, start, end, l.blocks));
+                mapfrag(&mut o, &l.fm, l.entry);
+                o.push_str(if j + 1 < loops.len() { "},\n" } else { "}\n" });
             }
             o.push_str("]}\n");
             std::fs::write(mp, o).expect("write map");

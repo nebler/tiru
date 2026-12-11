@@ -67,6 +67,8 @@ pub struct Em {
     /// final index of each local (creation order -> declaration order), and per local its number of accesses
     pub remap: Option<Vec<u32>>,
     pub lcount: Vec<u32>,
+    /// address map: (start, end, kind) byte ranges of glue code; kind 1 register flush, 2 reload, 3 return-pc check, 4 entry load
+    pub spans: Vec<(u32, u32, u8)>,
 }
 
 fn tyidx(t: u8) -> usize { (0x7F - t) as usize }
@@ -75,9 +77,10 @@ impl Em {
     pub fn new() -> Em {
         Em { c: Vec::new(), uses: 0, defs: 0, cond_uses: 0, raw_flags: false, konst: None, lmap: [u32::MAX; NREG], ltypes: Vec::new(),
              tmps: Default::default(), tcur: [0; 5], fsrc: FSrc::None, mat: true, future_conds: 0,
-             fa: u32::MAX, fb: u32::MAX, ffa: u32::MAX, ffb: u32::MAX, fuse: true, regmem: false, pic: false, marks: Vec::new(), last_set: (usize::MAX, 0, 0), remap: None, lcount: Vec::new() }
+             fa: u32::MAX, fb: u32::MAX, ffa: u32::MAX, ffb: u32::MAX, fuse: true, regmem: false, pic: false, marks: Vec::new(), last_set: (usize::MAX, 0, 0), remap: None, lcount: Vec::new(), spans: Vec::new() }
     }
     pub fn mark(&mut self, a: u64) { self.marks.push((a, self.c.len() as u32)) }
+    pub fn span(&mut self, start: usize, kind: u8) { if self.c.len() > start { self.spans.push((start as u32, self.c.len() as u32, kind)) } }
     pub fn begin_insn(&mut self) { self.uses = 0; self.defs = 0; self.cond_uses = 0; self.raw_flags = false; self.konst = None; self.tcur = [0; 5]; }
     pub fn u(&mut self, mut v: u64) { loop { let b = (v & 0x7F) as u8; v >>= 7; if v == 0 { self.c.push(b); break } else { self.c.push(b | 0x80) } } }
     pub fn s(&mut self, mut v: i64) { loop { let b = (v & 0x7F) as u8; v >>= 7; if (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0) { self.c.push(b); break } else { self.c.push(b | 0x80) } } }
