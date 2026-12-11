@@ -1,6 +1,6 @@
 // The differential suite: one command, one build.
 //
-//   node tests/suite.ts [--only lua,sqlite,jq-upstream,jq-diff,quickjs-bellard,quickjs-ng,neon] [--serial] [--no-build]
+//   node tests/suite.ts [--only lua,sqlite,jq-upstream,jq-diff,quickjs-bellard,quickjs-ng,neon,startup] [--serial] [--no-build]
 //   TIRU_FLAGS="--reentry-period 1" node tests/suite.ts     (extra translator flags, e.g. to run the suite on an ablation)
 //
 // 1. builds tiru (cargo build --release),
