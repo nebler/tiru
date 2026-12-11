@@ -4,6 +4,7 @@
 //   tiru-fuzz insn --repro <case seed> --len N [--only class,..]
 //   tiru-fuzz cfg  [--seed N] [--time S] [--progs N] [--opt O0,O1,O2,O3]
 //   tiru-fuzz cfg  --repro <program seed>
+//   tiru-fuzz all  [--seed N] [--time S]  both fuzzers, half the time budget each
 //   tiru-fuzz selfcheck [--n N]            generated encodings vs. the text assembled by zig's LLVM assembler
 //   tiru-fuzz suite-gen <dir>              the fixed-seed cases the differential suite runs (tests/suite.ts, group fuzz)
 //
@@ -69,6 +70,18 @@ fn main() {
             let n = cfg::fuzz(&o).unwrap_or_else(|e| die(&e));
             i32::from(n > 0)
         }
+        "all" => {
+            // both fuzzers, half the budget each
+            need_docker();
+            let t = a.num("--time", 600); let seed = a.val("--seed").map(|s| parse_num(&s)).unwrap_or_else(time_seed);
+            println!("instruction fuzzer: seed {seed:#x}, budget {} s", t / 2);
+            let o = insn::Opts { seed, time: Duration::from_secs(t / 2), rounds: usize::MAX, elfs: 4, cases: 64, len: 16, only: Vec::new(), minimize: true, out: out.join("insn") };
+            let n1 = insn::fuzz(&o).unwrap_or_else(|e| die(&e));
+            let o = cfg::Opts { seed, time: Duration::from_secs(t / 2), progs: 6, rounds: usize::MAX, opts: vec!["O0".into(), "O1".into(), "O2".into(), "O3".into()], out: out.join("cfg"), repro: None };
+            let n2 = cfg::fuzz(&o).unwrap_or_else(|e| die(&e));
+            println!("all: {n1} instruction-level and {n2} control-flow failures");
+            i32::from(n1 + n2 > 0)
+        }
         "selfcheck" => suite::selfcheck(a.num("--n", 4000) as usize, a.num("--seed", 1)),
         "suite-gen" => { let d = PathBuf::from(a.v.get(1).cloned().unwrap_or_else(|| die("suite-gen <dir>"))); suite::gen(&d); 0 }
         _ => { eprintln!("{}", USAGE); 2 }
@@ -76,7 +89,7 @@ fn main() {
     std::process::exit(code)
 }
 
-const USAGE: &str = "usage: tiru-fuzz insn|cfg|selfcheck|suite-gen|suite-record [options]  (see docs/testing.md)";
+const USAGE: &str = "usage: tiru-fuzz insn|cfg|all|selfcheck|suite-gen [options]  (see docs/testing.md)";
 fn die(e: &str) -> ! { eprintln!("tiru-fuzz: {e}"); std::process::exit(1) }
 fn time_seed() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 & 0xFFFF_FFFF }
 fn need_docker() {
