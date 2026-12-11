@@ -258,6 +258,98 @@ fn linear_const_def(p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>) -> Op
 // `labelsets`: unresolved brs will get the label-set fallback (FDEs known), so label tables whose base register comes from
 // outside the straight-line window are left to it: clang tail-merges the dispatch code of computed gotos, and the
 // blocks that reach such a merged dispatch can be entered through other tables, where the backward search cannot see
+/// symbolic register state right before instruction `idx`, from a straight-line window above it: register values
+/// (constants, table loads, table targets), the bound from a preceding `cmp #imm; b.hi/b.hs/b.ls/b.lo`, and for a
+/// register reloaded from a stack slot the window did not write, that slot's offset from sp
+fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64, Vec<u64>>) -> ([Sym; 32], Option<u64>, [Option<u64>; 32]) {
+    let mut origin: [Option<u64>; 32] = [None; 32];
+    // window start
+    let mut s = idx;
+    while s > 0 && idx - s < 40 {
+        // a join point ends the window: values computed before it may differ by path (nearest_const_def handles them)
+        if preds.contains_key(&(p.lo + 4 * s as u64)) { break }
+        let pi = &p.infos[s - 1];
+        if !pi.ok || matches!(pi.ctl, Ctl::Jump(_) | Ctl::Ret(_) | Ctl::JumpReg(_) | Ctl::Trap) { break }
+        s -= 1;
+    }
+    let mut st = [Sym::Unk; 32];
+    // 64-bit stack slots [sp + off] written in the window: clang may spill a computed switch target and reload it right
+    // before the br (`str x11, [sp, #8]; ... ldp x8, x26, [sp]; br x26`)
+    let mut slots: HashMap<u64, Sym> = HashMap::new();
+    let memo: std::cell::RefCell<[Option<Option<u64>>; 32]> = std::cell::RefCell::new([None; 32]);
+    let ncd = |p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>| -> Option<u64> { let mut m = memo.borrow_mut(); if m[reg].is_none() { m[reg] = Some(nearest_const_def(p, from, reg, calls, &preds)) } m[reg].unwrap() };
+    let mut bound: Option<u64> = None; let mut last_cmp: Option<(usize, u64)> = None;
+    // a window that starts at a join point reached only by one conditional branch (`cmp wN, #imm; b.ls table_code`)
+    // takes its bound from that compare
+    if let Some(ps) = preds.get(&(p.lo + 4 * s as u64)) {
+        let fall = s > 0 && p.infos[s - 1].ok && !matches!(p.infos[s - 1].ctl, Ctl::Jump(_) | Ctl::Ret(_) | Ctl::JumpReg(_) | Ctl::Trap);
+        if let ([b], false) = (ps.as_slice(), fall) {
+            let bk = ((b - p.lo) / 4) as usize; let bw = p.infos[bk].word;
+            if bw & 0xFF00_0010 == 0x5400_0000 {
+                if let Some(ck) = (bk.saturating_sub(4)..bk).rev().find(|&j| p.infos[j].word & 0x7F80_001F == 0x7100_001F) {
+                    let imm = ((p.infos[ck].word >> 10) & 0xFFF) as u64;
+                    match bw & 15 { 9 => bound = Some(imm + 1), 3 => bound = Some(imm), _ => {} }
+                }
+            }
+        }
+    }
+    for k in s..idx {
+        let inf = &p.infos[k]; let w = inf.word; let a = p.lo + 4 * k as u64;
+        for r in 0..31 { if (inf.defs >> r) & 1 == 1 { origin[r] = None } }
+        let rd = (w & 31) as usize; let rn = ((w >> 5) & 31) as usize; let rm = ((w >> 16) & 31) as usize;
+        if w & 0x7F80_001F == 0x7100_001F { last_cmp = Some((k, ((w >> 10) & 0xFFF) as u64)); continue }
+        if w & 0xFF00_0010 == 0x5400_0000 { if let Some((ck, imm)) = last_cmp { if k - ck <= 4 { match w & 15 { 8 => bound = Some(imm + 1), 2 => bound = Some(imm), _ => {} } } } continue }
+        if let Some((r, v)) = inf.konst { st[r as usize] = Sym::Const(v, a); continue }
+        if w & 0xFFC0_0000 == 0x9100_0000 && rd != 31 {
+            let imm = ((w >> 10) & 0xFFF) as u64;
+            st[rd] = match st[rn] { Sym::Const(c, ai) => Sym::Const(c + imm, ai),
+                _ if rn != 31 && !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1) => match ncd(p, p.lo + 4 * s as u64, rn, calls) { Some(c) => Sym::Const(c + imm, 0), None => Sym::Unk },
+                _ => Sym::Unk }; continue;
+        }
+        if w & 0xFFE0_FFE0 == 0xAA00_03E0 && rd != 31 { st[rd] = if rm == 31 { Sym::Unk } else { st[rm] }; origin[rd] = if rm == 31 { None } else { origin[rm] }; continue }
+        if rn == 31 && (w >> 25) & 5 == 4 {
+            let rt2 = ((w >> 10) & 31) as usize; let u = ((w >> 10) & 0xFFF) as u64 * 8; let pi = ((((w >> 15) & 0x7F) as i64) << 57 >> 54) as u64;
+            match w & 0xFFC0_0000 {
+                0xF900_0000 => { slots.insert(u, if rd == 31 { Sym::Unk } else { st[rd] }); continue } // str xt, [sp, #u]
+                0xF940_0000 => { if rd != 31 { st[rd] = slots.get(&u).copied().unwrap_or(Sym::Unk); if !slots.contains_key(&u) { origin[rd] = Some(u) } } continue } // ldr xt, [sp, #u]
+                0xA900_0000 => { slots.insert(pi, if rd == 31 { Sym::Unk } else { st[rd] }); slots.insert(pi.wrapping_add(8), if rt2 == 31 { Sym::Unk } else { st[rt2] }); continue } // stp
+                0xA940_0000 => { for (r, o) in [(rd, pi), (rt2, pi.wrapping_add(8))] { if r != 31 { st[r] = slots.get(&o).copied().unwrap_or(Sym::Unk); if !slots.contains_key(&o) { origin[r] = Some(o) } } } continue } // ldp
+                _ => slots.clear(), // any other access through sp (or writeback): forget the slots
+            }
+        }
+        if (inf.defs >> 31) & 1 == 1 || matches!(inf.ctl, Ctl::Call(_) | Ctl::CallReg(_)) { slots.clear() }
+        // ldr xd, [xn, #imm]: `goto *tbl[k]` with a constant k loads one slot of a label table
+        if w & 0xFFC0_0000 == 0xF940_0000 && rd != 31 {
+            let addr = (((w >> 10) & 0xFFF) as u64) * 8;
+            let (base, hoisted) = match st[rn] { Sym::Const(c, ai) => (Some(c), ai == 0), _ if rn != 31 => (ncd(p, p.lo + 4 * s as u64, rn, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1)), true), _ => (None, false) };
+            st[rd] = match base { Some(c) if p.elf.readonly(c + addr, 8) => Sym::Slot { addr: c + addr, hoisted }, _ => Sym::Unk };
+            continue;
+        }
+        if w & 0x3F20_0C00 == 0x3820_0800 && (w >> 26) & 1 == 0 && rd != 31 {
+            let size = w >> 30; let opc = (w >> 22) & 3; let sbit = (w >> 12) & 1;
+            let scaled_ok = (sbit == 1) || size == 0;
+            let (base, hoisted) = match st[rn] { Sym::Const(c, ai) => (Some(c), ai == 0), _ => (ncd(p, p.lo + 4 * s as u64, rn, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1)), true) };
+            st[rd] = match base { Some(c) if scaled_ok && (opc == 1 || opc == 2) => Sym::Load { tbl: c, esize: 1 << size, signed: opc == 2, hoisted }, _ => Sym::Unk };
+            continue;
+        }
+        if (w & 0xFF20_0000 == 0x8B00_0000 || w & 0xFFE0_0000 == 0x8B20_0000) && rd != 31 {
+            let ext = w & 0x0020_0000 != 0;
+            let (shift, sign_override) = if ext { let opt = (w >> 13) & 7; (((w >> 10) & 7) as u8, if opt == 3 || opt == 7 { None } else { Some(opt >= 4) }) } else { if (w >> 22) & 3 != 0 { st[rd] = Sym::Unk; continue } (((w >> 10) & 63) as u8, None) };
+            let anchor_of = |p: &Prog, r: usize, st: &[Sym; 32]| -> Option<(u64, u64)> { match st[r] { Sym::Const(c, ai) => Some((c, ai)), _ => ncd(p, p.lo + 4 * s as u64, r, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> r) & 1 == 1)).map(|c| (c, 0)) } };
+            st[rd] = match (st[rn], st[rm]) {
+                (_, Sym::Load { tbl, esize, signed, hoisted }) => match anchor_of(p, rn, &st) { Some((c, ai)) => Sym::Target { anchor: c, tbl, esize, signed: sign_override.unwrap_or(signed), shift, hoisted, anchor_insn: ai }, None => Sym::Unk },
+                (Sym::Load { tbl, esize, signed, hoisted }, Sym::Const(c, ai)) if shift == 0 && !ext => Sym::Target { anchor: c, tbl, esize, signed, shift: 0, hoisted, anchor_insn: ai },
+                _ => Sym::Unk,
+            };
+            continue;
+        }
+        let mut dm = inf.defs as u32 & 0x7FFF_FFFF;
+        if matches!(inf.ctl, Ctl::Call(_) | Ctl::CallReg(_)) { dm |= 0x4007_FFFF }
+        for r in 0..31 { if (dm >> r) & 1 == 1 { st[r] = Sym::Unk; origin[r] = None } }
+    }
+    (st, bound, origin)
+}
+
 fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>, labelsets: bool) {
     let n = p.infos.len();
     let mut found: Vec<(u64, Sym, Option<u64>)> = Vec::new();
@@ -267,78 +359,33 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>, labelsets: bool) {
     for idx in 0..n {
         let Ctl::JumpReg(reg) = p.infos[idx].ctl else { continue };
         if !p.infos[idx].ok { continue }
-        // window start
-        let mut s = idx;
-        while s > 0 && idx - s < 40 {
-            // a join point ends the window: values computed before it may differ by path (nearest_const_def handles them)
-            if preds.contains_key(&(p.lo + 4 * s as u64)) { break }
-            let pi = &p.infos[s - 1];
-            if !pi.ok || matches!(pi.ctl, Ctl::Jump(_) | Ctl::Ret(_) | Ctl::JumpReg(_) | Ctl::Trap) { break }
-            s -= 1;
-        }
-        let mut st = [Sym::Unk; 32];
-        let memo: std::cell::RefCell<[Option<Option<u64>>; 32]> = std::cell::RefCell::new([None; 32]);
-        let ncd = |p: &Prog, from: u64, reg: usize, calls: &HashSet<u64>| -> Option<u64> { let mut m = memo.borrow_mut(); if m[reg].is_none() { m[reg] = Some(nearest_const_def(p, from, reg, calls, &preds)) } m[reg].unwrap() };
-        let mut bound: Option<u64> = None; let mut last_cmp: Option<(usize, u64)> = None;
-        // a window that starts at a join point reached only by one conditional branch (`cmp wN, #imm; b.ls table_code`)
-        // takes its bound from that compare
-        if let Some(ps) = preds.get(&(p.lo + 4 * s as u64)) {
-            let fall = s > 0 && p.infos[s - 1].ok && !matches!(p.infos[s - 1].ctl, Ctl::Jump(_) | Ctl::Ret(_) | Ctl::JumpReg(_) | Ctl::Trap);
-            if let ([b], false) = (ps.as_slice(), fall) {
-                let bk = ((b - p.lo) / 4) as usize; let bw = p.infos[bk].word;
-                if bw & 0xFF00_0010 == 0x5400_0000 {
-                    if let Some(ck) = (bk.saturating_sub(4)..bk).rev().find(|&j| p.infos[j].word & 0x7F80_001F == 0x7100_001F) {
-                        let imm = ((p.infos[ck].word >> 10) & 0xFFF) as u64;
-                        match bw & 15 { 9 => bound = Some(imm + 1), 3 => bound = Some(imm), _ => {} }
-                    }
-                }
-            }
-        }
-        for k in s..idx {
-            let inf = &p.infos[k]; let w = inf.word; let a = p.lo + 4 * k as u64;
-            let rd = (w & 31) as usize; let rn = ((w >> 5) & 31) as usize; let rm = ((w >> 16) & 31) as usize;
-            if w & 0x7F80_001F == 0x7100_001F { last_cmp = Some((k, ((w >> 10) & 0xFFF) as u64)); continue }
-            if w & 0xFF00_0010 == 0x5400_0000 { if let Some((ck, imm)) = last_cmp { if k - ck <= 4 { match w & 15 { 8 => bound = Some(imm + 1), 2 => bound = Some(imm), _ => {} } } } continue }
-            if let Some((r, v)) = inf.konst { st[r as usize] = Sym::Const(v, a); continue }
-            if w & 0xFFC0_0000 == 0x9100_0000 && rd != 31 {
-                let imm = ((w >> 10) & 0xFFF) as u64;
-                st[rd] = match st[rn] { Sym::Const(c, ai) => Sym::Const(c + imm, ai),
-                    _ if rn != 31 && !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1) => match ncd(p, p.lo + 4 * s as u64, rn, calls) { Some(c) => Sym::Const(c + imm, 0), None => Sym::Unk },
-                    _ => Sym::Unk }; continue;
-            }
-            if w & 0xFFE0_FFE0 == 0xAA00_03E0 && rd != 31 { st[rd] = if rm == 31 { Sym::Unk } else { st[rm] }; continue }
-            // ldr xd, [xn, #imm]: `goto *tbl[k]` with a constant k loads one slot of a label table
-            if w & 0xFFC0_0000 == 0xF940_0000 && rd != 31 {
-                let addr = (((w >> 10) & 0xFFF) as u64) * 8;
-                let (base, hoisted) = match st[rn] { Sym::Const(c, ai) => (Some(c), ai == 0), _ if rn != 31 => (ncd(p, p.lo + 4 * s as u64, rn, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1)), true), _ => (None, false) };
-                st[rd] = match base { Some(c) if p.elf.readonly(c + addr, 8) => Sym::Slot { addr: c + addr, hoisted }, _ => Sym::Unk };
-                continue;
-            }
-            if w & 0x3F20_0C00 == 0x3820_0800 && (w >> 26) & 1 == 0 && rd != 31 {
-                let size = w >> 30; let opc = (w >> 22) & 3; let sbit = (w >> 12) & 1;
-                let scaled_ok = (sbit == 1) || size == 0;
-                let (base, hoisted) = match st[rn] { Sym::Const(c, ai) => (Some(c), ai == 0), _ => (ncd(p, p.lo + 4 * s as u64, rn, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1)), true) };
-                st[rd] = match base { Some(c) if scaled_ok && (opc == 1 || opc == 2) => Sym::Load { tbl: c, esize: 1 << size, signed: opc == 2, hoisted }, _ => Sym::Unk };
-                continue;
-            }
-            if (w & 0xFF20_0000 == 0x8B00_0000 || w & 0xFFE0_0000 == 0x8B20_0000) && rd != 31 {
-                let ext = w & 0x0020_0000 != 0;
-                let (shift, sign_override) = if ext { let opt = (w >> 13) & 7; (((w >> 10) & 7) as u8, if opt == 3 || opt == 7 { None } else { Some(opt >= 4) }) } else { if (w >> 22) & 3 != 0 { st[rd] = Sym::Unk; continue } (((w >> 10) & 63) as u8, None) };
-                let anchor_of = |p: &Prog, r: usize, st: &[Sym; 32]| -> Option<(u64, u64)> { match st[r] { Sym::Const(c, ai) => Some((c, ai)), _ => ncd(p, p.lo + 4 * s as u64, r, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> r) & 1 == 1)).map(|c| (c, 0)) } };
-                st[rd] = match (st[rn], st[rm]) {
-                    (_, Sym::Load { tbl, esize, signed, hoisted }) => match anchor_of(p, rn, &st) { Some((c, ai)) => Sym::Target { anchor: c, tbl, esize, signed: sign_override.unwrap_or(signed), shift, hoisted, anchor_insn: ai }, None => Sym::Unk },
-                    (Sym::Load { tbl, esize, signed, hoisted }, Sym::Const(c, ai)) if shift == 0 && !ext => Sym::Target { anchor: c, tbl, esize, signed, shift: 0, hoisted, anchor_insn: ai },
-                    _ => Sym::Unk,
-                };
-                continue;
-            }
-            let mut dm = inf.defs as u32 & 0x7FFF_FFFF;
-            if matches!(inf.ctl, Ctl::Call(_) | Ctl::CallReg(_)) { dm |= 0x4007_FFFF }
-            for r in 0..31 { if (dm >> r) & 1 == 1 { st[r] = Sym::Unk } }
-        }
         let a = p.lo + 4 * idx as u64;
-        found.push((a, st[reg as usize], bound));
+        let (st, bound, origin) = window_state(p, idx, calls, &preds);
+        let sym = st[reg as usize];
+        if let (Sym::Unk, Some(off)) = (sym, origin[reg as usize]) {
+            // the target was reloaded from a stack slot written outside the window (a switch target computed in one
+            // block and kept in a spill slot): every store to that slot in the function must hold a table target,
+            // and the br gets the union of their tables
+            let Some((fs, fe)) = p.elf.fde_of(a) else { continue };
+            let mut parts = Vec::new(); let mut all = true;
+            let (k0, k1) = (((fs.max(p.lo) - p.lo) / 4) as usize, (((fe.min(p.hi)) - p.lo) / 4) as usize);
+            for j in k0..k1.min(n) {
+                let w = p.infos[j].word;
+                if !p.infos[j].ok || (w >> 5) & 31 != 31 { continue }
+                let r = match w & 0xFFC0_0000 {
+                    0xF900_0000 if ((w >> 10) & 0xFFF) as u64 * 8 == off => (w & 31) as usize,
+                    0xA900_0000 | 0xA980_0000 | 0xA880_0000 => { let pi = ((((w >> 15) & 0x7F) as i64) << 57 >> 54) as u64; if w & 0xFFC0_0000 != 0xA900_0000 && pi != 0 { all = false; continue } if pi == off { (w & 31) as usize } else if pi.wrapping_add(8) == off { ((w >> 10) & 31) as usize } else { continue } }
+                    _ => continue,
+                };
+                let (st2, b2, _) = window_state(p, j, calls, &preds);
+                match st2[r] { s @ (Sym::Target { .. } | Sym::Load { esize: 8, .. }) => parts.push((s, b2)), _ => all = false }
+            }
+            if all && !parts.is_empty() { for (s, b) in parts { found.push((a, s, b)) } }
+            continue;
+        }
+        found.push((a, sym, bound));
     }
+    let mut failed: HashSet<u64> = HashSet::new();
     let mut starts: BTreeSet<u64> = BTreeSet::new();
     for (_, s, _) in &found { match s { Sym::Load { tbl, .. } | Sym::Target { tbl, .. } => { starts.insert(*tbl); } _ => {} } }
     for (a, s, bound) in found {
@@ -362,9 +409,14 @@ fn resolve_tables(p: &mut Prog, calls: &HashSet<u64>, labelsets: bool) {
             if !p.intext(t) || !p.info(t).ok { if bound.is_some() { okay = false } break }
             targets.push(t); k += 1;
         }
-        if !okay || targets.is_empty() { p.unresolved_tablelike.push(a); continue }
-        p.tables.insert(a, Table { labelset: false, targets, tbl, esize, absolute, bounded: bound.is_some(), hoisted, anchor_insn });
+        if !okay || targets.is_empty() { failed.insert(a); p.unresolved_tablelike.push(a); continue }
+        // several entries for one site (a reloaded spill slot written from several tables): the union of their targets
+        match p.tables.get_mut(&a) {
+            Some(t) => { for x in targets { if !t.targets.contains(&x) { t.targets.push(x) } } }
+            None => { p.tables.insert(a, Table { labelset: false, targets, tbl, esize, absolute, bounded: bound.is_some(), hoisted, anchor_insn }); }
+        }
     }
+    for a in failed { p.tables.remove(&a); }
 }
 
 // ------------------------------------------------------------------ functions and CFG
