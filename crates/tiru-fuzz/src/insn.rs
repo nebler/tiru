@@ -86,7 +86,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
     let t0 = Instant::now();
     let fdir = o.out.join("failures");
     std::fs::create_dir_all(&fdir).map_err(|e| e.to_string())?;
-    let (mut ncases, mut nfail, mut ninsn) = (0usize, 0usize, 0usize);
+    let (mut ncases, mut nfail, mut ninsn, mut nflaky) = (0usize, 0usize, 0usize, 0usize);
     let mut round = 0;
     while round < o.rounds && t0.elapsed() < o.time {
         let batches: Vec<Vec<Case>> = (0..o.elfs).map(|_| (0..o.cases).map(|_| { let len = 1 + r.below(2 * o.len as u64) as usize; Case::gen(r.fork(), len, &o.only) }).collect()).collect();
@@ -104,7 +104,13 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                 ncases += 1; ninsn += c.seq.len();
                 if !fails(p) { continue }
                 nfail += 1; round_fail = true;
-                if !fails(&rerun_one(c)?) { println!("case {:#x} (batch {b}, case {k}) fails only next to the other cases of its ELF:\n{}", c.seed, report(c, None, p, k)); continue }
+                if !fails(&rerun_one(c)?) {
+                    // not reproducible alone: run its whole batch again; passing now means native nondeterminism (a
+                    // store-exclusive may fail spuriously when the CPU is interrupted between ldxr and stxr)
+                    let again = run_batches(&dir.join(format!("again{b}")), &batches[b..b + 1])?;
+                    if !fails(&again[0][k]) { nfail -= 1; nflaky += 1; println!("flaky case {:#x} (passes when run again; spurious store-exclusive failure?)", c.seed); continue }
+                    println!("case {:#x} (batch {b}, case {k}) fails only next to the other cases of its ELF:\n{}", c.seed, report(c, None, p, k)); continue
+                }
                 let m = if o.minimize { Some(minimize(c, &dir.join(format!("b{b}c{k}")))?) } else { None };
                 let txt = report(c, m.as_ref(), p, k);
                 let f = fdir.join(format!("{:016x}.txt", c.seed));
@@ -114,7 +120,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
         }
         if !round_fail { let _ = std::fs::remove_dir_all(&dir); }
         round += 1;
-        println!("round {round}: {ncases} cases ({ninsn} instructions) compared, {nfail} failing, {:.0} s", t0.elapsed().as_secs_f64());
+        println!("round {round}: {ncases} cases ({ninsn} instructions) compared, {nfail} failing, {nflaky} flaky, {:.0} s", t0.elapsed().as_secs_f64());
     }
     Ok(nfail)
 }
