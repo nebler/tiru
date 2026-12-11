@@ -515,7 +515,7 @@ impl Ctx<'_> {
             0 | 1 => { // three same, integer/logic
                 // (u, opcode, allowed sizes mask, mnemonic(s))
                 let forms: &[(u32, u32, u32, &str)] = &[(0, 3, 0xF, "logic0"), (1, 3, 0xF, "logic1"), (0, 16, 0xF, "add"), (1, 16, 0xF, "sub"), (1, 17, 0xF, "cmeq"), (0, 17, 0xF, "cmtst"),
-                    (1, 6, 7, "cmhi"), (1, 7, 7, "cmhs"), (0, 6, 0xF, "cmgt"), (0, 7, 0xF, "cmge"), (0, 19, 6, "mul"), (0, 18, 6, "mla"), (1, 18, 6, "mls"),
+                    (1, 6, 0xF, "cmhi"), (1, 7, 0xF, "cmhs"), (0, 6, 0xF, "cmgt"), (0, 7, 0xF, "cmge"), (0, 19, 6, "mul"), (0, 18, 6, "mla"), (1, 18, 6, "mls"),
                     (1, 12, 7, "umax"), (1, 13, 7, "umin"), (0, 12, 7, "smax"), (0, 13, 7, "smin"), (1, 20, 7, "umaxp"), (1, 21, 7, "uminp"), (0, 20, 7, "smaxp"), (0, 21, 7, "sminp"), (0, 23, 0xF, "addp"),
                     (0, 8, 0xF, "sshl"), (1, 8, 0xF, "ushl")];
                 let (u, opc, sizes, mn) = self.r.pick(forms);

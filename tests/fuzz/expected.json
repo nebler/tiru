@@ -139,7 +139,7 @@
    ]
   },
   "insn2.elf": {
-   "elf": "cd16a04cfb3798d27b7621f1",
+   "elf": "355b252551fcd4026cdc1b11",
    "records": [
     "76e427e899c609715a101239",
     "df5f27c1378c30fdb5436b5f",
@@ -188,7 +188,7 @@
     "16f5329a241e1ae32b214fb1",
     "d79d93fc7a307683c75b0323",
     "271218b25f8013bc3c9f7481",
-    "8caa29e99efd71321e60e3c2",
+    "5c3353c33cb63353215cce8b",
     "a32643f3a0c39a2f89bd95b7",
     "f09d6797d9f7f4c72ab40b44",
     "143abb98c7b5505626e182be",
@@ -277,12 +277,13 @@
    ]
   },
   "regress.elf": {
-   "elf": "84732ced12f1fec3aab2f066",
+   "elf": "f91b78d84d3b874c88f9c2b0",
    "records": [
     "d100de5e712034b15ae658f6",
     "22e03c733f61400a966db5ae",
     "6f038780441310cc9d5b415d",
-    "4fe606dda5943f890576fce9"
+    "4fe606dda5943f890576fce9",
+    "71465b852ebe3c151a97d2ce"
    ]
   }
  },

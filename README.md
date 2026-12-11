@@ -63,9 +63,9 @@ round 6 binaries and on binaries rebuilt from source by `programs/fetch.ts` alik
 | `quickjs-bellard`, `quickjs-ng` | t1.js plus the engines' own test files (8 + 23 cases) | the same ELFs on native arm64 Linux (Docker), `tests/record-native.ts` |
 | `browser-host` | Lua and the sqlite file database through `host/memfs.ts` (the browser path) | as above |
 | `neon` | 116 NEON instructions × 6 inputs in inline asm, one line per result | the program run natively on the Mac; the first 510 lines are round 6's recording |
-| `fuzz` | 260 fixed-seed random instruction-sequence cases and regressions, 50 compiled random C programs (6 seeds at -O0..-O3, the programs of the bugs the fuzzers found); needs zig | the same ELFs on native arm64 Linux (Docker), `node tests/record-native.ts fuzz` |
+| `fuzz` | 256 fixed-seed random instruction-sequence cases and 5 regressions, 50 compiled random C programs (6 seeds at -O0..-O3, the programs of the bugs the fuzzers found); needs zig | the same ELFs on native arm64 Linux (Docker), `node tests/record-native.ts fuzz` |
 
-All **1958 / 1958** checks pass. A failure prints where the output first differs. The fuzzers behind the `fuzz` group
+All **1961 / 1961** checks pass. A failure prints where the output first differs. The fuzzers behind the `fuzz` group
 run with a time budget: `target/release/tiru-fuzz all --time 600` (details, and the bugs they found, in
 `docs/testing.md`).
 

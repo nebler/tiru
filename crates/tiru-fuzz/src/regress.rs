@@ -18,6 +18,10 @@ pub const INSN: &[(&str, u64, &[u32])] = &[
      &[0xd2ef_fe00, 0x9e67_000d, 0x2f00_e40e, 0x1e6e_1002, 0x1f6e_09af, 0xd2f0_0000, 0x9e67_0010, 0x1f6e_41d1, 0x1f6e_89b2, 0x1f4e_89b3, 0x1e2e_1009, 0x1f29_2534, 0x1f62_0835]),
     // adr x0, #12 (makes the cbz below a function entry: a split point) ; cmp x1, x2 ; nop ; cbz x3, #8 ; nop ; cset w4, lt
     ("condition flags survive a split point followed by a conditional branch before their use", 5, &[0x1000_0060, 0xeb02_003f, 0xd503_201f, 0xb400_0043, 0xd503_201f, 0x1a9f_a7e4]),
+    // movz x0, #1 ; movn x1, #0 ; movz x2, #0x8000, lsl #48 ; dup v0.2d, x0 ; ins v0.d[1], x1 ; dup v1.2d, x2 ; ins v1.d[1], x0 ;
+    // cmhi v2.2d, v0.2d, v1.2d ; cmhi v3.2d, v1.2d, v0.2d ; cmhs v4.2d, v0.2d, v1.2d ; cmhs v5.2d, v0.2d, v0.2d ; cmhi v6.2d, v0.2d, v0.2d
+    ("cmhi/cmhs on 64-bit lanes (clang autovectorises unsigned 64-bit compares; Wasm has no unsigned i64x2 compare)", 3,
+     &[0xd280_0020, 0x9280_0001, 0xd2f0_0002, 0x4e08_0c00, 0x4e18_1c20, 0x4e08_0c41, 0x4e18_1c01, 0x6ee1_3402, 0x6ee0_3423, 0x6ee1_3c04, 0x6ee0_3c05, 0x6ee0_3406]),
 ];
 
 /// seeds of generated C programs that found control-flow bugs (switch tables found through copies and far spills,

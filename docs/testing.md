@@ -6,7 +6,7 @@ tiru is tested differentially: the same static arm64 Linux ELF runs natively (ar
 | layer | what | command |
 |---|---|---|
 | program suite | Lua, sqlite3, jq, two QuickJS engines, the NEON inline-asm test | `node tests/suite.ts` |
-| fixed-seed fuzz cases | 260 instruction-sequence cases (incl. regressions) and 50 compiled C programs (incl. regressions), recorded natively | `node tests/suite.ts --only fuzz` (part of the full suite) |
+| fixed-seed fuzz cases | 261 instruction-sequence cases (incl. 5 regressions) and 50 compiled C programs (incl. regressions), recorded natively | `node tests/suite.ts --only fuzz` (part of the full suite) |
 | instruction fuzzer | random A64 sequences, minimised on failure | `tiru-fuzz insn --time 300` |
 | control-flow fuzzer | random C programs at -O0..-O3, reduced on failure | `tiru-fuzz cfg --time 300` |
 | both | half the budget each | `tiru-fuzz all --time 600` |
@@ -118,8 +118,9 @@ generator or adding a regression, re-record natively with `node tests/record-nat
 | 11 | cfg | a spilled switch target reloaded more than 40 instructions above the `br`, or computed ~70 instructions before its spill: trap | `Find spilled switch targets reloaded far from their computation` |
 | 12 | cfg | a hoisted table base copied back and forth between two registers in a loop exhausted the bounded copy-following: trap | `Table bases: follow register copies as a search state, not by recursion` |
 | 13 | cfg | a switch target computed long before its `br` and kept in a register; a table bound taken from a compare of an unrelated register truncated the table: trap | `Switch tables: union fallback for far-computed targets, uncertain bounds` |
+| 14 | cfg | `cmhi`/`cmhs` on 64-bit lanes (clang's autovectorised unsigned 64-bit compares) were not lifted: trap | `lift: cmhi/cmhs on 64-bit lanes` |
 
-Each fix has a regression: bugs 1-4 as raw sequences in `regress.rs`, 5-9 as C programs in `tests/fuzz/regress/`; 10-13 by the generated programs that found them, compiled at -O1 by the suite (`CFG_SEEDS` in `regress.rs`; each traps on the build before its fix).
+Each fix has a regression: bugs 1-4 and 14 as raw sequences in `regress.rs`, 5-9 as C programs in `tests/fuzz/regress/`; 10-13 by the generated programs that found them, compiled at -O1 by the suite (`CFG_SEEDS` in `regress.rs`; each traps on the build before its fix).
 
 Bugs 5-13 are all one theme: tiru recovers jump tables by pattern-matching the code above each `br`, and clang at
 -O1..-O3 on large functions produces shapes the program suite never showed (tail-merged dispatch, spills, copies,
