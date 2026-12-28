@@ -93,3 +93,13 @@ Run `node tests/runner.ts` with Alpine installed. Run `node tests/suite.ts` norm
 and again with `TIRU_TEST_SOCKET=out/tiru.sock node tests/suite.ts` against a running
 service. The browser MemFs and cold startup guards still test their original paths.
 Use a default translator build without TIRU_FLAGS for the service comparison.
+
+For the macOS benchmark, use an otherwise idle daemon started with TIRU_WORKERS=8,
+after the normal suite has translated the guests. Run e.g.
+`PID=$server WIDTHS=1,4,8 python3 tests/repeat.py lua cold,cache,native,service`.
+Guest choices are lua, jq, sqlite3, qjs and python. Each JSON line reports a wave
+of concurrent clients, including individual latencies and aggregate CPU. Divide
+wave CPU by client count for amortized CPU. The script alternates modes, warms the
+service and compile cache and verifies every reply. CPU is wait4 for the children
+plus the daemon's process-wide CPU delta, including background work since the prior
+service wave. Use a separate run for initial translation and daemon startup.
