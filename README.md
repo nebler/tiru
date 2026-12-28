@@ -144,7 +144,8 @@ What is left between cold and warm is mostly TurboFan compiling the hot function
 Two things in the translator matter most for that: big interpreter loops become **loop functions** that tail-call
 themselves every 4096 back-edges (Wasm has no on-stack replacement, so a loop that runs for the whole activation
 would otherwise stay in Liftoff code), and jump tables switch on the guest's table index (V8's compile time grows
-faster than linearly in br_table size).
+faster than linearly in br_table size). With `--no-tailcalls`, a small loop in the caller re-enters the loop
+function at the same interval without growing the Wasm stack.
 
 ## Current limits
 
