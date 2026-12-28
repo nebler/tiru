@@ -42,7 +42,25 @@ function finish(status: string, notice = "") {
   $("status").textContent = status; $("notice").textContent = notice;
   stop.disabled = true; run.disabled = !file;
 }
+function explain(raw: string) {
+  if (/stack size|stack overflow|too much recursion/i.test(raw)) return "The program ran out of call stack space.";
+  if (/null function|signature mismatch|indirect call|table (index|out of bounds)/i.test(raw)) return "The program jumped to an address that Tiru could not resolve.";
+  if (/guest trap|unreachable/i.test(raw)) return "An unsupported instruction or unresolved jump stopped the program.";
+  if (/futex|no thread can run/i.test(raw)) return "The program is waiting for a thread that cannot run with Tiru’s cooperative scheduling.";
+  if (/memory limit|failed to grow|out of memory/i.test(raw)) return "The program needs more memory than this tab can provide.";
+  if (/out of bounds|RangeError/i.test(raw)) return "The program tried to access memory outside the available range.";
+  if (/output exceeded/i.test(raw)) return "The program wrote more than the 64 KiB output limit.";
+  if (/system call limit/i.test(raw)) return "The program reached the limit of 100,000 system calls.";
+  if (/CompileError/i.test(raw)) return "The browser could not compile the translated program.";
+  return "Tiru could not finish running this program.";
+}
+function details(raw: string) {
+  $("details").hidden = !raw;
+  ($("details") as HTMLDetailsElement).open = false;
+  $("raw").textContent = raw;
+}
 function start() {
+  details("");
   finish("Preparing");
   output.replaceChildren();
   const term = new Term(output);
@@ -81,12 +99,14 @@ function start() {
       } else if (m.t === "exit") {
         term.appendText(stdout.decode()); term.appendText(stderr.decode(), "err");
         $("runtime").textContent = time(m.ms);
-        const messages = [];
-        if (m.code === 70 && output.textContent?.includes("guest trap at"))
-          messages.push("An unsupported instruction or unresolved jump stopped the program. See the address above.");
-        if (m.missing.length) messages.push("Unsupported Linux system call(s): " + m.missing.join(", ") + ". The program received ENOSYS.");
-        finish("Exit " + m.code, messages.join(" "));
-      } else if (m.t === "error") finish("Stopped", m.msg);
+        const raw = m.failure ?? "";
+        const missing = m.missing.length ? "Linux returned ENOSYS for system calls " + m.missing.join(", ") + "." : "";
+        if (m.code) details([raw, missing].filter(Boolean).join("\n"));
+        finish("Exit " + m.code, raw ? explain(raw) : m.code ? "The program exited with status " + m.code + "." : "");
+      } else if (m.t === "error") {
+        details(m.msg);
+        finish("Stopped", m.notice ?? explain(m.msg));
+      }
     };
     w.postMessage({ t: "local", file, inputs: files, run: { t: "run", id: 1, argv, stdin: new TextEncoder().encode(stdin.value) } });
   } catch (e) { finish("Stopped", e instanceof Error ? e.message : String(e)); }

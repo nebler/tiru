@@ -42,7 +42,10 @@ self.onmessage = async (ev: MessageEvent<Load | RunMsg | Local>) => {
       for (const f of m.inputs) files["/" + f.name] = new Uint8Array(await f.arrayBuffer());
       progress("Running");
       runOne({ ...m.run, files }, true);
-    } catch (e) { post({ t: "error", msg: e instanceof Error ? e.message : String(e) }); }
+    } catch (e) {
+      // translate() uses plain Error for its user-facing validation messages.
+      post({ t: "error", msg: String(e), notice: e instanceof Error && e.constructor === Error ? e.message : undefined });
+    }
     return;
   }
   if (m.t === "load") {
@@ -100,16 +103,16 @@ function runOne(m: RunMsg, local = false) {
     sleep: sleepCell ? (ms) => { Atomics.wait(sleepCell, 0, 0, ms); } : undefined,
   });
   const t0 = performance.now();
-  let code: number;
+  let code: number, failure: string | undefined;
   try {
     if (meta.pic) host.bootDynamic({ mod, meta });
     else host.boot(new WebAssembly.Instance(mod, host.imports()));
-    code = host.run();
+    code = host.run(); failure = host.failure;
   }
-  catch (e) { emit(2)(new TextEncoder().encode(`[host] ${e}\n`)); code = 70; }
+  catch (e) { failure = String(e); emit(2)(new TextEncoder().encode(`[host] ${e}\n`)); code = 70; }
   const ms = performance.now() - t0;
   flush();
   const files: Record<string, Uint8Array> = {};
   for (const p of m.readBack ?? []) { try { files[p] = fs.readFile(p).slice(); } catch { /* missing */ } }
-  post({ t: "exit", id: m.id, code, ms, files, missing: [...missing] });
+  post({ t: "exit", id: m.id, code, ms, files, failure, missing: [...missing] });
 }

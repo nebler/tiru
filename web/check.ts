@@ -103,6 +103,21 @@ async function checkLocal() {
     } else ok(name + " download", false);
   }
   await p.fill("#args", ""); await p.fill("#stdin", "");
+  // Optional release binaries, kept outside the repository.
+  for (const [name, argv, input, content, expected] of [
+    ["fd", "hello", "hello.txt", "hello world\n", "hello.txt"],
+    ["just", "--list", "justfile", "hello:\n    echo hello\n", "    hello"],
+  ]) {
+    const binary = process.env["TIRU_CHECK_" + name.toUpperCase()];
+    if (!binary) continue;
+    await p.fill("#args", argv);
+    await p.setInputFiles("#inputs", [file(input, Buffer.from(content))]);
+    await drop(binary);
+    const output = await result();
+    ok("drop " + name, await p.textContent("#status") === "Exit 0" && output.includes(expected)
+      && !await p.textContent("#notice"), output.slice(-300));
+  }
+  await p.fill("#args", ""); await p.setInputFiles("#inputs", []);
   const x86 = executable(0); x86.writeUInt16LE(62, 18);
   const narrow = executable(0); narrow[4] = 1;
   const dynamic = executable(...Array(12).fill(0));
@@ -112,14 +127,21 @@ async function checkLocal() {
     [Buffer.from("hello"), "isn’t an ELF"], [x86, "x86-64"], [narrow, "32-bit"],
     [Buffer.from([207, 250, 237, 254]), "macOS"], [dynamic, "/lib/ld-linux-aarch64.so.1"],
     [executable(0).subarray(0, 65), "malformed"], [Buffer.alloc(16 * 1024 * 1024 + 1), "too large"],
-    [executable(0x4d60e940), "unsupported instruction"],
-    // mov x8, #999; svc 0; mov x0, #0; mov x8, #93; svc 0
-    [executable(0xd2807ce8, 0xd4000001, 0xd2800000, 0xd2800ba8, 0xd4000001), "system call(s): 999"],
+    [executable(0), "unsupported instruction"],
+    [executable(0x94000000), "call stack space"],
+    [executable(0x10000009, 0x91001129, 0xd61f0120), "could not resolve"],
   ] as const) {
     await drop(input);
     const notice = await p.textContent("#notice");
     ok("drop " + message, notice.includes(message), notice);
   }
+  ok("raw trap details", !!(await p.textContent("#raw")) && await p.isVisible("#details"));
+  // LD4R from sp, CMHI, pipe2(sp, 0), exit with the syscall result.
+  await drop(executable(0x4d60ebe0, 0x7ee03422, 0x910003e0, 0xd2800001, 0xd2800768, 0xd4000001, 0xd2800ba8, 0xd4000001));
+  ok("replicate load, scalar compare and pipe", await p.textContent("#status") === "Exit 0");
+  // Unknown syscall 999 followed by a successful fallback.
+  await drop(executable(0xd2807ce8, 0xd4000001, 0xd2800000, 0xd2800ba8, 0xd4000001));
+  ok("handled ENOSYS stays quiet", await p.textContent("#status") === "Exit 0" && !await p.textContent("#notice") && !await p.isVisible("#details"));
   await p.setInputFiles("#binary", file("loop", executable(0x14000000)));
   await p.waitForFunction(() => document.querySelector("#status")!.textContent!.startsWith("Running"));
   await p.click("#stop"); ok("stop infinite loop", await p.textContent("#status") === "Stopped");
