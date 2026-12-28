@@ -8,6 +8,7 @@ import zlib from "node:zlib";
 import { LinuxHost } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
 import { ModuleCache, loadProgram, rootProgram, runNode, type Program } from "../host/node.ts";
+import { serviceRun } from "./service.ts";
 import { runFuzzGroup } from "./fuzz/group.ts";
 import { DEFAULT_ENV, T, alpineCases, alpineRoot, jqDiffCases, jqTestFiles, outDir, prepareAlpineWork, programsBin, quickjsCases, root, workDir, type Run } from "./cases.ts";
 
@@ -22,6 +23,7 @@ function prog(name: string): Program {
   return progs.get(name)!;
 }
 function run(name: string, r: Run) {
+  if (process.env.TIRU_TEST_SOCKET) return serviceRun(path.join(programsBin, `${name}.guest`), { argv0: name, ...r });
   return runNode(prog(name), {
     argv: [r.argv0 ?? name, ...r.args], cwd: r.cwd, env: r.env ?? DEFAULT_ENV, tty: r.tty,
     stdin: r.stdinFile ? { path: r.stdinFile } : { bytes: new Uint8Array(0) },
@@ -173,8 +175,8 @@ function alpine(g: Group, group: string) {
   prepareAlpineWork(group);
   const cache = new ModuleCache(); const progs = new Map<string, Program>();
   for (const c of alpineCases().filter((c) => c.group === group)) {
-    if (!progs.has(c.prog)) progs.set(c.prog, rootProgram(alpineRoot, c.prog, cache));
-    const r = runNode(progs.get(c.prog)!, { argv: [c.prog, ...c.args], cwd: c.cwd, env: c.env ?? DEFAULT_ENV, stdin: c.stdin ? { path: c.stdin } : { bytes: new Uint8Array(0) } });
+    if (!process.env.TIRU_TEST_SOCKET && !progs.has(c.prog)) progs.set(c.prog, rootProgram(alpineRoot, c.prog, cache));
+    const r = process.env.TIRU_TEST_SOCKET ? serviceRun(c.prog, { ...c, stdinFile: c.stdin }, true) : runNode(progs.get(c.prog)!, { argv: [c.prog, ...c.args], cwd: c.cwd, env: c.env ?? DEFAULT_ENV, stdin: c.stdin ? { path: c.stdin } : { bytes: new Uint8Array(0) } });
     const w = want.cases[c.name];
     const err = !w ? "no native recording (node tests/record-native.ts alpine)" : r.code !== w.code ? `exit ${r.code}, want ${w.code}: ${r.stderr.toString().slice(0, 300)}` : sameBytes(r.stdout, w.out, c.maskHeap) ?? sameBytes(r.stderr, w.err);
     const n = c.count ?? 1; g.r.total += n; if (err) g.r.failures.push({ name: c.name, msg: err }); else g.r.passed += n;
