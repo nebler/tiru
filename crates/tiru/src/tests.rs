@@ -172,3 +172,23 @@ fn pic_adds_load_base() {
         assert!(!has(false), "{what}: static output reads the load base");
     }
 }
+
+#[test]
+fn sparse_table_keeps_guest_order_and_remaps_both_target_lists() {
+    use crate::{Block, Func, Ix, Term, recompute_succs, restrict};
+    let block = |start, term| Block { start, end: start + 4, term, has_term_insn: true, succs: vec![] };
+    let table = Term::Table {
+        reg: 0,
+        slots: [(0x40000000, 1), (12, 3)].into(),
+        ix: Some(Ix { reg: 1, ext: 0, slots: vec![Some(1), None, Some(3), Some(1)] }),
+    };
+    let mut f = Func { entry: 4, blocks: vec![
+        block(4, table), block(0x40000000, Term::Trap), block(8, Term::Trap), block(12, Term::Trap),
+    ] };
+    recompute_succs(&mut f);
+    assert_eq!(f.blocks[0].succs, [3, 1]);
+    let g = restrict(&f, 0, true);
+    let Term::Table { slots, ix: Some(ix), .. } = &g.blocks[1].term else { panic!() };
+    assert_eq!(*slots, [(12, 3), (0x40000000, 2)].into());
+    assert_eq!(ix.slots, [Some(2), None, Some(3), Some(2)]);
+}
