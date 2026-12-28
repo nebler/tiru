@@ -681,7 +681,7 @@ fn switch_targets_in(p: &Prog, f: (u64, u64), calls: &HashSet<u64>, preds: &Hash
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Edge { Blk(usize), Tail(u64), Via(usize, u32) }
 #[derive(Clone, Debug)]
-enum Term { Jump(Edge), Cond(Edge, Edge), Resume(Edge), Table { reg: u8, lo: u64, slots: Vec<Option<usize>>, ix: Option<Ix> }, IndTail(u8), Ret(u8), Trap, Halt, Switch(Vec<usize>), TableJump(u8, Edge) }
+enum Term { Jump(Edge), Cond(Edge, Edge), Resume(Edge), Table { reg: u8, slots: BTreeMap<u64, usize>, ix: Option<Ix> }, IndTail(u8), Ret(u8), Trap, Halt, Switch(Vec<usize>), TableJump(u8, Edge) }
 /// a jump table's guest index: where it is (JK: the local the table load's index register is saved to, at the
 /// load, which is in the same block), its extension (0 u32, 1 i32, 2 u64, 3 i64) and the target block per index
 /// (None: a target outside the function). Dispatch switches on it, so the br_table has one entry per table entry
@@ -707,7 +707,7 @@ fn recompute_succs(f: &mut Func) {
         let mut succs = Vec::new();
         match &b.term { Term::Jump(e) | Term::TableJump(_, e) => { if let Some(k) = edge_tgt(e) { succs.push(k) } } Term::Cond(a, c) => { if let Some(k) = edge_tgt(a) { succs.push(k) } if let Some(k) = edge_tgt(c) { succs.push(k) } }
             Term::Resume(e) => { if let Some(k) = edge_tgt(e) { succs.push(k) } }
-            Term::Table { slots, .. } => { let mut seen = HashSet::new(); for s in slots.iter().flatten() { if seen.insert(*s) { succs.push(*s) } } }
+            Term::Table { slots, .. } => { let mut seen = HashSet::new(); for s in slots.values() { if seen.insert(*s) { succs.push(*s) } } }
             Term::Switch(t) => { let mut seen = HashSet::new(); for s in t { if seen.insert(*s) { succs.push(*s) } } } _ => {} }
         b.succs = succs;
     }
@@ -770,7 +770,7 @@ fn fix_irreducible(f: &mut Func) -> u32 {
             let mut term = f.blocks[bi].term.clone();
             match &mut term {
                 Term::Jump(e) | Term::TableJump(_, e) => fixe(e), Term::Cond(a, c) => { fixe(a); fixe(c) }
-                Term::Table { slots, ix, .. } => { for s in slots.iter_mut().chain(ix.iter_mut().flat_map(|x| x.slots.iter_mut())) { if let Some(k) = *s { if let Some(i) = idx_of(k) { let t = *tramp.entry(k).or_insert_with(|| { f.blocks.push(Block { start: 0, end: 0, term: Term::Jump(Edge::Via(d, i)), has_term_insn: false, succs: Vec::new() }); f.blocks.len() - 1 }); *s = Some(t) } } } }
+                Term::Table { slots, ix, .. } => { for s in slots.values_mut().chain(ix.iter_mut().flat_map(|x| x.slots.iter_mut().flatten())) { let k = *s; if let Some(i) = idx_of(k) { let t = *tramp.entry(k).or_insert_with(|| { f.blocks.push(Block { start: 0, end: 0, term: Term::Jump(Edge::Via(d, i)), has_term_insn: false, succs: Vec::new() }); f.blocks.len() - 1 }); *s = t } } }
                 Term::Switch(ts) => { for s in ts.iter_mut() { if let Some(i) = idx_of(*s) { let k = *s; let t = *tramp.entry(k).or_insert_with(|| { f.blocks.push(Block { start: 0, end: 0, term: Term::Jump(Edge::Via(d, i)), has_term_insn: false, succs: Vec::new() }); f.blocks.len() - 1 }); *s = t } } }
                 _ => {}
             }
@@ -854,7 +854,7 @@ fn restrict(f: &Func, root: usize, loop_entry: bool) -> Func {
         let mut b = f.blocks[k].clone();
         match &mut b.term {
             Term::Jump(e) | Term::TableJump(_, e) | Term::Resume(e) => me(e), Term::Cond(a, c) => { me(a); me(c) }
-            Term::Table { slots, ix, .. } => { for x in slots.iter_mut().chain(ix.iter_mut().flat_map(|x| x.slots.iter_mut())).flatten() { *x = map[*x] } }
+            Term::Table { slots, ix, .. } => { for x in slots.values_mut().chain(ix.iter_mut().flat_map(|x| x.slots.iter_mut().flatten())) { *x = map[*x] } }
             Term::Switch(ts) => { for x in ts.iter_mut() { *x = map[*x] } }
             _ => {}
         }
@@ -873,7 +873,7 @@ fn cut_loop(f: &Func, h: usize) -> Option<Func> {
     for b in g.blocks.iter_mut() {
         match &mut b.term {
             Term::Jump(e) | Term::TableJump(_, e) => to(e), Term::Cond(a, c) => { to(a); to(c) }
-            Term::Table { slots, ix, .. } => { if slots.contains(&Some(h)) || ix.as_ref().is_some_and(|x| x.slots.contains(&Some(h))) { return None } }
+            Term::Table { slots, ix, .. } => { if slots.values().any(|&b| b == h) || ix.as_ref().is_some_and(|x| x.slots.contains(&Some(h))) { return None } }
             Term::Switch(ts) => { if ts.contains(&h) { return None } }
             _ => {}
         }
@@ -985,14 +985,14 @@ fn discover_once(p: &Prog, seeds: &BTreeSet<u64>, noret: &HashSet<u64>, stats: &
                 Ctl::Jump(t) => (Term::Jump(edge(t)), true),
                 Ctl::Cond(t) => (Term::Cond(edge(t), edge(b.end)), true),
                 Ctl::JumpReg(r) => match p.tables.get(&last) {
-                    // slots span only the targets that stay in this function (others go to the default arm)
+                    // Keep only populated addresses in guest order. Computed gotos may repeat
+                    // the same widely spaced targets at hundreds of branch sites.
                     Some(tb) if tb.targets.iter().any(|&t| matches!(edge(t), Edge::Blk(_))) => {
-                        let inner = || tb.targets.iter().copied().filter(|&t| matches!(edge(t), Edge::Blk(_)));
-                        let lo = inner().min().unwrap(); let hi = inner().max().unwrap();
-                        let mut slots = vec![None; ((hi - lo) / 4 + 1) as usize];
-                        for &t in &tb.targets { if let Edge::Blk(k) = edge(t) { slots[((t - lo) / 4) as usize] = Some(k) } }
+                        let slots = tb.targets.iter().filter_map(|&t| match edge(t) {
+                            Edge::Blk(k) => Some((t, k)), _ => None,
+                        }).collect();
                         let ix = tb.index.filter(|&(_, _, ld)| ld >= b.start && ld < last).map(|(_, ext, _)| Ix { reg: JK, ext, slots: tb.targets.iter().map(|&t| match edge(t) { Edge::Blk(k) => Some(k), _ => None }).collect() });
-                        (Term::Table { reg: r, lo, slots, ix }, true) }
+                        (Term::Table { reg: r, slots, ix }, true) }
                     _ => (Term::IndTail(r), true),
                 },
                 Ctl::Ret(r) => (Term::Ret(r), true),
@@ -1003,7 +1003,7 @@ fn discover_once(p: &Prog, seeds: &BTreeSet<u64>, noret: &HashSet<u64>, stats: &
             } };
             let mut succs = Vec::new();
             match &term { Term::Jump(Edge::Blk(k)) => succs.push(*k), Term::Cond(a, c) => { if let Edge::Blk(k) = a { succs.push(*k) } if let Edge::Blk(k) = c { succs.push(*k) } }
-                Term::Table { slots, .. } => { let mut seen = HashSet::new(); for s in slots.iter().flatten() { if seen.insert(*s) { succs.push(*s) } } } _ => {} }
+                Term::Table { slots, .. } => { let mut seen = HashSet::new(); for s in slots.values() { if seen.insert(*s) { succs.push(*s) } } } _ => {} }
             b.term = term; b.has_term_insn = has; b.succs = succs;
         }
         // entry must be block 0
@@ -1425,9 +1425,9 @@ impl<'a> FnCtx<'a> {
             }
             Term::IndTail(r) => { stats.insns += 1; self.ind_tail(x, r, stats) }
             Term::TableJump(reg, e) => { stats.insns += 1; let l = self.em.local_of(reg as usize); let j = self.reg_local(JT); self.em.lget(l); self.em.lset(j); self.do_edge(x, e, stats) }
-            Term::Table { reg, lo, slots, ix } => {
+            Term::Table { reg, slots, ix } => {
                 let l = self.reg_local(reg);
-                let n = slots.len();
+
                 let t = self.em.tmp(I64);
                 if let (Some(ix), false) = (ix.as_ref().filter(|x| x.slots.len() <= BR_TABLE_MAX), self.dispatch) {
                     // switch on the guest's table index; anything out of range takes the address-based way out
@@ -1444,20 +1444,22 @@ impl<'a> FnCtx<'a> {
                     self.ind_tail(x, reg, stats);
                     return;
                 }
+                let lo = *slots.keys().next().unwrap();
+                let n = ((slots.keys().next_back().unwrap() - lo) / 4 + 1) as usize;
                 stats.max_table_slots = stats.max_table_slots.max(n as u32);
                 if self.dispatch {
                     let mut distinct: Vec<usize> = Vec::new();
-                    for s in slots.iter().flatten() { if !distinct.contains(s) { distinct.push(*s) } }
+                    for s in slots.values() { if !distinct.contains(s) { distinct.push(*s) } }
                     let m = distinct.len();
                     for _ in 0..=m { self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX)); }
                     let e = &mut self.em;
                     if n > BR_TABLE_MAX {
-                        for (k, s) in slots.iter().enumerate() { if let Some(b) = s { let d = distinct.iter().position(|q| q == b).unwrap(); e.lget(l); e.addr64((lo + 4 * k as u64) as i64); e.op(0x51); e.op(0x0D); e.u(d as u64) } }
+                        for (&addr, b) in &slots { let d = distinct.iter().position(|q| q == b).unwrap(); e.lget(l); e.addr64(addr as i64); e.op(0x51); e.op(0x0D); e.u(d as u64) }
                         e.op(0x0C); e.u(m as u64);
                     } else {
                         e.lget(l); e.addr64(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
                         e.op(0x0E); e.u(n as u64);
-                        for s in &slots { let d = match s { Some(k) => distinct.iter().position(|q| q == k).unwrap(), None => m }; e.u(d as u64) }
+                        for i in 0..n { let d = match slots.get(&(lo + 4 * i as u64)) { Some(k) => distinct.iter().position(|q| q == k).unwrap(), None => m }; e.u(d as u64) }
                         e.u(m as u64);
                     }
                     for j in 0..m {
@@ -1468,14 +1470,18 @@ impl<'a> FnCtx<'a> {
                     self.em.op(0x0B); self.stack.pop();
                 } else {
                     self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX));
-                    let depths: Vec<u32> = slots.iter().map(|s| match s { Some(k) => self.br_depth(x, Edge::Blk(*k)).expect("table target label"), None => 0 }).collect();
+                    let depths: Vec<u32> = slots.values().map(|&k| self.br_depth(x, Edge::Blk(k)).expect("table target label")).collect();
                     let e = &mut self.em;
                     if n > BR_TABLE_MAX {
-                        for (k, s) in slots.iter().enumerate() { if s.is_some() { e.lget(l); e.addr64((lo + 4 * k as u64) as i64); e.op(0x51); e.op(0x0D); e.u(depths[k] as u64) } }
+                        for (&addr, d) in slots.keys().zip(depths) { e.lget(l); e.addr64(addr as i64); e.op(0x51); e.op(0x0D); e.u(d as u64) }
                     } else {
                         e.lget(l); e.addr64(lo as i64); e.op(0x7D); e.ltee(t); e.i64c(2); e.op(0x88); e.op(0xA7); e.i32c(n as i32); e.lget(t); e.i64c(4 * n as i64); e.op(0x54); e.op(0x1B);
                         e.op(0x0E); e.u(n as u64);
-                        for d in &depths { e.u(*d as u64) }
+                        let mut next = lo;
+                        for (&addr, d) in slots.keys().zip(depths) {
+                            while next < addr { e.u(0); next += 4 }
+                            e.u(d as u64); next += 4;
+                        }
                         e.u(0);
                     }
                     self.stack.pop(); self.em.op(0x0B);
@@ -1559,7 +1565,7 @@ fn share_tables(p: &Prog, f: &Func) -> Option<Func> {
     let mut owner: HashMap<usize, usize> = HashMap::new();
     for (i, &s) in sites.iter().enumerate() {
         let Term::Table { slots, .. } = &f.blocks[s].term else { unreachable!() };
-        for blk in slots.iter().flatten() { match owner.get(blk) { Some(&j) => { let (a, b) = (find(&mut parent, i), find(&mut parent, j)); parent[a] = b } None => { owner.insert(*blk, i); } } }
+        for blk in slots.values() { match owner.get(blk) { Some(&j) => { let (a, b) = (find(&mut parent, i), find(&mut parent, j)); parent[a] = b } None => { owner.insert(*blk, i); } } }
     }
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for i in 0..sites.len() { let r = find(&mut parent, i); groups.entry(r).or_default().push(sites[i]) }
@@ -1567,14 +1573,15 @@ fn share_tables(p: &Prog, f: &Func) -> Option<Func> {
     let mut g = f.clone();
     for (_, members) in groups.into_iter().filter(|(_, v)| v.len() >= 2) {
         let mut map: BTreeMap<u64, usize> = BTreeMap::new();
-        for &s in &members { let Term::Table { lo, slots, .. } = &f.blocks[s].term else { unreachable!() }; for (k, b) in slots.iter().enumerate() { if let Some(b) = b { map.insert(lo + 4 * k as u64, *b); } } }
-        let lo = *map.keys().next().unwrap(); let hi = *map.keys().last().unwrap();
-        let mut slots = vec![None; ((hi - lo) / 4 + 1) as usize]; for (a, b) in &map { slots[((a - lo) / 4) as usize] = Some(*b) }
+        for &s in &members {
+            let Term::Table { slots, .. } = &f.blocks[s].term else { unreachable!() };
+            map.extend(slots);
+        }
         // indexed when every member indexes the same table (the usual computed goto: `goto *tbl[op]` everywhere)
         let ixs: Vec<Option<(&Ix, u64)>> = members.iter().map(|&s| match &f.blocks[s].term { Term::Table { ix: Some(x), .. } => p.tables.get(&(f.blocks[s].end - 4)).map(|t| (x, t.tbl)), _ => None }).collect();
         let ix = match ixs.first() { Some(Some((x0, t0))) if ixs.iter().all(|y| matches!(y, Some((x, t)) if t == t0 && x.ext == x0.ext && x.slots == x0.slots)) => Some((*x0).clone()), _ => None };
         let d = g.blocks.len();
-        g.blocks.push(Block { start: 0, end: 0, term: Term::Table { reg: JT, lo, slots, ix }, has_term_insn: false, succs: Vec::new() });
+        g.blocks.push(Block { start: 0, end: 0, term: Term::Table { reg: JT, slots: map, ix }, has_term_insn: false, succs: Vec::new() });
         for s in members { let Term::Table { reg, .. } = g.blocks[s].term else { unreachable!() }; g.blocks[s].term = Term::TableJump(reg, Edge::Blk(d)) }
     }
     recompute_succs(&mut g);
