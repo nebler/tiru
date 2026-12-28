@@ -1603,20 +1603,16 @@ struct Unit { f: Func, idx: u32, reenter: Option<(usize, u32)>, loop_fn: Option<
 
 /// restructure guest function `f0` (shared jump tables, irreducible regions, loop function split) into the units to
 /// emit; a loop function gets index `loop_base + *nloops`
-fn plan_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, stats: &mut Stats, loop_base: u32, nloops: &mut u32) -> (Unit, Option<Unit>) {
+fn plan_function(p: &Prog, mut f0: Func, fidx: &HashMap<u64, u32>, opts: &Opts, stats: &mut Stats, loop_base: u32, nloops: &mut u32) -> (Unit, Option<Unit>) {
     let idx = fidx[&f0.entry];
     if std::env::var("TIRU_BLOCKS").ok().and_then(|s| u64::from_str_radix(&s, 16).ok()) == Some(f0.entry) { for (k, b) in f0.blocks.iter().enumerate() { eprintln!("BLK {k} {:x}..{:x} {:?} succs {:?}", b.start, b.end, b.term, b.succs) } }
-    let mut fixed: Option<Func> = None;
-    if !opts.no_share_tables { if let Some(g) = share_tables(p, f0) { stats.shared_tables += 1; fixed = Some(g) } }
-    let f0: &Func = fixed.as_ref().unwrap_or(f0);
-    let mut fixed: Option<Func> = None;
-    if !opts.dispatch && !opts.no_irr_fix {
-        // cheap reducibility probe, then repair on a copy
-        let mut probe = FnCtx::new(p, f0, fidx, opts);
-        if !probe.structure() { let mut g = f0.clone(); let r = fix_irreducible(&mut g); recompute_succs(&mut g); stats.irr_fixed += 1; stats.irr_dispatch_blocks += r; fixed = Some(g) }
+    if !opts.no_share_tables { if let Some(g) = share_tables(p, &f0) { stats.shared_tables += 1; f0 = g } }
+    let irr = !opts.dispatch && !opts.no_irr_fix && !FnCtx::new(p, &f0, fidx, opts).structure();
+    if irr {
+        let r = fix_irreducible(&mut f0); recompute_succs(&mut f0);
+        stats.irr_fixed += 1; stats.irr_dispatch_blocks += r;
     }
-    let irr = fixed.is_some();
-    let f: &Func = fixed.as_ref().unwrap_or(f0);
+    let f = &f0;
     // can a loop function with entry block 0 (Term::Resume) and header `h` be emitted? (no flags live at the header,
     // reducible, `h` a loop header; none of this depends on the call summaries)
     let viable = |g: &Func, h: usize| { let mut c = FnCtx::new(p, g, fidx, opts); c.reenter = Some(h); c.resume = true; c.dataflow(); c.structure() && c.reenter.is_some() && c.is_loop[h] };
@@ -1636,7 +1632,7 @@ fn plan_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
             }
         }
     }
-    (Unit { f: f.clone(), idx, reenter: None, loop_fn: None, is_loop: false, irr }, None)
+    (Unit { f: f0, idx, reenter: None, loop_fn: None, is_loop: false, irr }, None)
 }
 
 fn unit_ctx<'a>(p: &'a Prog, u: &'a Unit, fidx: &'a HashMap<u64, u32>, opts: &'a Opts, summ: Option<&'a [Summ]>) -> FnCtx<'a> {
@@ -1946,7 +1942,9 @@ fn main() {
     let fbase = FBASE;
     let fidx: HashMap<u64, u32> = funcs.iter().enumerate().map(|(k, f)| (f.entry, fbase + k as u32)).collect();
     if let Ok(mp) = std::env::var("TIRU_MAP") { let mut o = String::new(); for (k, f) in funcs.iter().enumerate() { o.push_str(&format!("{} {:x} {}\n", fbase as usize + k, f.entry, f.blocks.len())) } std::fs::write(mp, o).unwrap(); }
-    // indirect-branch census over discovered functions
+    // Count reachable instructions before planning consumes the original blocks.
+    let mut reach_bad: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut reach_insns = 0u64;
     let mut br_plt = 0; let mut br_total = 0; let mut br_table = 0; let mut br_tail = 0; let mut tbl_bounded = 0; let mut tbl_hoisted = 0; let mut tbl_abs = 0; let mut fn_with_table = 0; let mut fn_with_blr = 0; let mut blr_total = 0;
     let mut br_tablelike_unres = 0;
     let unres: HashSet<u64> = p.unresolved_tablelike.iter().copied().collect();
@@ -1954,7 +1952,12 @@ fn main() {
         let mut has_t = false; let mut has_br = false; let mut has_blr = false;
         for b in &f.blocks {
             stats.blocks += 1;
-            let mut a = b.start; while a < b.end { if matches!(p.info(a).ctl, Ctl::CallReg(_)) && p.info(a).ok { blr_total += 1; has_blr = true } a += 4 }
+            let mut a = b.start; while a < b.end {
+                let i = p.info(a); reach_insns += 1;
+                if !i.ok { *reach_bad.entry(i.word).or_insert(0) += 1 }
+                else if matches!(i.ctl, Ctl::CallReg(_)) { blr_total += 1; has_blr = true }
+                a += 4;
+            }
             match &b.term { Term::Table { .. } => { br_total += 1; br_table += 1; has_t = true; has_br = true; let t = &p.tables[&(b.end - 4)]; if t.bounded { tbl_bounded += 1 } if t.hoisted { tbl_hoisted += 1 } if t.absolute { tbl_abs += 1 } }
                 Term::IndTail(_) => { br_total += 1; if plt.contains(&f.entry) { br_plt += 1 } else { br_tail += 1; if std::env::var("TIRU_BR").is_ok() { eprintln!("BRU {:x}", b.end - 4) } } has_br = !plt.contains(&f.entry); if unres.contains(&(b.end - 4)) { br_tablelike_unres += 1 } } _ => {} }
         }
@@ -1963,8 +1966,10 @@ fn main() {
     }
     // emit
     let mut bodies: Vec<Vec<u8>> = Vec::new();
-    let pref = &p; let fref = &funcs; let fidxr = &fidx; let optr = &opts; let wantmap = mapp.is_some();
-    let loop_base = fbase + funcs.len() as u32;
+    // Assembly and address maps need only the original entry and block count.
+    let entries: Vec<_> = funcs.iter().map(|f| (f.entry, f.blocks.len())).collect();
+    let pref = &p; let fref = funcs; let fidxr = &fidx; let optr = &opts; let wantmap = mapp.is_some();
+    let loop_base = fbase + entries.len() as u32;
     let (bodies2, mut stats, fmarks, loops) = std::thread::scope(|sc| {
         std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(sc, move || {
             let mut stats = stats; let mut nloops = 0u32;
@@ -1983,6 +1988,7 @@ fn main() {
         }).unwrap().join().unwrap()
     });
     bodies.extend(bodies2);
+    drop(p.infos);
     let t_emit = t0.elapsed();
     let mut module: Vec<u8> = b"\0asm\x01\0\0\0".to_vec();
     if !opts.stats_only {
@@ -2011,7 +2017,7 @@ fn main() {
             name(&mut e, "env"); name(&mut e, "toff"); e.op(3); e.op(I32); e.op(0);
             section(&mut module, 2, &e.c);
         }
-        let mut e = Em::new(); e.u(3 + (funcs.len() + loops.len()) as u64); e.u(3); e.u(3); e.u(0); for _ in 0..funcs.len() + loops.len() { e.u(0) }
+        let mut e = Em::new(); e.u(3 + (entries.len() + loops.len()) as u64); e.u(3); e.u(3); e.u(0); for _ in 0..entries.len() + loops.len() { e.u(0) }
         section(&mut module, 3, &e.c);
         // the module's own globals after the register file (own or imported): guest call counter (--count-calls),
         // then the loop-function save globals (g_jtsave, g_jksave)
@@ -2030,8 +2036,8 @@ fn main() {
             for g in 0..NGLOBAL { name(&mut e, &format!("g{}", g)); e.op(3); e.u(g as u64) }
             name(&mut e, "calls"); e.op(3); e.u(g_calls(&opts) as u64);
             section(&mut module, 7, &e.c);
-            let mut e = Em::new(); e.u(funcs.len() as u64);
-            for (k, f) in funcs.iter().enumerate() { e.op(0); e.i32c(((f.entry - lo) / 4) as i32); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
+            let mut e = Em::new(); e.u(entries.len() as u64);
+            for (k, &(entry, _)) in entries.iter().enumerate() { e.op(0); e.i32c(((entry - lo) / 4) as i32); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
             section(&mut module, 9, &e.c);
         } else {
             let mut e = Em::new(); e.u(3); own_globals(&mut e); section(&mut module, 6, &e.c);
@@ -2039,12 +2045,12 @@ fn main() {
             name(&mut e, "run"); e.op(0); e.u(4); name(&mut e, "calls"); e.op(3); e.u(g_calls(&opts) as u64);
             section(&mut module, 7, &e.c);
             // one active segment per function at toff + entry/4 (extended constant expression)
-            let mut e = Em::new(); e.u(funcs.len() as u64);
-            for (k, f) in funcs.iter().enumerate() { e.op(0); e.gget(G_TOFF); e.i32c((f.entry / 4) as i32); e.op(0x6A); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
+            let mut e = Em::new(); e.u(entries.len() as u64);
+            for (k, &(entry, _)) in entries.iter().enumerate() { e.op(0); e.gget(G_TOFF); e.i32c((entry / 4) as i32); e.op(0x6A); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
             section(&mut module, 9, &e.c);
         }
         // code
-        let mut e = Em::new(); e.u(3 + (funcs.len() + loops.len()) as u64);
+        let mut e = Em::new(); e.u(3 + (entries.len() + loops.len()) as u64);
         for b in [helper_umulh(false), helper_umulh(true)] { e.u(b.len() as u64); e.ops(&b) }
         let mut r = Em::new(); r.u(0);
         r.regmem = opts.regmem; r.op(0x03); r.op(0x40); r.sget(G_PC); r.i64c(if opts.pic { TBASE } else { lo } as i64); r.op(0x7D); r.i64c(2); r.op(0x88); r.op(0xA7); r.op(0x11); r.u(0); r.u(0); r.op(0x0C); r.u(0); r.op(0x0B); r.op(0x0B);
@@ -2054,12 +2060,12 @@ fn main() {
         let mut sz = Em::new(); sz.u(e.c.len() as u64);
         let payload0 = module.len() + 1 + sz.c.len(); // module-absolute offset of the code section payload
         section(&mut module, 10, &e.c);
-        let fname = |f: &Func| p.elf.symnames.get(&f.entry).cloned().unwrap_or_else(|| format!("sub_{:x}", f.entry));
+        let fname = |entry: u64| p.elf.symnames.get(&entry).cloned().unwrap_or_else(|| format!("sub_{entry:x}"));
         if names {
             // standard "name" custom section, subsection 1 (function names): devtools and stack traces show guest symbols
-            let mut sub = Em::new(); sub.u(3 + (funcs.len() + loops.len()) as u64);
+            let mut sub = Em::new(); sub.u(3 + (entries.len() + loops.len()) as u64);
             for (i, n) in [(2u64, "umulh"), (3, "smulh"), (4, "run")] { sub.u(i); name(&mut sub, n) }
-            for (k, f) in funcs.iter().enumerate() { sub.u(fbase as u64 + k as u64); name(&mut sub, &fname(f)) }
+            for (k, &(entry, _)) in entries.iter().enumerate() { sub.u(fbase as u64 + k as u64); name(&mut sub, &fname(entry)) }
             let ename = |a: u64| p.elf.symnames.get(&a).cloned().unwrap_or_else(|| format!("sub_{:x}", a));
             for (k, l) in loops.iter().enumerate() { sub.u((loop_base + k as u32) as u64); name(&mut sub, &format!("{}.loop", ename(l.entry))) }
             let mut body = Em::new(); name(&mut body, "name"); body.op(1); body.u(sub.c.len() as u64); body.ops(&sub.c);
@@ -2077,15 +2083,15 @@ fn main() {
                 o.push_str(&sp.join(","));
                 o.push_str("],"); o.push_str(&m.cfg);
             };
-            for (k, f) in funcs.iter().enumerate() {
+            for (k, &(entry, _)) in entries.iter().enumerate() {
                 let start = payload0 + body_at[k]; let end = start + bodies[k].len();
-                o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":\"{}\",\"start\":{},\"end\":{},\"blocks\":{},\"pairs\":[", fbase as usize + k, f.entry, fname(f).replace('"', ""), start, end, f.blocks.len()));
-                mapfrag(&mut o, &fmarks[k], f.entry);
-                o.push_str(if k + 1 < funcs.len() + loops.len() { "},\n" } else { "}\n" });
+                o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":\"{}\",\"start\":{},\"end\":{},\"blocks\":{},\"pairs\":[", fbase as usize + k, entry, fname(entry).replace('"', ""), start, end, entries[k].1));
+                mapfrag(&mut o, &fmarks[k], entry);
+                o.push_str(if k + 1 < entries.len() + loops.len() { "},\n" } else { "}\n" });
             }
             // loop functions (split off a guest function, see REENTRY_PERIOD): same entry, name with ".loop"
             for (j, l) in loops.iter().enumerate() {
-                let k = funcs.len() + j; let start = payload0 + body_at[k]; let end = start + l.body.len();
+                let k = entries.len() + j; let start = payload0 + body_at[k]; let end = start + l.body.len();
                 let nm = p.elf.symnames.get(&l.entry).cloned().unwrap_or_else(|| format!("sub_{:x}", l.entry)).replace('"', "");
                 o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":\"{}.loop\",\"start\":{},\"end\":{},\"blocks\":{},\"loop\":1,\"pairs\":[", loop_base as usize + j, l.entry, nm, start, end, l.blocks));
                 mapfrag(&mut o, &l.fm, l.entry);
@@ -2099,10 +2105,6 @@ fn main() {
     let t_total = t0.elapsed();
     stats.bad_insns = bad_words.values().sum();
     stats.bad_words = bad_words;
-    // unsupported instructions that are actually reachable in discovered functions
-    let mut reach_bad: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut reach_insns = 0u64;
-    for f in &funcs { for b in &f.blocks { let mut a = b.start; while a < b.end { reach_insns += 1; let i = p.info(a); if !i.ok { *reach_bad.entry(i.word).or_insert(0) += 1 } a += 4 } } }
     let brk = p.elf.segs.iter().map(|s| s.vaddr + s.memsz).max().unwrap();
     println!("{{");
     println!("  \"pic\": {}, \"tbase\": {}, \"interp\": {},", opts.pic, TBASE, p.elf.interp);
