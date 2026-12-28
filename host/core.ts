@@ -182,7 +182,19 @@ export class LinuxHost {
     if (need > 0) { this.mem.grow(Math.min(Math.max(need, 4096), 65536 - cur)); this.refresh(); }
   }
   private cstr(p: number) { let e = p; while (this.u8[e]) e++; return dec.decode(this.u8.subarray(p, e)); }
-  private allocFd(min = 3) { let fd = min; while (this.fds.has(fd)) fd++; return fd; }
+  // All descriptors in [3, nextFd) are occupied. A high F_DUPFD minimum
+  // must not advance this bound past a hole. dup also considers closed stdio.
+  private nextFd = 3;
+  private allocFd(min = 3) {
+    let fd = min;
+    while (fd < 3 && this.fds.has(fd)) fd++;
+    if (fd < 3) return fd;
+    fd = Math.max(fd, this.nextFd);
+    while (this.fds.has(fd)) fd++;
+    // The caller can still fail before inserting fd (e.g. readdirSync).
+    if (min <= this.nextFd) this.nextFd = fd;
+    return fd;
+  }
   /** resolve a path argument relative to a directory fd */
   private at(dirfd: number, p: string) {
     if (p.startsWith("/")) return this.mounted(p);
@@ -251,6 +263,7 @@ export class LinuxHost {
   private close(fd: number) {
     const f = this.fds.get(fd); if (!f) return E.BADF;
     this.fds.delete(fd);
+    if (fd >= 3 && fd < this.nextFd) this.nextFd = fd;
     if (--f.refs === 0 && f.kind === "file") this.fsx.closeSync(f.h);
     return 0;
   }

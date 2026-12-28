@@ -84,7 +84,11 @@ export class MemFs implements FsLike {
     const n = this.mk(true); n.mode = 0o040000 | (opts.mode & 0o777); this.nodes.set(q, n);
   }
   renameSync(a: string, b: string) {
-    const qa = this.norm(a), qb = this.norm(b); this.get(a, true);
+    const qa = this.norm(a), qb = this.norm(b);
+    const node = this.get(qa, true);
+    // Only directories need their descendants moved. Keep open handles
+    // pointing at the same node, even when replacing an existing name.
+    if (!node.dir) { this.nodes.delete(qa); this.nodes.set(qb, node); return; }
     for (const [k, v] of [...this.nodes]) if (k === qa || k.startsWith(qa + "/")) { this.nodes.delete(k); this.nodes.set(qb + k.slice(qa.length), v); }
   }
   accessSync(p: string, _mode: number) { this.get(p); }
