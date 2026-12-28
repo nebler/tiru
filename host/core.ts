@@ -52,6 +52,8 @@ export interface FsLike {
 export type Stdin = { bytes: Uint8Array } | { path: string } | { read: (max: number) => Uint8Array | Promise<Uint8Array> };
 
 export interface HostOptions {
+  /** Optional resource limits for user-supplied browser programs. */
+  limits?: { memory: number; output: number; calls: number; unsupported(n: number): void };
   elf: Uint8Array;
   meta: Meta;
   argv: string[];
@@ -178,6 +180,7 @@ export class LinuxHost {
 
   private refresh() { this.u8 = new Uint8Array(this.mem.buffer); this.dv = new DataView(this.mem.buffer); }
   private ensure(end: number) {
+    if (this.o.limits && end > this.o.limits.memory) throw new Fatal("Guest memory limit reached");
     const cur = this.mem.buffer.byteLength / 65536; const need = Math.ceil(end / 65536) - cur;
     if (need > 0) { this.mem.grow(Math.min(Math.max(need, 4096), 65536 - cur)); this.refresh(); }
   }
@@ -225,7 +228,9 @@ export class LinuxHost {
     else this.putStat(p, this.fsx.fstatSync(f.h));
   }
   private write(f: Ofd, p: number, len: number, at: number | null = null): number {
-    if (f.kind === "stdout" || f.kind === "stderr") { const b = this.u8.slice(p, p + len); if (f.kind === "stderr") (this.o.stderr ?? this.o.stdout)(b); else this.o.stdout(b); return len; }
+    if (f.kind === "stdout" || f.kind === "stderr") {
+      if (this.o.limits && (this.o.limits.output -= len) < 0) throw new Fatal("Terminal output exceeded 64 KiB");
+      const b = this.u8.slice(p, p + len); if (f.kind === "stderr") (this.o.stderr ?? this.o.stdout)(b); else this.o.stdout(b); return len; }
     if (f.kind === "dir") return E.ISDIR;
     if (f.kind === "stdin") return E.BADF;
     const r = this.fsx.writeSync(f.h, this.u8, p, len, at ?? f.pos); if (at === null && f.pos !== null) f.pos += r; return r;
@@ -420,6 +425,7 @@ export class LinuxHost {
   };
   private sys0(nr: bigint, a0: bigint, a1: bigint, a2: bigint, a3: bigint, a4: bigint, a5: bigint): bigint | Promise<bigint> {
     this.syscalls++;
+    if (this.o.limits && this.syscalls > this.o.limits.calls) throw new Fatal("System call limit reached");
     const n = Number(nr), x0 = Number(BigInt.asIntN(64, a0)), x1 = Number(BigInt.asUintN(64, a1)), x2 = Number(BigInt.asUintN(64, a2)), x3 = Number(BigInt.asUintN(64, a3));
     const d0 = Number(BigInt.asIntN(32, a0)); // a dirfd argument (AT_FDCWD is negative)
     if (this.o.trace) this.sysCount.set(n, (this.sysCount.get(n) ?? 0) + 1);
@@ -552,7 +558,7 @@ export class LinuxHost {
         case 261: { if (x0 === 0 && x1 === 3 && x3 !== 0) { dv.setBigUint64(x3, 8n << 20n, true); dv.setBigUint64(x3 + 8, 0xffffffffffffffffn, true); } return 0n; } // prlimit64 (RLIMIT_STACK: 8 MiB)
         case 278: { for (let i = 0; i < x1; i++) u8[x0 + i] = (i * 37 + 11) & 255; return B(x1); } // getrandom: deterministic
         case 293: return B(E.NOSYS); // rseq
-        default: return B(E.NOSYS);
+        default: this.o.limits?.unsupported(n); return B(E.NOSYS);
       }
     } catch (e) {
       if (e instanceof GuestExit || e instanceof ThreadExit || e instanceof Fatal) throw e;

@@ -66,11 +66,23 @@ Node strips the host's TypeScript on every start, about 0.15 s CPU; `export NODE
 ### The showcase site
 
 ```sh
+rustup target add wasm32-unknown-unknown  # once, for the in-tab translator
 node web/build.ts             # translates sqlite3, jq, lua, qjs into out/site/ with address maps, disassembly, test data
 node web/serve.ts             # http://127.0.0.1:8737/  (127.0.0.1 only; sends COOP/COEP)
 node web/check.ts [--shots]   # headless: every program, the in-page checks, the translation view, the race
                               # needs playwright-core: npm i -D playwright-core, or PLAYWRIGHT=<path to the package>
 ```
+
+Open `http://127.0.0.1:8737/try.html` to drop a static arm64 Linux executable or run an example.
+The translator itself is compiled to Wasm by `web/build.ts`. Translation and execution happen in a fresh
+Worker, with no upload. Examples use the stripped ELF images already shipped with the site. Arguments support
+quotes and backslash escaping. Stdin is a finite pipe and optional files appear in `/` for that run only.
+Downloads contain the translated module. Like CLI output, it needs the ELF image, metadata and Tiru host to run.
+
+The page limits programs to 16 MiB, input files to 32 files totalling 16 MiB, and the whole job to 30 seconds.
+The translator and guest each have a 512 MiB linear memory budget. Guest file growth has a 32 MiB allocation
+budget and terminal output is limited to 64 KiB. These limits apply to the drop-in page only.
+Use `node web/build.ts --pages` for HTML, CSS and TypeScript changes after a full build.
 
 `out/site/` is plain static files (about 90 MB, mostly the per-function map shards; each program loads only when
 used). It can go on any static host. Interactive prompts need a blocking `read(0)`; two ways are built in:

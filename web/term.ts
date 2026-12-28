@@ -23,6 +23,14 @@ export class Term {
     return { cols: Math.max(30, Math.min(160, Math.floor(inner / (w || 8)) - 1)), rows: Math.max(10, Math.floor(this.el.clientHeight / (parseFloat(cs.lineHeight) || 19))) };
   }
   clear() { this.el.textContent = ""; this.line = []; this.col = 0; this.lines = 0; this.cur = document.createElement("div"); this.cur.className = "tl"; this.el.append(this.cur); }
+  /** Batch output from untrusted programs. Preserve line endings as text,
+   * without interpreting terminal escapes or allocating cells for cursor jumps. */
+  appendText(text: string, cls = "") {
+    const span = document.createElement("span");
+    span.textContent = text; span.className = cls;
+    this.cur.append(span);
+    this.el.scrollTop = this.el.scrollHeight;
+  }
   /** write bytes or text; `cls` styles plain text written by the page (echoed input, notes) */
   write(data: Uint8Array | string, cls = "") {
     const s = typeof data === "string" ? data : this.dec.decode(data, { stream: true });

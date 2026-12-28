@@ -9,6 +9,7 @@
 // existing playwright-core package>. Chrome uses the installed Google Chrome; firefox/webkit need Playwright's builds.
 // Starts web/serve.ts on 127.0.0.1 and stops it at the end. Exit code 0 only if every check passes.
 import { spawn } from "node:child_process";
+import { gunzipSync } from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -49,7 +50,93 @@ async function repl(page: any, prog: string, line: string, want: string) {
   ok(`${prog} prompt`, t.includes(want), JSON.stringify(t.slice(-120)));
 }
 
+// Small, single-segment ELF fixtures exercise the real decoder and host.
+function executable(...words: number[]) {
+  const b = Buffer.alloc(120 + 4 * words.length);
+  b.set([127, 69, 76, 70, 2, 1, 1]);
+  b.writeUInt16LE(2, 16); b.writeUInt16LE(183, 18); b.writeUInt32LE(1, 20);
+  b.writeUInt32LE(0x10078, 24); b.writeUInt32LE(64, 32);
+  b.writeUInt16LE(64, 52); b.writeUInt16LE(56, 54); b.writeUInt16LE(1, 56);
+  b.writeUInt32LE(1, 64); b.writeUInt32LE(5, 68); b.writeUInt32LE(0x10000, 80);
+  b.writeUInt32LE(b.length, 96); b.writeUInt32LE(b.length, 104);
+  words.forEach((word, i) => b.writeUInt32LE(word, 120 + 4 * i));
+  return b;
+}
+
+async function checkLocal() {
+  const p = await browser.newPage({ viewport: { width: 1280, height: 850 }, colorScheme: "light" });
+  p.on("pageerror", (e: Error) => ok("local page error", false, e.message));
+  const requests: string[] = [];
+  p.on("request", (r: any) => requests.push(r.method() + " " + r.url()));
+  await p.goto(base + "try.html");
+  const done = () => p.waitForFunction(() => /^(Exit |Stopped)/.test(document.querySelector("#status")!.textContent!), null, { timeout: 40000 });
+  const result = () => p.textContent(".term");
+  const file = (name: string, buffer: Buffer) => ({ name, buffer, mimeType: "application/octet-stream" });
+  await p.evaluate(() => {
+    const input = document.createElement("input"); input.type = "file"; input.id = "fixture"; input.hidden = true; document.body.append(input);
+  });
+  async function drop(source: string | Buffer) {
+    await p.setInputFiles("#fixture", typeof source === "string" ? source : file("test", source));
+    await p.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.items.add(document.querySelector<HTMLInputElement>("#fixture")!.files![0]);
+      document.querySelector("#drop")!.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+    });
+    await done();
+  }
+  const read = (f: string) => fs.readFileSync(path.join(root, "tests", f), "utf8");
+  const events = gunzipSync(fs.readFileSync(path.join(root, "tests/jq/data/events-1k.json.gz")));
+  for (const [name, argv, stdin, inputs, expected] of [
+    ["lua", "t1.lua", "", [path.join(root, "tests/lua/t1.lua")], read("lua/t1.expected")],
+    ["jq", "'.[0]' events-1k.json", "", [file("events-1k.json", events)], JSON.parse(read("jq/expected-native.json")).first.out],
+    ["sqlite3", ":memory:", read("sqlite/t1.sql"), [], read("sqlite/expected/t1.out")],
+  ] as const) {
+    await p.fill("#args", argv); await p.fill("#stdin", stdin); await p.setInputFiles("#inputs", inputs);
+    await drop(path.join(process.env.TIRU_PROGRAMS ?? path.join(root, "programs/bin"), name + ".guest"));
+    const mask = (s: string) => name === "lua" ? s.replace(/table: 0x[0-9a-f]+/g, "table: 0x?") : s;
+    const output = await result();
+    const matches = await p.textContent("#status") === "Exit 0" && mask(output) === mask(expected);
+    ok("drop " + name, matches, matches ? "" : (await p.textContent("#notice")) || output.slice(-50));
+    if (await p.isVisible("#download")) {
+      const [download] = await Promise.all([p.waitForEvent("download"), p.click("#download")]);
+      ok(name + " browser Wasm matches CLI", fs.readFileSync(await download.path()).equals(fs.readFileSync(path.join(root, "out/site/data", name, "prog.wasm"))));
+    } else ok(name + " download", false);
+  }
+  await p.fill("#args", ""); await p.fill("#stdin", "");
+  const x86 = executable(0); x86.writeUInt16LE(62, 18);
+  const narrow = executable(0); narrow[4] = 1;
+  const dynamic = executable(...Array(12).fill(0));
+  dynamic.writeUInt32LE(3, 64); dynamic.writeUInt32LE(120, 72); dynamic.writeUInt32LE(48, 96);
+  dynamic.write("/lib/ld-linux-aarch64.so.1", 120);
+  for (const [input, message] of [
+    [Buffer.from("hello"), "isn’t an ELF"], [x86, "x86-64"], [narrow, "32-bit"],
+    [Buffer.from([207, 250, 237, 254]), "macOS"], [dynamic, "/lib/ld-linux-aarch64.so.1"],
+    [executable(0).subarray(0, 65), "malformed"], [Buffer.alloc(16 * 1024 * 1024 + 1), "too large"],
+    [executable(0x4d60e940), "unsupported instruction"],
+    // mov x8, #999; svc 0; mov x0, #0; mov x8, #93; svc 0
+    [executable(0xd2807ce8, 0xd4000001, 0xd2800000, 0xd2800ba8, 0xd4000001), "system call(s): 999"],
+  ] as const) {
+    await drop(input);
+    const notice = await p.textContent("#notice");
+    ok("drop " + message, notice.includes(message), notice);
+  }
+  await p.setInputFiles("#binary", file("loop", executable(0x14000000)));
+  await p.waitForFunction(() => document.querySelector("#status")!.textContent!.startsWith("Running"));
+  await p.click("#stop"); ok("stop infinite loop", await p.textContent("#status") === "Stopped");
+  for (const [sample, want] of [["lua", "Lua 5.4"], ["sqlite3", "42"], ["jq", "Ada"]]) {
+    await p.press('[data-sample="' + sample + '"]', "Enter"); await done();
+    ok("example " + sample, await p.textContent("#status") === "Exit 0" && (await result()).includes(want));
+    if (shots && sample === "lua") await p.screenshot({ path: path.join(shotDir, `try-${which}.png`), fullPage: true });
+  }
+  await p.setViewportSize({ width: 390, height: 844 }); await p.click("#theme");
+  ok("local page fits phone", await p.evaluate(() => document.documentElement.scrollWidth <= 390));
+  if (shots) await p.screenshot({ path: path.join(shotDir, `try-phone-${which}.png`), fullPage: true });
+  ok("only local GETs", requests.every(r => r.startsWith("GET " + base)));
+  await p.close();
+}
+
 try {
+  await checkLocal();
   // --- the four programs, worker + Atomics (cross-origin isolated)
   const page = await newPage();
   ok("cross-origin isolated", await page.evaluate(() => globalThis.crossOriginIsolated));

@@ -1848,10 +1848,20 @@ fn helper_umulh(signed: bool) -> Vec<u8> {
     let mut out = Em::new(); out.u(1); out.u(7); out.op(I64); out.c.extend_from_slice(&e.c); out.c
 }
 
+fn defaults() -> Opts {
+    Opts { pic: false, summaries: true, reentry: true, reentry_period: REENTRY_PERIOD, fntrace: false, count_calls: false, no_share_tables: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--map map.json] [--no-names] [--no-pic] [--stats-only] [--syms] [--count-calls] [--fntrace]\n       ablations: [--trust-abi] [--lazy-flush] [--eager-flush] [--dispatch] [--no-irr-fix] [--no-share-tables] [--no-fuse] [--no-tailcalls] [--no-summaries] [--no-reentry] [--reentry-period N] [--regmem]\n       prints translation statistics as JSON on stdout (the host needs its entry and brk)"); std::process::exit(2) }
-    let mut opts = Opts { pic: false, summaries: true, reentry: true, reentry_period: REENTRY_PERIOD, fntrace: false, count_calls: false, no_share_tables: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false };
+    let mut opts = defaults();
     let mut outp: Option<String> = None; let mut mapp: Option<String> = None; let mut names = true; let mut no_pic = false;
     let mut k = 2;
     while k < args.len() {
@@ -1859,8 +1869,20 @@ fn main() {
             "--syms" => opts.syms = true, "--fntrace" => opts.fntrace = true, "--stats-only" => opts.stats_only = true, "--eager-flush" => opts.eager_flush = true, "--no-share-tables" => opts.no_share_tables = true, "--count-calls" => opts.count_calls = true, x => { eprintln!("unknown arg {}", x); std::process::exit(2) } }
         k += 1;
     }
+    let stats_only = opts.stats_only;
+    let (module, stats) = translate(std::fs::read(&args[1]).expect("read"), opts, names, no_pic, mapp, &args[1]);
+    if !stats_only { if let Some(o) = outp { std::fs::write(o, module).expect("write"); } }
+    print!("{stats}");
+}
+
+fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Option<String>, file: &str) -> (Vec<u8>, String) {
+    #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
-    let elf = Elf::parse(std::fs::read(&args[1]).expect("read")).expect("parse");
+    #[cfg(not(target_arch = "wasm32"))]
+    let elapsed = || t0.elapsed();
+    #[cfg(target_arch = "wasm32")]
+    let elapsed = || std::time::Duration::ZERO; // browser measures the entire call
+    let elf = Elf::parse(bytes).expect("parse");
     // position-independent files (shared objects, PIEs) and dynamically linked executables are loaded by the guest's
     // own dynamic linker at a base chosen at run time: translate them in PIC mode
     if !no_pic && (elf.etype == 3 || elf.interp) { opts.pic = true }
@@ -1962,7 +1984,7 @@ fn main() {
     p.true_entries = true_entries;
     let (funcs, noret) = discover(&p, &seeds, &noret_seed, &mut stats);
     let _ = &noret;
-    let t_analysis = t0.elapsed();
+    let t_analysis = elapsed();
     stats.funcs = funcs.len() as u32;
     let fbase = FBASE;
     let fidx: HashMap<u64, u32> = funcs.iter().enumerate().map(|(k, f)| (f.entry, fbase + k as u32)).collect();
@@ -1995,8 +2017,7 @@ fn main() {
     let entries: Vec<_> = funcs.iter().map(|f| (f.entry, f.blocks.len())).collect();
     let pref = &p; let fref = funcs; let fidxr = &fidx; let optr = &opts; let wantmap = mapp.is_some();
     let loop_base = fbase + entries.len() as u32;
-    let (bodies2, mut stats, fmarks, loops) = std::thread::scope(|sc| {
-        std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(sc, move || {
+    let emit = move || {
             let mut stats = stats; let mut nloops = 0u32;
             let mut units: Vec<Unit> = Vec::new(); let mut lunits: Vec<Unit> = Vec::new();
             for f in fref { let (u, l) = plan_function(pref, f, fidxr, optr, &mut stats, loop_base, &mut nloops); units.push(u); lunits.extend(l) }
@@ -2010,14 +2031,16 @@ fn main() {
                 if u.is_loop { loops.push(LoopFn { entry: u.f.entry, body: b, blocks: u.f.blocks.len(), fm: m }) } else { bodies.push(b); fmarks.push(m) }
             }
             (bodies, stats, fmarks, loops)
-        }).unwrap().join().unwrap()
-    });
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let emit = || std::thread::scope(|sc| std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(sc, emit).unwrap().join().unwrap());
+    let (bodies2, mut stats, fmarks, loops) = emit();
     bodies.extend(bodies2);
     drop(p.infos);
-    let t_emit = t0.elapsed();
+    let t_emit = elapsed();
     let mut module: Vec<u8> = b"\0asm\x01\0\0\0".to_vec();
     if !opts.stats_only {
-        let ntab = ((hi - lo) / 4) as u64;
+        let ntab = (hi - lo) / 4;
         let mut e = Em::new();
         // types
         e.u(4);
@@ -2129,15 +2152,16 @@ fn main() {
             o.push_str("]}\n");
             std::fs::write(mp, o).expect("write map");
         }
-        if let Some(o) = &outp { std::fs::write(o, &module).expect("write"); }
     }
-    let t_total = t0.elapsed();
+    let t_total = elapsed();
     stats.bad_insns = bad_words.values().sum();
     stats.bad_words = bad_words;
     let brk = p.elf.segs.iter().map(|s| s.vaddr + s.memsz).max().unwrap();
+    let mut json = String::new();
+    macro_rules! println { ($($arg:tt)*) => {{ use std::fmt::Write; writeln!(json, $($arg)*).unwrap() }} }
     println!("{{");
     println!("  \"pic\": {}, \"tbase\": {}, \"interp\": {},", opts.pic, TBASE, p.elf.interp);
-    println!("  \"regmem\": {}, \"file\": \"{}\", \"etype\": {}, \"text_lo\": {}, \"text_hi\": {}, \"entry\": {}, \"brk\": {}, \"phoff\": {}, \"phnum\": {}, \"phent\": {},", opts.regmem, args[1], p.elf.etype, lo, hi, p.elf.entry, brk, p.elf.phoff, p.elf.phnum, p.elf.phent);
+    println!("  \"regmem\": {}, \"file\": \"{}\", \"etype\": {}, \"text_lo\": {}, \"text_hi\": {}, \"entry\": {}, \"brk\": {}, \"phoff\": {}, \"phnum\": {}, \"phent\": {},", opts.regmem, file, p.elf.etype, lo, hi, p.elf.entry, brk, p.elf.phoff, p.elf.phnum, p.elf.phent);
     println!("  \"text_words\": {}, \"undecodable_words_linear\": {}, \"reachable_insns\": {}, \"reachable_unsupported\": {}, \"reachable_unsupported_distinct\": {},", total_words, stats.bad_insns, reach_insns, reach_bad.values().sum::<u32>(), reach_bad.len());
     println!("  \"funcs\": {}, \"blocks\": {}, \"max_blocks_in_func\": {}, \"discovery_rounds\": {}, \"seeds_code_taken\": {}, \"seeds_data_taken\": {}, \"direct_call_targets\": {},", stats.funcs, stats.blocks, stats.max_blocks, stats.discovery_rounds, n_code_taken, n_data_taken, calls.len());
     println!("  \"br_total\": {}, \"br_jump_table\": {}, \"tables_labelset\": {}, \"fdes\": {}, \"fde_unreferenced\": {}, \"landing_pads\": {}, \"halt_after_calls\": {}, \"br_plt\": {}, \"noreturn_funcs\": {}, \"br_tail_or_unknown\": {}, \"br_tablelike_unresolved\": {}, \"tables_bounded\": {}, \"tables_hoisted_base\": {}, \"tables_absolute\": {}, \"funcs_with_br\": {}, \"funcs_with_table\": {}, \"blr_total\": {}, \"funcs_with_blr\": {},", br_total, br_table, n_labelset, p.elf.fdes.len(), fde_unreferenced, n_pads, p.halt_after.len(), br_plt, stats.noreturn_funcs, br_tail, br_tablelike_unres, tbl_bounded, tbl_hoisted, tbl_abs, stats.funcs_with_br, fn_with_table, blr_total, fn_with_blr);
@@ -2148,6 +2172,7 @@ fn main() {
         let mut v: Vec<(u32, u32)> = reach_bad.into_iter().collect(); v.sort_by(|a, b| b.1.cmp(&a.1));
         for (w, c) in v.iter().take(400) { eprintln!("BAD {:08x} x{}", w, c) }
     }
+    (module, json)
 }
 
 // round 6: instruction words to instrument with a coverage probe (TIRU_COV names a file of hex words, one per line)
