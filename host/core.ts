@@ -136,7 +136,8 @@ const S_IFCHR = 0o020000, S_IFIFO = 0o010000, S_IFDIR = 0o040000;
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 /** an open file description; several fds share one after dup */
-interface Ofd { kind: "stdin" | "stdout" | "stderr" | "file" | "dir"; h: number; pos: number | null; path?: string; entries?: string[]; refs: number }
+interface Pipe { bytes: Uint8Array; reader: Ofd; writer: Ofd }
+interface Ofd { pipe?: Pipe; nonblock?: boolean; kind: "stdin" | "stdout" | "stderr" | "file" | "dir" | "pipe"; h: number; pos: number | null; path?: string; entries?: string[]; refs: number }
 
 export function joinPath(base: string, p: string): string {
   if (p.startsWith("/")) return p;
@@ -166,6 +167,9 @@ export class LinuxHost {
   // futex (or yields), a waiting thread runs inside that system call until it exits, with the caller's register
   // file saved and restored around it. No preemption: a thread that waits for a thread below it on the stack
   // (for example for a lock its creator holds) cannot make progress and ends the process with an error.
+  private altStack?: { base: bigint; size: bigint; flags: number };
+  private pipeBytes = 0;
+  private cloexec = new Set<number>();
   private pending: Thread[] = []; private tid = 1; private nextTid = 2;
   constructor(o: HostOptions) {
     this.o = o; this.cwd = o.cwd ?? ".";
@@ -222,12 +226,14 @@ export class LinuxHost {
     ts(72, st.atimeMs); ts(88, st.mtimeMs); ts(104, st.ctimeMs);
   }
   private statFd(f: Ofd, p: number) {
-    if (f.kind === "stdin") this.putStat(p, { mode: (this.o.tty ? S_IFCHR | 0o620 : S_IFIFO | 0o600) });
+    if (f.pipe) this.putStat(p, { mode: S_IFIFO | 0o600 });
+    else if (f.kind === "stdin") this.putStat(p, { mode: (this.o.tty ? S_IFCHR | 0o620 : S_IFIFO | 0o600) });
     else if (f.kind === "stdout" || f.kind === "stderr") this.putStat(p, { mode: S_IFCHR | 0o620 });
     else if (f.kind === "dir") this.putStat(p, this.fsx.statSync(f.path!));
     else this.putStat(p, this.fsx.fstatSync(f.h));
   }
   private write(f: Ofd, p: number, len: number, at: number | null = null): number {
+    if (f.pipe) return this.pipeIO(f, p, len, at, true);
     if (f.kind === "stdout" || f.kind === "stderr") {
       if (this.o.limits && (this.o.limits.output -= len) < 0) throw new Fatal("Terminal output exceeded 64 KiB");
       const b = this.u8.slice(p, p + len); if (f.kind === "stderr") (this.o.stderr ?? this.o.stdout)(b); else this.o.stdout(b); return len; }
@@ -237,6 +243,7 @@ export class LinuxHost {
   }
   /** returns a number, or a Promise when stdin is an asynchronous reader */
   private read(f: Ofd, p: number, len: number, at: number | null = null): number | Promise<number> {
+    if (f.pipe) return this.pipeIO(f, p, len, at, false);
     if (f.kind === "stdin") {
       const si = this.o.stdin;
       if (si && "read" in si) {
@@ -259,17 +266,58 @@ export class LinuxHost {
         if (r instanceof Promise) { const j = i; return r.then((n) => { if (n < 0) return tot || n; tot += n; return n < len ? tot : step(j + 1); }); }
         if (r < 0) return tot || r; tot += r; if (r < len) break;
         // musl's stdin readv puts the caller's buffer first and its own second: do not wait for the second once data arrived
-        if (isRead && f.kind === "stdin" && tot > 0) break;
+        if (isRead && tot > 0 && (f.kind === "stdin" || (f.pipe && !f.pipe.bytes.length))) break;
       }
       return tot;
     };
     return step(0);
   }
+  // Pipes are bounded and share endpoints across dup. A blocking operation
+  // can run a pending thread, but cannot suspend the current Wasm activation.
+  private pipeEvents(f: Ofd) {
+    const { reader, writer, bytes } = f.pipe!;
+    if (f === reader) return (bytes.length ? 1 : 0) | (writer.refs ? 0 : 16); // IN, HUP
+    return (bytes.length <= 65536 - 4096 ? 4 : 0) | (reader.refs ? 0 : 8); // OUT, ERR
+  }
+  private pipeIO(f: Ofd, p: number, len: number, at: number | null, write: boolean): number {
+    const pipe = f.pipe!;
+    if (at !== null) return E.SPIPE;
+    if (f !== (write ? pipe.writer : pipe.reader)) return E.BADF;
+    if (!len) return 0;
+    for (;;) {
+      const b = pipe.bytes;
+      if (write) {
+        if (!pipe.reader.refs) return -32; // EPIPE
+        const n = Math.min(len, 65536 - b.length);
+        if (n && (n === len || len > 4096)) {
+          if (!p || p + n > this.u8.length) return -14;
+          if (this.o.limits && this.pipeBytes + n > (32 << 20)) return E.NOMEM;
+          const next = new Uint8Array(b.length + n);
+          next.set(b); next.set(this.u8.subarray(p, p + n), b.length); pipe.bytes = next; this.pipeBytes += n;
+          return n;
+        }
+      } else {
+        const n = Math.min(len, b.length);
+        if (n) {
+          if (!p || p + n > this.u8.length) return -14;
+          this.u8.set(b.subarray(0, n), p); pipe.bytes = b.slice(n); this.pipeBytes -= n; return n;
+        }
+        if (!pipe.writer.refs) return 0;
+      }
+      if (f.nonblock) return -11;
+      const t = this.pending.shift();
+      if (!t) throw new Fatal("A pipe operation is waiting for another thread, but no thread can run.");
+      this.runThread(t);
+    }
+  }
   private close(fd: number) {
     const f = this.fds.get(fd); if (!f) return E.BADF;
-    this.fds.delete(fd);
+    this.fds.delete(fd); this.cloexec.delete(fd);
     if (fd >= 3 && fd < this.nextFd) this.nextFd = fd;
-    if (--f.refs === 0 && f.kind === "file") this.fsx.closeSync(f.h);
+    if (--f.refs === 0) {
+      if (f.kind === "file") this.fsx.closeSync(f.h);
+      if (f.pipe?.reader === f) { this.pipeBytes -= f.pipe.bytes.length; f.pipe.bytes = new Uint8Array(); }
+    }
     return 0;
   }
   private openat(dirfd: number, pathArg: string, fl: number, mode: number): number {
@@ -291,6 +339,19 @@ export class LinuxHost {
     const h = fs.openSync(p, flags, mode & 0o777);
     const fd = this.allocFd(); this.fds.set(fd, { kind: "file", h, pos: 0, path: p, refs: 1 }); return fd;
   }
+  // MADV_DONTNEED must not zero file mappings. Track private anonymous
+  // pages in the mmap arena, including partial unmaps and fixed replacements.
+  private anonymous = new Uint8Array(0);
+  private markPages(addr: number, len: number, anonymous: boolean) {
+    const start = Math.max(0, (addr - MMAP_BASE) / 4096);
+    const end = (Math.min(addr + len, MMAP_LIMIT) - MMAP_BASE) / 4096;
+    if (start >= end) return;
+    if (anonymous && end > this.anonymous.length) {
+      const pages = new Uint8Array(Math.max(256, end, this.anonymous.length * 2));
+      pages.set(this.anonymous); this.anonymous = pages;
+    }
+    this.anonymous.fill(+anonymous, start, end);
+  }
   /** mmap: anonymous memory or a private copy of a file. MAP_FIXED places it at addr. In PIC mode an ELF file mapped
    *  from offset 0 (a dynamic linker loading a library) goes to the code arena and its translated module is instantiated. */
   private mmap(addr0: number, size: number, flags: number, fd: number, off: number): number {
@@ -311,6 +372,7 @@ export class LinuxHost {
       if (fl && fl.length) { addr = fl.pop()!; this.u8.fill(0, addr, addr + len); }
       else { addr = this.mmapTop; if (addr + len > MMAP_LIMIT) return E.NOMEM; this.mmapTop += len; this.ensure(this.mmapTop); }
     }
+    this.markPages(addr, len, !f && (flags & 0x23) === 0x22);
     if (f) this.fsx.readSync(f.h, this.u8, addr, size, off);
     if (elf) {
       const info = elfInfo(elf);
@@ -335,9 +397,10 @@ export class LinuxHost {
   }
   /** run a pending thread to its SYS_exit, nested inside the current system call */
   private runThread(t: Thread) {
-    const saved = this.regFile(), savedTid = this.tid;
+    const saved = this.regFile(), savedTid = this.tid, savedAlt = this.altStack;
+    this.altStack = undefined;
     this.setRegFile(t.regs); this.tid = t.tid;
-    try { this.ex.run(); } catch (e) { if (!(e instanceof ThreadExit)) throw e; } finally { this.setRegFile(saved); this.tid = savedTid; this.refresh(); }
+    try { this.ex.run(); } catch (e) { if (!(e instanceof ThreadExit)) throw e; } finally { this.setRegFile(saved); this.tid = savedTid; this.altStack = savedAlt; this.refresh(); }
     if (t.ctid) this.dv.setInt32(t.ctid, 0, true);
   }
 
@@ -438,11 +501,20 @@ export class LinuxHost {
         case 23: case 24: { // dup, dup3
           const f = this.fds.get(x0); if (!f) return B(E.BADF);
           let nf = n === 24 ? x1 : this.allocFd(0); if (n === 24) { if (nf === x0) return B(E.INVAL); if (this.fds.has(nf)) this.close(nf); }
+          if (f.pipe && n === 24 && (x2 & 0x80000)) this.cloexec.add(nf);
           f.refs++; this.fds.set(nf, f); return B(nf);
         }
         case 25: { // fcntl: record locks are always granted (one process)
           const cmd = x1; const f = this.fds.get(x0); if (!f) return B(E.BADF);
-          if (cmd === 0 || cmd === 1030) { const nf = this.allocFd(x2); f.refs++; this.fds.set(nf, f); return B(nf); } // F_DUPFD, F_DUPFD_CLOEXEC
+          if (cmd === 0 || cmd === 1030) { const nf = this.allocFd(x2); if (f.pipe && cmd === 1030) this.cloexec.add(nf); f.refs++; this.fds.set(nf, f); return B(nf); } // F_DUPFD, F_DUPFD_CLOEXEC
+          if (f.pipe) {
+            if (cmd === 1) return B(+this.cloexec.has(x0));
+            if (cmd === 2) { if (x2 & 1) this.cloexec.add(x0); else this.cloexec.delete(x0); return 0n; }
+            if (cmd === 3) return B(+(f === f.pipe.writer) | (f.nonblock ? 2048 : 0));
+            if (cmd === 4) { if (x2 & ~2051) return B(E.INVAL); f.nonblock = !!(x2 & 2048); return 0n; }
+            if (cmd === 1032) return 65536n;
+            return B(E.INVAL);
+          }
           if (cmd === 1) return 1n; // F_GETFD: FD_CLOEXEC
           if (cmd === 3) return 2n; // F_GETFL: O_RDWR
           if (cmd === 5) { dv.setInt16(x2, 2, true); return 0n; } // F_GETLK: F_UNLCK
@@ -468,6 +540,19 @@ export class LinuxHost {
         case 52: case 53: case 54: case 55: return 0n; // fchmod, fchmodat, fchownat, fchown
         case 56: return B(this.openat(d0, this.cstr(x1), x2, x3));
         case 57: return B(this.close(x0));
+        case 59: { // pipe2
+          if (x1 & ~(0x80000 | 2048)) return B(E.INVAL);
+          if (x0 <= 0 || x0 + 8 > u8.length) return -14n;
+          const endpoint = (): Ofd => ({ kind: "pipe", h: -1, pos: null, refs: 1, nonblock: !!(x1 & 2048) });
+          const reader = endpoint(), writer = endpoint();
+          reader.pipe = writer.pipe = { reader, writer, bytes: new Uint8Array() };
+          for (const [i, f] of [reader, writer].entries()) {
+            const fd = this.allocFd(0); this.fds.set(fd, f);
+            if (x1 & 0x80000) this.cloexec.add(fd);
+            dv.setInt32(x0 + 4 * i, fd, true);
+          }
+          return 0n;
+        }
         case 61: { const f = this.fds.get(x0); if (!f) return B(E.BADF); if (f.kind !== "dir") return B(E.NOTDIR); return B(this.getdents(f, x1, x2)); } // getdents64
         case 62: { // lseek
           const f = this.fds.get(x0); if (!f) return B(E.BADF); if (f.pos === null) return B(E.SPIPE);
@@ -489,14 +574,23 @@ export class LinuxHost {
             for (let fd = 0; fd < nfds; fd++) {
               const byte = p + (fd >> 3), bit = 1 << (fd & 7); if (!(u8[byte] & bit)) continue;
               const f = this.fds.get(fd);
-              const ok = !!f && k < 2 && (k === 0 ? f.kind === "stdin" || f.kind === "file" : f.kind !== "stdin" && f.kind !== "dir");
+              const ok = f?.pipe ? !!(this.pipeEvents(f) & [17, 12, 0][k]) : !!f && k < 2 && (k === 0 ? f.kind === "stdin" || f.kind === "file" : f.kind !== "stdin" && f.kind !== "dir");
               if (ok) ready++; else u8[byte] &= ~bit;
             }
           }
           if (!ready && sets[3] && this.o.sleep) { const ms = Number(dv.getBigInt64(sets[3], true)) * 1000 + Number(dv.getBigInt64(sets[3] + 8, true)) / 1e6; if (ms > 0) this.o.sleep(ms); }
           return B(ready);
         }
-        case 73: { for (let i = 0; i < x1; i++) dv.setInt16(x0 + 8 * i + 6, 0, true); return 0n; } // ppoll: nothing pending
+        case 73: { // ppoll: report buffered pipe data and peer closure
+          let ready = 0;
+          for (let i = 0; i < x1; i++) {
+            const p = x0 + 8 * i, f = this.fds.get(dv.getInt32(p, true));
+            const events = f?.pipe ? this.pipeEvents(f) & (dv.getUint16(p + 4, true) | 24) : 0;
+            dv.setInt16(p + 6, events, true);
+            if (events) ready++;
+          }
+          return B(ready);
+        }
         case 78: { // readlinkat: real symlinks only
           const t = enc.encode(this.fsx.readlinkSync(this.at(d0, this.cstr(x1)))); const k = Math.min(t.length, x3); u8.set(t.subarray(0, k), x2); return B(k);
         }
@@ -521,7 +615,9 @@ export class LinuxHost {
           const op = x1 & 0x7f;
           if ((op === 0 || op === 9) && this.nextTid > 2) {
             if (dv.getInt32(x0, true) !== Number(BigInt.asIntN(32, a2))) return B(-11); // EAGAIN
-            if (this.pending.length) { this.runThread(this.pending.shift()!); return 0n; }
+            // Run the most recently created worker first. An earlier consumer
+            // may otherwise wait for its producer and then for the parent.
+            if (this.pending.length) { this.runThread(this.pending.pop()!); return 0n; }
             if (x3) return B(-110); // ETIMEDOUT
             throw new Fatal(`thread ${this.tid}: futex wait at 0x${x0.toString(16)} with no runnable thread (cooperative threads cannot wait for their creator)`);
           }
@@ -529,7 +625,16 @@ export class LinuxHost {
         }
         case 124: { const t = this.pending.shift(); if (t) this.runThread(t); return 0n; } // sched_yield
         case 220: return B(this.clone(x0, x1, x2, x3, Number(BigInt.asUintN(64, a4)))); // clone
-        case 99: case 134: case 135: case 226: case 233: return 0n; // set_robust_list, rt_sigaction, rt_sigprocmask, mprotect, madvise
+        case 99: case 134: case 135: case 226: return 0n; // set_robust_list, rt_sigaction, rt_sigprocmask, mprotect
+        case 233: { // madvise
+          if (x0 & 4095) return B(E.INVAL);
+          if (x2 <= 3 || x2 === 8) return 0n; // access hints and lazy MADV_FREE
+          if (x2 !== 4) return B(E.INVAL);
+          const start = (x0 - MMAP_BASE) / 4096, pages = Math.ceil(x1 / 4096);
+          if (start < 0 || start + pages > this.anonymous.length ||
+              this.anonymous.subarray(start, start + pages).includes(0)) return B(E.INVAL);
+          u8.fill(0, x0, x0 + pages * 4096); return 0n;
+        }
         case 101: case 115: { // nanosleep, clock_nanosleep
           const p = n === 101 ? x0 : x2; const ms = Number(dv.getBigInt64(p, true)) * 1000 + Number(dv.getBigInt64(p + 8, true)) / 1e6;
           if (ms > 0 && this.o.sleep) this.o.sleep(ms); return 0n;
@@ -537,6 +642,25 @@ export class LinuxHost {
         case 113: { const t = this.clockNs(x0); dv.setBigInt64(x1, t / 1000000000n, true); dv.setBigInt64(x1 + 8, t % 1000000000n, true); return 0n; } // clock_gettime
         case 114: { if (x1) { dv.setBigInt64(x1, 0n, true); dv.setBigInt64(x1 + 8, 1n, true); } return 0n; } // clock_getres: 1 ns
         case 123: return B(E.NOSYS); // sched_getaffinity: libc falls back to one CPU
+        case 132: { // sigaltstack, per thread. Signal delivery is still unsupported.
+          if (x0 < 0 || x0 + 24 > u8.length || x1 + 24 > u8.length) return -14n;
+          const old = this.altStack;
+          const sp = old ? this.getReg(31) : 0n;
+          const onStack = old && !(old.flags & 0x80000000) && sp > old.base && sp <= old.base + old.size;
+          if (x0) {
+            if (onStack) return B(E.PERM);
+            const base = dv.getBigUint64(x0, true), flags = dv.getUint32(x0 + 8, true), size = dv.getBigUint64(x0 + 16, true);
+            if ((flags & 0x7fffffff) > 2) return B(E.INVAL);
+            if (!(flags & 2) && size < 5120n) return B(E.NOMEM);
+            this.altStack = flags & 2 ? undefined : { base, size, flags: flags & 0x80000000 };
+          }
+          if (x1) {
+            dv.setBigUint64(x1, old?.base ?? 0n, true);
+            dv.setUint32(x1 + 8, onStack ? 1 : old?.flags ?? 2, true);
+            dv.setBigUint64(x1 + 16, old?.size ?? 0n, true);
+          }
+          return 0n;
+        }
         case 129: case 130: case 131: { // kill, tkill, tgkill to ourselves: a fatal signal ends the process like the kernel would
           const sig = Number(n === 131 ? a2 : a1) & 0x7f; if (sig === 0) return 0n;
           throw new GuestExit(128 + sig);
@@ -552,7 +676,7 @@ export class LinuxHost {
         case 169: { const t = BigInt(Date.now()) * 1000n; dv.setBigInt64(x0, t / 1000000n, true); dv.setBigInt64(x0 + 8, t % 1000000n, true); return 0n; } // gettimeofday
         case 174: case 175: case 176: case 177: return 0n; // getuid, geteuid, getgid, getegid
         case 214: { if (x0 >= this.brk0 && x0 <= BRK_LIMIT) { if (x0 > this.brkCur) u8.fill(0, this.brkCur, x0); this.brkCur = x0; } return B(this.brkCur); } // brk
-        case 215: { if (x0 < MMAP_BASE) return 0n; const len = Math.ceil(x1 / 4096) * 4096; if (!this.freeMaps.has(len)) this.freeMaps.set(len, []); this.freeMaps.get(len)!.push(x0); return 0n; } // munmap
+        case 215: { if (x0 < MMAP_BASE) return 0n; const len = Math.ceil(x1 / 4096) * 4096; this.markPages(x0, len, false); if (!this.freeMaps.has(len)) this.freeMaps.set(len, []); this.freeMaps.get(len)!.push(x0); return 0n; } // munmap
         case 216: return B(E.NOMEM); // mremap: libc falls back to mmap + copy
         case 222: return B(this.mmap(x0, x1, x3, Number(BigInt.asIntN(32, a4)), Number(a5)));
         case 261: { if (x0 === 0 && x1 === 3 && x3 !== 0) { dv.setBigUint64(x3, 8n << 20n, true); dv.setBigUint64(x3 + 8, 0xffffffffffffffffn, true); } return 0n; } // prlimit64 (RLIMIT_STACK: 8 MiB)
@@ -618,8 +742,10 @@ export class LinuxHost {
     try { await W.promising(this.ex.run)(); return 0; } catch (e) { return this.onThrow(e); } finally { this.closeAll(); }
   }
   private closeAll() { for (const fd of [...this.fds.keys()]) { try { this.close(fd); } catch { /* ignore */ } } }
+  failure?: string;
   private onThrow(e: unknown): number {
     if (e instanceof GuestExit) return e.code;
+    this.failure = String(e);
     const where = (a: bigint) => { const n = Number(a); const l = this.loaded.find((l) => n >= l.base && n < l.hi); return `0x${a.toString(16)}${l ? ` (${l.path}+0x${(n - l.base).toString(16)})` : ""}`; };
     let msg = `[tiru] ${e}\n  pc=${where(this.getReg(100))} x30=${where(this.getReg(30))} sp=0x${this.getReg(31).toString(16)}\n`;
     if (this.o.regsOnTrap) msg += "  " + Array.from({ length: 31 }, (_, i) => `x${i}=${where(this.getReg(i))}`).join(" ") + "\n";
