@@ -14,7 +14,7 @@ exceptions): every ELF file is translated once into its own position-independent
 
 The **showcase site** (`web/`) runs sqlite3, jq, Lua and QuickJS in a browser tab: interactive prompts, a jq
 playground, jq's 838 upstream tests and the other suite checks in-page, a side-by-side arm64 ↔ Wasm translation view,
-and a live race against an emulator. Correctness is checked by a differential suite of 2922 checks against native
+and a live race against an emulator. Correctness is checked by a differential suite of 3126 checks against native
 runs and by two differential fuzzers (`crates/tiru-fuzz`).
 
 ## Layout
@@ -82,6 +82,7 @@ Downloads contain the translated module. Like CLI output, it needs the ELF image
 The page limits programs to 16 MiB, input files to 32 files totalling 16 MiB, and the whole job to 30 seconds.
 The translator and guest each have a 512 MiB linear memory budget. Guest file growth has a 32 MiB allocation
 budget and terminal output is limited to 64 KiB. These limits apply to the drop-in page only.
+Set `TIRU_CHECK_FD` and `TIRU_CHECK_JUST` to paths to static arm64 releases to include real file search and recipe listing in `node web/check.ts`.
 Use `node web/build.ts --pages` for HTML, CSS and TypeScript changes after a full build.
 
 `out/site/` is plain static files (about 90 MB, mostly the per-function map shards; each program loads only when
@@ -105,11 +106,14 @@ Playwright's Firefox and WebKit (`--browser=firefox|webkit`). `--shots` writes s
 ## The differential suite
 
 ```sh
+node programs/fetch.ts --force --only neontest  # refresh older cached NEON fixtures after an update
 node tests/suite.ts            # builds tiru, translates all programs, runs every group in parallel worker threads
 node tests/suite.ts --only jq-upstream,neon --no-build
 TIRU_FLAGS="--reentry-period 1" node tests/suite.ts    # extra translator flags, e.g. re-enter on every back-edge
 node tests/suite.ts --browser  # also builds the site and runs its headless browser check (needs playwright-core)
 cargo test && cargo clippy --all-targets
+node tests/unwind.ts           # repeated longjmp and C++ throws with a 256 KiB Node stack
+node tests/host-pipe.ts        # pipes, sigaltstack and anonymous memory discard
 ```
 
 Guests run in-process: one compiled module per program, a fresh instance per guest process. Current result, on the
@@ -123,14 +127,14 @@ round 6 binaries and on binaries rebuilt from source by `programs/fetch.ts` alik
 | `jq-diff` | 69 cases over GitHub event JSON (paths, regex, dates, number formatting, errors, flags): stdout, stderr, exit code | the same ELF on native arm64 Linux (Docker), recorded in round 6 |
 | `quickjs-bellard`, `quickjs-ng` | t1.js plus the engines' own test files (8 + 23 cases) | the same ELFs on native arm64 Linux (Docker), `tests/record-native.ts` |
 | `browser-host` | Lua and the sqlite file database through `host/memfs.ts` (the browser path) | as above |
-| `neon` | 120 NEON instructions × 6 inputs in inline asm, one line per result | the program run natively on the Mac; the first 510 lines are round 6's recording |
+| `neon` | 154 NEON instructions × 6 inputs in inline asm, one line per result | the program run natively on the Mac; the first 510 lines are round 6's recording |
 | `fuzz` | 256 fixed-seed random instruction-sequence cases and 6 regressions, 51 compiled random C programs (6 seeds at -O0..-O3, the programs of the bugs the fuzzers found); needs zig | the same ELFs on native arm64 Linux (Docker), `node tests/record-native.ts fuzz` |
 | `startup` | budgets from the translator's statistics (largest `br_table`, largest function, loop functions present, jq code size) and a whole `jq -n 1` process under 1.2 s CPU | regression guard for startup time |
 | `alpine` | stock Alpine programs, dynamically linked: a PIE/.so/dlopen/TLS demo, non-PIE, static PIE, C++ exceptions across a .so, Lua, CPython, the sqlite tests | the same files natively in arm64 Alpine (Docker), `tests/record-native.ts alpine` |
 | `alpine-jq` | Alpine's jq 1.8.2 (libjq, oniguruma): the 838 upstream tests and the 69 jq-diff cases | as above |
 
-All **2922 / 2922** checks pass (lua 1, sqlite 10, jq-upstream 838, jq-diff 69, browser-host 5, quickjs 8 + 23,
-neon 720, fuzz 313, startup 17, alpine 11, alpine-jq 907). The `alpine` groups need `node programs/alpine.ts` first
+All **3126 / 3126** checks pass (lua 1, sqlite 10, jq-upstream 838, jq-diff 69, browser-host 5, quickjs 8 + 23,
+neon 924, fuzz 313, startup 17, alpine 11, alpine-jq 907). The `alpine` groups need `node programs/alpine.ts` first
 (Docker); the `fuzz` group needs zig. A failure prints where the output first differs.
 
 ### Fuzzers
@@ -168,9 +172,10 @@ function at the same interval without growing the Wasm stack.
   (docs/testing.md); a `br` that stays unresolved becomes an indirect jump that traps if its target is not a
   function entry. The fuzzers keep finding these: the post-merge run found one new lifter gap (fixed).
 - **Threads are cooperative**: a new thread runs to completion when another would block in `futex`; no preemption.
-  No `fork`, `exec`, signals or `popen`. `ldaxr/stlxr` are plain loads/stores. Self-signals with a fatal default end the process with 128+signal.
+  Pipes hold up to 64 KiB. Blocking reads and writes need a runnable peer. The host tracks alternate signal stacks.
+  No `fork`, `exec`, signal delivery or `popen`. `ldaxr/stlxr` are plain loads/stores. Self-signals with a fatal default end the process with 128+signal.
 - **Host semantics are minimal.** One process, `mmap` of files copies the bytes (no shared mappings), record locks
-  are always granted, `ppoll` reports nothing pending, `getrandom` is deterministic, no sockets, no `/proc`.
+  are always granted, `ppoll` only checks pipes, `getrandom` is deterministic, no sockets, no `/proc`.
 - **NEON coverage is what real programs needed** (glibc and musl string routines, clang autovectorisation in
   sqlite and QuickJS). SVE, MTE, MOPS and `dc zva` are unsupported; glibc only selects them through HWCAP bits the
   host does not advertise. Vector registers are two i64 halves, converted to `v128` per operation.
