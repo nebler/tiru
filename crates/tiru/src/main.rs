@@ -914,90 +914,102 @@ fn discover(p: &Prog, seeds: &BTreeSet<u64>, noret_seed: &HashSet<u64>, stats: &
 fn discover_once(p: &Prog, seeds: &BTreeSet<u64>, noret: &HashSet<u64>, stats: &mut Stats) -> Vec<Func> {
     let mut entries: BTreeSet<u64> = seeds.clone();
     let n = p.infos.len();
-    loop {
-        let mut owner: Vec<u32> = vec![0; n];
+    let ix_of = |a: u64| ((a - p.lo) / 4) as usize;
+    let mut is_entry = vec![false; n];
+    for &a in &entries { if p.intext(a) { is_entry[ix_of(a)] = true } }
+    let mut owner: Vec<u32> = vec![0; n];
+    let mut leader: Vec<bool> = vec![false; n];
+    let mut work: Vec<u64> = Vec::new();
+    let elist = loop {
+        owner.fill(0);
+        leader.fill(false);
         let mut newe: BTreeSet<u64> = BTreeSet::new();
-        let mut funcs: Vec<Func> = Vec::new();
         let elist: Vec<u64> = entries.iter().copied().collect();
         for (fi, &entry) in elist.iter().enumerate() {
             let fid = fi as u32 + 1;
-            let intra = |t: u64| p.intext(t) && (t == entry || !entries.contains(&t));
-            let mut visited: BTreeSet<u64> = BTreeSet::new(); let mut leaders: BTreeSet<u64> = BTreeSet::new();
-            leaders.insert(entry);
-            let mut work = vec![entry];
+            let intra = |t: u64| p.intext(t) && (t == entry || !is_entry[ix_of(t)]);
+            if p.intext(entry) { leader[ix_of(entry)] = true }
+            work.push(entry);
             while let Some(mut a) = work.pop() {
                 loop {
-                    if !p.intext(a) || visited.contains(&a) { break }
-                    if a != entry && entries.contains(&a) { break }
-                    let ix = ((a - p.lo) / 4) as usize;
-                    if owner[ix] != 0 && owner[ix] != fid { newe.insert(a); break }
-                    owner[ix] = fid; visited.insert(a);
+                    if !p.intext(a) { break }
+                    let ix = ix_of(a);
+                    if a != entry && is_entry[ix] { break }
+                    if owner[ix] == fid { break }
+                    if owner[ix] != 0 { newe.insert(a); break }
+                    owner[ix] = fid;
                     let inf = &p.infos[ix];
                     if !inf.ok { break }
                     match inf.ctl {
                         Ctl::CallReg(_) if p.halt_after.contains(&a) => break,
                         Ctl::Next | Ctl::Svc | Ctl::CallReg(_) => { a += 4; }
-                        Ctl::Call(t) => { if p.intext(t) && !entries.contains(&t) { newe.insert(t); } if noret.contains(&t) || p.halt_after.contains(&a) { break } a += 4; }
-                        Ctl::Jump(t) => { if intra(t) { leaders.insert(t); work.push(t) } break }
-                        Ctl::Cond(t) => { if intra(t) { leaders.insert(t); work.push(t) } if intra(a + 4) { leaders.insert(a + 4); work.push(a + 4) } break }
-                        Ctl::JumpReg(_) => { if let Some(tb) = p.tables.get(&a) { for &t in &tb.targets { if intra(t) { leaders.insert(t); work.push(t) } } } break }
+                        Ctl::Call(t) => { if p.intext(t) && !is_entry[ix_of(t)] { newe.insert(t); } if noret.contains(&t) || p.halt_after.contains(&a) { break } a += 4; }
+                        Ctl::Jump(t) => { if intra(t) { leader[ix_of(t)] = true; work.push(t) } break }
+                        Ctl::Cond(t) => { if intra(t) { leader[ix_of(t)] = true; work.push(t) } if intra(a + 4) { leader[ix_of(a + 4)] = true; work.push(a + 4) } break }
+                        Ctl::JumpReg(_) => { if let Some(tb) = p.tables.get(&a) { for &t in &tb.targets { if intra(t) { leader[ix_of(t)] = true; work.push(t) } } } break }
                         Ctl::Ret(_) | Ctl::Trap => break,
                     }
                 }
             }
-            // build blocks
-            let mut blocks: Vec<Block> = Vec::new();
-            let v: Vec<u64> = visited.iter().copied().collect();
-            let mut i = 0;
-            while i < v.len() {
-                let start = v[i]; let mut j = i;
-                loop {
-                    let inf = p.info(v[j]);
-                    let ends = !inf.ok || !matches!(inf.ctl, Ctl::Next | Ctl::Svc | Ctl::CallReg(_) | Ctl::Call(_)) || matches!(inf.ctl, Ctl::Call(t) if noret.contains(&t)) || p.halt_after.contains(&v[j]);
-                    if ends || j + 1 >= v.len() || v[j + 1] != v[j] + 4 || leaders.contains(&v[j + 1]) { break }
-                    j += 1;
-                }
-                blocks.push(Block { start, end: v[j] + 4, term: Term::Trap, has_term_insn: false, succs: Vec::new() });
-                i = j + 1;
-            }
-            let e0 = blocks.iter().position(|b| b.start == entry).expect("entry block");
-            if e0 != 0 { let eb = blocks.remove(e0); blocks.insert(0, eb); }
-            let bidx: HashMap<u64, usize> = blocks.iter().enumerate().map(|(k, b)| (b.start, k)).collect();
-            let edge = |t: u64| -> Edge { match bidx.get(&t) { Some(&k) if t == entry || !entries.contains(&t) => Edge::Blk(k), _ => Edge::Tail(t) } };
-            for b in blocks.iter_mut() {
-                let last = b.end - 4; let inf = p.info(last);
-                let (term, has) = if !inf.ok { (Term::Trap, true) } else { match inf.ctl {
-                    Ctl::Jump(t) => (Term::Jump(edge(t)), true),
-                    Ctl::Cond(t) => (Term::Cond(edge(t), edge(b.end)), true),
-                    Ctl::JumpReg(r) => match p.tables.get(&last) {
-                        // slots span only the targets that stay in this function (others go to the default arm)
-                        Some(tb) if tb.targets.iter().any(|&t| matches!(edge(t), Edge::Blk(_))) => {
-                            let inner = || tb.targets.iter().copied().filter(|&t| matches!(edge(t), Edge::Blk(_)));
-                            let lo = inner().min().unwrap(); let hi = inner().max().unwrap();
-                            let mut slots = vec![None; ((hi - lo) / 4 + 1) as usize];
-                            for &t in &tb.targets { if let Edge::Blk(k) = edge(t) { slots[((t - lo) / 4) as usize] = Some(k) } }
-                            let ix = tb.index.filter(|&(_, _, ld)| ld >= b.start && ld < last).map(|(_, ext, _)| Ix { reg: JK, ext, slots: tb.targets.iter().map(|&t| match edge(t) { Edge::Blk(k) => Some(k), _ => None }).collect() });
-                            (Term::Table { reg: r, lo, slots, ix }, true) }
-                        _ => (Term::IndTail(r), true),
-                    },
-                    Ctl::Ret(r) => (Term::Ret(r), true),
-                    Ctl::Trap => (Term::Trap, true),
-                    Ctl::Call(t) if noret.contains(&t) => (Term::Halt, false),
-                    Ctl::Call(_) | Ctl::CallReg(_) if p.halt_after.contains(&last) => (Term::Halt, false),
-                    _ => (Term::Jump(edge(b.end)), false),
-                } };
-                let mut succs = Vec::new();
-                match &term { Term::Jump(Edge::Blk(k)) => succs.push(*k), Term::Cond(a, c) => { if let Edge::Blk(k) = a { succs.push(*k) } if let Edge::Blk(k) = c { succs.push(*k) } }
-                    Term::Table { slots, .. } => { let mut seen = HashSet::new(); for s in slots.iter().flatten() { if seen.insert(*s) { succs.push(*s) } } } _ => {} }
-                b.term = term; b.has_term_insn = has; b.succs = succs;
-            }
-            // entry must be block 0
-            funcs.push(Func { entry, blocks });
         }
-        if newe.is_empty() { return funcs }
+        if newe.is_empty() { break elist }
         stats.discovery_rounds += 1;
+        for &a in &newe { if p.intext(a) { is_entry[ix_of(a)] = true } }
         entries.extend(newe);
+    };
+    // build blocks once entries have converged
+    let mut fblocks: Vec<Vec<Block>> = vec![Vec::new(); elist.len()];
+    let mut i = 0;
+    while i < n {
+        let fid = owner[i];
+        if fid == 0 { i += 1; continue }
+        let start = p.lo + 4 * i as u64; let mut j = i;
+        loop {
+            let a = p.lo + 4 * j as u64; let inf = &p.infos[j];
+            let ends = !inf.ok || !matches!(inf.ctl, Ctl::Next | Ctl::Svc | Ctl::CallReg(_) | Ctl::Call(_)) || matches!(inf.ctl, Ctl::Call(t) if noret.contains(&t)) || p.halt_after.contains(&a);
+            if ends || j + 1 >= n || owner[j + 1] != fid || leader[j + 1] { break }
+            j += 1;
+        }
+        fblocks[(fid - 1) as usize].push(Block { start, end: p.lo + 4 * (j + 1) as u64, term: Term::Trap, has_term_insn: false, succs: Vec::new() });
+        i = j + 1;
     }
+    let mut funcs: Vec<Func> = Vec::with_capacity(elist.len());
+    for (entry, mut blocks) in elist.into_iter().zip(fblocks) {
+        let e0 = blocks.iter().position(|b| b.start == entry).expect("entry block");
+        if e0 != 0 { let eb = blocks.remove(e0); blocks.insert(0, eb); }
+        let bidx: HashMap<u64, usize> = blocks.iter().enumerate().map(|(k, b)| (b.start, k)).collect();
+        let edge = |t: u64| -> Edge { match bidx.get(&t) { Some(&k) if t == entry || !is_entry[ix_of(t)] => Edge::Blk(k), _ => Edge::Tail(t) } };
+        for b in blocks.iter_mut() {
+            let last = b.end - 4; let inf = p.info(last);
+            let (term, has) = if !inf.ok { (Term::Trap, true) } else { match inf.ctl {
+                Ctl::Jump(t) => (Term::Jump(edge(t)), true),
+                Ctl::Cond(t) => (Term::Cond(edge(t), edge(b.end)), true),
+                Ctl::JumpReg(r) => match p.tables.get(&last) {
+                    // slots span only the targets that stay in this function (others go to the default arm)
+                    Some(tb) if tb.targets.iter().any(|&t| matches!(edge(t), Edge::Blk(_))) => {
+                        let inner = || tb.targets.iter().copied().filter(|&t| matches!(edge(t), Edge::Blk(_)));
+                        let lo = inner().min().unwrap(); let hi = inner().max().unwrap();
+                        let mut slots = vec![None; ((hi - lo) / 4 + 1) as usize];
+                        for &t in &tb.targets { if let Edge::Blk(k) = edge(t) { slots[((t - lo) / 4) as usize] = Some(k) } }
+                        let ix = tb.index.filter(|&(_, _, ld)| ld >= b.start && ld < last).map(|(_, ext, _)| Ix { reg: JK, ext, slots: tb.targets.iter().map(|&t| match edge(t) { Edge::Blk(k) => Some(k), _ => None }).collect() });
+                        (Term::Table { reg: r, lo, slots, ix }, true) }
+                    _ => (Term::IndTail(r), true),
+                },
+                Ctl::Ret(r) => (Term::Ret(r), true),
+                Ctl::Trap => (Term::Trap, true),
+                Ctl::Call(t) if noret.contains(&t) => (Term::Halt, false),
+                Ctl::Call(_) | Ctl::CallReg(_) if p.halt_after.contains(&last) => (Term::Halt, false),
+                _ => (Term::Jump(edge(b.end)), false),
+            } };
+            let mut succs = Vec::new();
+            match &term { Term::Jump(Edge::Blk(k)) => succs.push(*k), Term::Cond(a, c) => { if let Edge::Blk(k) = a { succs.push(*k) } if let Edge::Blk(k) = c { succs.push(*k) } }
+                Term::Table { slots, .. } => { let mut seen = HashSet::new(); for s in slots.iter().flatten() { if seen.insert(*s) { succs.push(*s) } } } _ => {} }
+            b.term = term; b.has_term_insn = has; b.succs = succs;
+        }
+        // entry must be block 0
+        funcs.push(Func { entry, blocks });
+    }
+    funcs
 }
 
 // ------------------------------------------------------------------ per-function analysis + emission
