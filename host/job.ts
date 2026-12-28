@@ -51,8 +51,8 @@ function load(elf: Uint8Array, name: string) {
 function execute(j: Job) {
   deadline = Date.now() + (j.timeoutMs ?? 30000);
   const output = j.outputBytes ?? 8 << 20;
-  const memory = j.memoryMiB ?? 512;
-  if (![256, 512].includes(memory) || !Number.isInteger(output) || output < 0 || output > 8 << 20)
+  const memory = j.memoryMiB ?? 768;
+  if (![256, 512, 768].includes(memory) || !Number.isInteger(output) || output < 0 || output > 8 << 20)
     throw Error("invalid limits");
   if (j.root && !j.hostFiles || j.hostFiles && j.files) throw Error("incompatible file policy");
   const mounts = j.root ? sysrootMounts(j.root) : undefined;

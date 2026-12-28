@@ -81,8 +81,8 @@ Every invocation creates a LinuxHost, memory, registers, table, globals and desc
 from scratch. Only compilation and engine optimization carry over.
 
 Default limits are 4 lazy workers, 16 waiting jobs, 32 connections, a 30 s deadline
-including queueing and translation (maximum 120 s), 512 MiB guest address limit
-(also accepts 256), 2 million syscalls, 8 MiB each for stdin, initial files and combined
+including queueing and translation (maximum 120 s), 768 MiB guest address limit
+(also accepts 256 or 512), 2 million syscalls, 8 MiB each for stdin, initial files and combined
 output, 32 MiB MemFs growth, 128 KiB request header and 64 MiB main ELF. Wasm code,
 tables, transient copies, the translator and host filesystem are outside guest memory
 accounting. The V8 old generation limit is 192 MiB per worker. No hard RSS limit.
