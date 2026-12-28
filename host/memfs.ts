@@ -13,7 +13,9 @@ export class MemFs implements FsLike {
   private nodes = new Map<string, Node>();
   private open = new Map<number, { node: Node; append: boolean }>();
   private nextFd = 1000; private nextIno = 2;
-  constructor(files: Record<string, Uint8Array | string> = {}) {
+  private budget = Infinity;
+  constructor(files: Record<string, Uint8Array | string> = {}, budget = Infinity) {
+    this.budget = budget;
     this.nodes.set("/", this.mk(true));
     const enc = new TextEncoder();
     for (const [p, d] of Object.entries(files)) this.writeFile(p, typeof d === "string" ? enc.encode(d) : d);
@@ -43,7 +45,11 @@ export class MemFs implements FsLike {
   private stat(n: Node): StatLike { const sz = n.link !== undefined ? n.link.length : n.dir ? 4096 : n.size; return { mode: n.mode, size: sz, ino: n.ino, nlink: 1, atimeMs: n.atimeMs, mtimeMs: n.mtimeMs, ctimeMs: n.ctimeMs, isDirectory: () => n.dir, isSymbolicLink: () => n.link !== undefined }; }
   private fd(h: number) { const f = this.open.get(h); if (!f) throw err("EBADF", String(h)); return f; }
   private grow(n: Node, end: number) {
-    if (end > n.data.length) { const b = new Uint8Array(Math.max(end, n.data.length * 2, 4096)); b.set(n.data.subarray(0, n.size)); n.data = b; }
+    if (end > n.data.length) {
+      const capacity = Math.max(end, n.data.length * 2, 4096);
+      if (capacity > this.budget) throw err("ENOSPC", "file storage limit");
+      this.budget -= capacity;
+      const b = new Uint8Array(capacity); b.set(n.data.subarray(0, n.size)); n.data = b; }
     if (end > n.size) { n.data.fill(0, n.size, end); n.size = end; }
   }
 

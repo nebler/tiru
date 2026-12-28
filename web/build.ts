@@ -3,6 +3,7 @@
 //   node web/build.ts            everything (translate the four programs, address maps, disassembly, test data, pages)
 //   node web/build.ts --pages    only the pages (strip TypeScript types, copy HTML/CSS): fast, for editing
 //
+// Run rustup target add wasm32-unknown-unknown once for the browser translator.
 // Needs target/release/tiru (cargo build --release), programs/bin/*.guest (programs/fetch.ts) and llvm-objdump /
 // llvm-strip (Homebrew llvm, or LLVM_BIN). unkernel (the emulator in the race panel) is copied from UNKERNEL_DIR
 // (default: jom's node_modules) when present; without it the race shows recorded numbers only.
@@ -189,6 +190,9 @@ fs.mkdirSync(site, { recursive: true });
 buildPages();
 if (!pagesOnly) {
   if (!fs.existsSync(tiru)) { console.error("target/release/tiru missing: cargo build --release"); process.exit(1); }
+  run("cargo", ["rustc", "-j", "4", "-p", "tiru", "--release", "--target", "wasm32-unknown-unknown", "--",
+    "-C", "link-arg=-zstack-size=8388608", "-C", "link-arg=--max-memory=536870912", "-C", "strip=debuginfo"]);
+  fs.copyFileSync(path.join(process.env.CARGO_TARGET_DIR ?? path.join(root, "target"), "wasm32-unknown-unknown/release/tiru.wasm"), path.join(site, "tiru.wasm"));
   for (const p of Object.keys(PROGRAMS)) buildProgram(p);
   buildTests();
   buildSampleDb();

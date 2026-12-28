@@ -1,11 +1,13 @@
 // Web Worker that runs one translated program. The page sends "load" once, then any number of "run" messages:
 // each run is a fresh guest process (new instance of the one compiled module) on an in-memory file system.
 //
+// A "local" message instead translates an ELF, runs it once with limits, then the page discards this worker.
 // stdin is either bytes (a pipe that ends) or interactive: then a blocking read(0) parks this worker with
 // Atomics.wait on a SharedArrayBuffer until the page writes a line into it (needs a cross-origin isolated page).
 import { LinuxHost } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
 
+interface Local { t: "local"; file: File | string; inputs: File[]; run: RunMsg }
 interface Load { t: "load"; base: string }
 export interface RunMsg {
   t: "run"; id: number; argv: string[]; cwd?: string; env?: string[]; tty?: boolean; winsize?: { rows: number; cols: number };
@@ -24,8 +26,25 @@ const b64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const post = (m: unknown, t: Transferable[] = []) => (self as any).postMessage(m, t);
 const sleepCell = globalThis.crossOriginIsolated ? new Int32Array(new SharedArrayBuffer(4)) : null;
 
-self.onmessage = async (ev: MessageEvent<Load | RunMsg>) => {
+self.onmessage = async (ev: MessageEvent<Load | RunMsg | Local>) => {
   const m = ev.data;
+  if (m.t === "local") {
+    try {
+      const { translate } = await import("./translate.ts");
+      const progress = (stage: string, size?: number) => post({ t: "progress", stage, size });
+      const result = await translate(m.file, progress);
+      elf = result.elf; meta = result.meta;
+      const { wasm, ms, peak } = result;
+      progress("Compiling Wasm");
+      mod = await WebAssembly.compile(wasm);
+      post({ t: "translated", wasm, ms, peak, funcs: meta.funcs }, [wasm.buffer]);
+      const files: Record<string, Uint8Array> = {};
+      for (const f of m.inputs) files["/" + f.name] = new Uint8Array(await f.arrayBuffer());
+      progress("Running");
+      runOne({ ...m.run, files }, true);
+    } catch (e) { post({ t: "error", msg: e instanceof Error ? e.message : String(e) }); }
+    return;
+  }
   if (m.t === "load") {
     try {
       const t0 = performance.now();
@@ -40,9 +59,9 @@ self.onmessage = async (ev: MessageEvent<Load | RunMsg>) => {
   runOne(m);
 };
 
-function runOne(m: RunMsg) {
+function runOne(m: RunMsg, local = false) {
   let fs = m.fsId ? fss.get(m.fsId) : undefined;
-  if (!fs) { fs = new MemFs(); if (m.fsId) fss.set(m.fsId, fs); }
+  if (!fs) { fs = new MemFs({}, local ? 32 << 20 : Infinity); if (m.fsId) fss.set(m.fsId, fs); }
   for (const [p, d] of Object.entries(m.files ?? {})) fs.writeFile(p, typeof d === "string" ? b64(d) : d);
   // output: coalesced, posted at most every 40 ms while the guest runs (it never yields)
   let out: { fd: number; b: Uint8Array }[] = []; let last = performance.now();
@@ -72,18 +91,25 @@ function runOne(m: RunMsg) {
       const r = pending.subarray(0, max); pending = pending.subarray(r.length); return r;
     } };
   }
+  const missing = new Set<number>();
   const host = new LinuxHost({
+    limits: local ? { memory: 512 << 20, calls: 100000, output: 65536,
+      unsupported(n) { if (missing.size < 8) missing.add(n); } } : undefined,
     elf, meta, argv: m.argv, env: m.env, fs, cwd: m.cwd ?? "/", tty: m.tty, winsize: m.winsize, stdin,
     stdout: emit(1), stderr: emit(2),
     sleep: sleepCell ? (ms) => { Atomics.wait(sleepCell, 0, 0, ms); } : undefined,
   });
   const t0 = performance.now();
   let code: number;
-  try { host.boot(new WebAssembly.Instance(mod, host.imports())); code = host.run(); }
+  try {
+    if (meta.pic) host.bootDynamic({ mod, meta });
+    else host.boot(new WebAssembly.Instance(mod, host.imports()));
+    code = host.run();
+  }
   catch (e) { emit(2)(new TextEncoder().encode(`[host] ${e}\n`)); code = 70; }
   const ms = performance.now() - t0;
   flush();
   const files: Record<string, Uint8Array> = {};
   for (const p of m.readBack ?? []) { try { files[p] = fs.readFile(p).slice(); } catch { /* missing */ } }
-  post({ t: "exit", id: m.id, code, ms, files });
+  post({ t: "exit", id: m.id, code, ms, files, missing: [...missing] });
 }

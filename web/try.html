@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run an arm64 Linux program · tiru</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="try.css">
+<script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch {}</script>
+</head>
+<body>
+<header class="top"><div class="wrap bar">
+  <a class="brand" href="./">tiru</a>
+  <nav><a href="./">Showcase</a><a href="try.html" aria-current="page">Try your own</a></nav>
+  <button id="theme" class="ghost" aria-label="Toggle dark mode">◐</button>
+</div></header>
+<main class="wrap">
+  <p class="eyebrow">arm64 Linux → WebAssembly</p>
+  <h1>Run a Linux program in this tab</h1>
+  <p class="intro">Tiru translates and runs static arm64 command-line programs. Your files stay in this browser.</p>
+  <div class="source">
+    <button id="drop">
+      <svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M16 3v18m-7-7 7 7 7-7M4 20v7h24v-7"/></svg>
+      <span><strong>Drop an ELF here or <u>choose a file</u></strong><small>Static arm64 Linux executable · up to 16 MiB</small></span>
+    </button>
+    <input id="binary" type="file" hidden>
+    <div><h3>Or run an example</h3>
+      <div class="row"><button data-sample="lua">Lua</button><button data-sample="jq">jq</button><button data-sample="sqlite3">SQLite</button></div>
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="controls">
+      <label for="args">Arguments</label>
+      <input id="args" maxlength="8192" placeholder="e.g. -e 'print(42)'" autocomplete="off" spellcheck="false">
+      <label for="stdin">Standard input <span>stdin</span></label>
+      <textarea id="stdin" rows="4" maxlength="1048576" placeholder="Text to send before end of file" spellcheck="false"></textarea>
+      <label for="inputs">Input files <span>optional · available by name in /</span></label>
+      <input type="file" multiple id="inputs"><button id="clear" hidden>Clear files</button>
+      <div class="row actions"><button class="primary" id="run" disabled>Translate &amp; run</button><button id="stop" disabled>Stop</button></div>
+    </div>
+    <div class="result">
+      <div class="row heading"><strong id="name">Terminal</strong><span id="status" role="status">Ready</span></div>
+      <div class="term" tabindex="0" aria-label="Terminal output"></div>
+      <div id="notice" role="alert"></div>
+      <dl>
+        <div><dt>File size</dt><dd id="size">—</dd></div>
+        <div><dt>Functions</dt><dd id="funcs">—</dd></div>
+        <div><dt>Translation</dt><dd id="time">—</dd></div>
+        <div><dt>Wasm size</dt><dd id="wasm">—</dd></div>
+        <div><dt>Run time</dt><dd id="runtime">—</dd></div>
+      </dl>
+      <a id="download" hidden>Download .wasm</a>
+    </div>
+  </div>
+  <p class="small muted">Each run starts with a fresh in-memory file system. No network or subprocesses. Some arm64 instructions and Linux system calls are unsupported. <a href="./#limits">See limits</a></p>
+</main>
+<script type="module" src="try.ts"></script>
+</body></html>

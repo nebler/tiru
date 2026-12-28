@@ -15,12 +15,7 @@ const metas = new Map<string, Promise<any>>();
 const meta = (p: string) => { if (!metas.has(p)) metas.set(p, fetch(`data/${p}/meta.json`).then((r) => r.json())); return metas.get(p)!; };
 const ms = (x: number) => (x >= 1000 ? `${(x / 1000).toFixed(2)} s` : `${x.toFixed(0)} ms`);
 
-// ---------------------------------------------------------------- theme
-$("#theme").addEventListener("click", () => {
-  const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
-  document.documentElement.dataset.theme = dark ? "light" : "dark";
-  try { localStorage.setItem("theme", document.documentElement.dataset.theme); } catch { /* private mode */ }
-});
+import "./theme.ts";
 
 // ---------------------------------------------------------------- stdin mode
 $("#mode").textContent = stdinMode === "worker" ? "Worker + Atomics.wait" : "JSPI on the main thread";
