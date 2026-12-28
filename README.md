@@ -63,6 +63,8 @@ offset map), `--no-names`, `--count-calls`, `--fntrace`; ablations `--trust-abi`
 Node strips the host's TypeScript on every start, about 0.15 s CPU; `export NODE_COMPILE_CACHE=~/.cache/node`
 (any directory) caches that, and a whole `jq -n 1` then takes about 0.12 s CPU instead of 0.26 s.
 
+For repeated batch jobs see [the worker pool, Unix service and Rust client](docs/repeat-runs.md).
+
 ### The showcase site
 
 ```sh
