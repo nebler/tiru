@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tiru", "crates/tiru-fuzz"]
+members = ["crates/tiru", "crates/tiru-fuzz", "crates/tiru-run"]
 exclude = ["tests/neon"]
 
 [profile.release]

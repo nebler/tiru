@@ -9,3 +9,7 @@ version = "0.0.1"
 [[package]]
 name = "tiru-fuzz"
 version = "0.0.1"
+
+[[package]]
+name = "tiru-run"
+version = "0.0.1"
