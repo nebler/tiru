@@ -868,6 +868,12 @@ fn restrict(f: &Func, root: usize, loop_entry: bool) -> Func {
 /// `f` with every edge into block `h` turned into a tail call of the loop function, minus the blocks only the
 /// loop reaches; None if a jump table or a dispatch switch targets `h` directly
 fn cut_loop(f: &Func, h: usize) -> Option<Func> {
+    // Without tail calls even a loop at function entry needs a caller to drive it.
+    // Keep that caller at the guest index for direct calls and the indirect table.
+    if h == 0 {
+        let jump = Block { start: 0, end: 0, term: Term::Jump(Edge::Tail(LOOP_FN)), has_term_insn: false, succs: Vec::new() };
+        return Some(Func { entry: f.entry, blocks: vec![jump] })
+    }
     let mut g = f.clone();
     let to = |e: &mut Edge| if *e == Edge::Blk(h) { *e = Edge::Tail(LOOP_FN) };
     for b in g.blocks.iter_mut() {
@@ -1336,6 +1342,15 @@ impl<'a> FnCtx<'a> {
         let fi = if t == LOOP_FN { self.loop_fn } else { self.fidx.get(&t).copied() };
         match fi.as_ref() {
             Some(&fi) if self.opts.tailcalls => { self.em.op(0x12); self.em.u(fi as u64) }
+            Some(&fi) if t == LOOP_FN => {
+                // A loop body sets this private flag only immediately before returning to us.
+                // Nested drivers consume their own requests and always leave it clear.
+                let again = g_again(self.opts); let e = &mut self.em;
+                e.op(0x03); e.op(0x40); // loop
+                e.i32c(0); e.gset(again); e.call(fi);
+                e.gget(again); e.op(0x0D); e.u(0); // br_if 0
+                e.op(0x0B); e.op(0x0F)
+            }
             Some(&fi) => { self.em.call(fi); self.em.op(0x0F) }
             None => { self.em.sset_pre(G_PC); self.em.addr64(t as i64); self.em.sset_post(G_PC); self.em.op(0x0F) }
         }
@@ -1354,7 +1369,7 @@ impl<'a> FnCtx<'a> {
     }
     fn is_reentry(&self, x: usize, t: usize) -> bool { self.reenter == Some(t) && !self.dispatch && self.rpo[t] <= self.rpo[x] }
     // back-edge to the re-entry loop header: every REENTRY_PERIOD times, store the dirty registers (and the dispatch
-    // target), and tail-call this function again (V8 runs the newest code it has for it); otherwise branch back
+    // target), and re-enter this function (V8 runs the newest code it has for it); otherwise branch back
     fn reentry_edge(&mut self, x: usize, stats: &mut Stats) {
         let h = self.reenter.unwrap();
         let fl = self.reentry_flush[x];
@@ -1362,7 +1377,9 @@ impl<'a> FnCtx<'a> {
         let e = &mut self.em; e.lget(fuel); e.i32c(1); e.op(0x6B); e.ltee(fuel); e.op(0x45); e.op(0x04); e.op(0x40);
         self.flush_regs(fl, stats);
         self.save_dispatch(h);
-        self.em.op(0x12); self.em.u(me as u64); self.em.op(0x0B);
+        if self.opts.tailcalls { self.em.op(0x12); self.em.u(me as u64) }
+        else { self.em.i32c(1); self.em.gset(g_again(self.opts)); self.em.op(0x0F) }
+        self.em.op(0x0B);
         let d = self.depth_of(Lab::Loop(h)).expect("re-entry loop label"); self.em.op(0x0C); self.em.u(d as u64);
     }
     fn lab(&mut self, d: usize) -> u32 { if let Some(&l) = self.labs.get(&d) { return l } let l = self.em.new_local(I32); self.labs.insert(d, l); l }
@@ -1542,6 +1559,7 @@ const TBASE: u64 = 0x0010_0000;
 fn g_calls(o: &Opts) -> u32 { if o.pic { NGLOBAL + 2 } else { NGLOBAL } }
 fn g_jtsave(o: &Opts) -> u32 { g_calls(o) + 1 }
 fn g_jksave(o: &Opts) -> u32 { g_calls(o) + 2 }
+fn g_again(o: &Opts) -> u32 { g_calls(o) + 3 }
 
 struct Opts { pic: bool, summaries: bool, reentry: bool, reentry_period: i32, fntrace: bool, count_calls: bool, no_share_tables: bool, regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
 
@@ -1620,9 +1638,9 @@ fn plan_function(p: &Prog, f0: &Func, fidx: &HashMap<u64, u32>, opts: &Opts, sta
     // can a loop function with entry block 0 (Term::Resume) and header `h` be emitted? (no flags live at the header,
     // reducible, `h` a loop header; none of this depends on the call summaries)
     let viable = |g: &Func, h: usize| { let mut c = FnCtx::new(p, g, fidx, opts); c.reenter = Some(h); c.resume = true; c.dataflow(); c.structure() && c.reenter.is_some() && c.is_loop[h] };
-    if opts.reentry && opts.tailcalls && !opts.dispatch && !opts.eager_flush && !p.setjmp_sites.contains(&f.entry) {
+    if opts.reentry && !opts.dispatch && !opts.eager_flush && !p.setjmp_sites.contains(&f.entry) {
         if let Some(h) = big_loop_header(f, REENTRY_MIN_BLOCKS) {
-            if h == 0 {
+            if h == 0 && opts.tailcalls {
                 // the function is its own loop function
                 let g = restrict(f, 0, true);
                 if viable(&g, 1) { stats.reentry_funcs += 1; return (Unit { f: g, idx, reenter: Some((1, idx)), loop_fn: None, is_loop: false, irr }, None) }
@@ -2015,13 +2033,17 @@ fn main() {
         section(&mut module, 3, &e.c);
         // the module's own globals after the register file (own or imported): guest call counter (--count-calls),
         // then the loop-function save globals (g_jtsave, g_jksave)
-        let own_globals = |e: &mut Em| { for _ in 0..3 { e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); } };
+        let driver = !opts.tailcalls && !loops.is_empty();
+        let own_globals = |e: &mut Em| {
+            for _ in 0..3 { e.op(I64); e.op(1); e.i64c(0); e.op(0x0B); }
+            if driver { e.op(I32); e.op(1); e.i32c(0); e.op(0x0B) }
+        };
         if !opts.pic {
             let mut e = Em::new(); e.u(1); e.op(0x70); e.op(0); e.u(ntab);
             section(&mut module, 4, &e.c);
             let mut e = Em::new(); e.u(1); e.op(1); e.u(4096); e.u(65536);
             section(&mut module, 5, &e.c);
-            let mut e = Em::new(); e.u(NGLOBAL as u64 + 3);
+            let mut e = Em::new(); e.u(NGLOBAL as u64 + 3 + driver as u64);
             for g in 0..NGLOBAL { let t = gtype(g); e.op(t); e.op(1);
                 match t { I32 => e.i32c(0), F64 => { e.op(0x44); e.ops(&0f64.to_le_bytes()) } _ => e.i64c(0) } e.op(0x0B); }
             own_globals(&mut e); section(&mut module, 6, &e.c);
@@ -2034,7 +2056,7 @@ fn main() {
             for (k, f) in funcs.iter().enumerate() { e.op(0); e.i32c(((f.entry - lo) / 4) as i32); e.op(0x0B); e.u(1); e.u(fbase as u64 + k as u64) }
             section(&mut module, 9, &e.c);
         } else {
-            let mut e = Em::new(); e.u(3); own_globals(&mut e); section(&mut module, 6, &e.c);
+            let mut e = Em::new(); e.u(3 + driver as u64); own_globals(&mut e); section(&mut module, 6, &e.c);
             let mut e = Em::new(); e.u(2);
             name(&mut e, "run"); e.op(0); e.u(4); name(&mut e, "calls"); e.op(3); e.u(g_calls(&opts) as u64);
             section(&mut module, 7, &e.c);
