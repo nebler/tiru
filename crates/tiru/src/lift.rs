@@ -607,12 +607,16 @@ fn simd_ldst(e: &mut Em, i: u32) -> Result<(), String> {
     } else {
         let opcode = (i >> 13) & 7; let s = (i >> 12) & 1; let r = (i >> 21) & 1;
         if opcode >= 6 {
-            // LD1R (only one register)
-            if opcode != 6 || !l || r != 0 || s != 0 { return bad() }
-            nbytes = 1 << size;
-            e.lget(ta);
-            match size { 0 => { e.ld(0x2D); e.simd(0x0F) } 1 => { e.ld(0x2F); e.simd(0x10) } 2 => { e.ld(0x28); e.simd(0x11) } _ => { e.ld(0x29); e.simd(0x12) } }
-            e.setvq(q, rt);
+            // LD1R through LD4R: one element per consecutive register.
+            if !l || s != 0 || (!post && rm != 0) { return bad() }
+            let count = 1 + r + 2 * (opcode & 1);
+            nbytes = (count as i64) << size;
+            for k in 0..count {
+                e.lget(ta);
+                if k != 0 { e.i32c((k << size) as i32); e.op(0x6A) }
+                e.ld(lane_ld[size as usize]); e.simd(0x0F + size);
+                e.setvq(q, (rt + k as usize) & 31);
+            }
         } else {
             // single lane LD1/ST1 (selem == 1 only)
             if opcode & 1 != 0 || r != 0 { return bad() }
@@ -946,6 +950,22 @@ fn simd_imm(op: u32, cmode: u32, imm8: u64) -> Option<u64> {
     Some(if op == 1 && cmode >> 1 != 7 { !v } else { v })
 }
 
+// SRI/SLI preserve destination bits outside the shifted source. Wasm
+// reduces shifts modulo lane width, so handle a full-width SRI separately.
+fn shift_insert(e: &mut Em, rd: usize, rn: usize, sz: u32, imm: u32, left: bool, q: bool) {
+    let width = 8 << sz;
+    let shift = if left { imm - width } else { 2 * width - imm };
+    if shift == width { e.v(rd) } else {
+        e.v(rn); e.i32c(shift as i32);
+        e.simd(0x6B + sz * 32 + if left { 0 } else { 2 });
+        e.v(rd);
+        let mask = if left { u64::MAX << shift } else { u64::MAX >> (64 - width + shift) };
+        if sz == 3 { e.i64c(mask as i64) } else { e.i32c(mask as i32) }
+        e.simd(0x0F + sz); e.simd(0x52);
+    }
+    e.setvq(q, rd)
+}
+
 fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     let rd = (i & 31) as usize; let rn = ((i >> 5) & 31) as usize; let rm = ((i >> 16) & 31) as usize;
     let q = (i >> 30) & 1 == 1; let u = (i >> 29) & 1; let size = (i >> 22) & 3;
@@ -1247,6 +1267,10 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
                 while k < 16 { e.op(0); k += 1 }
                 if q { e.simd(0x1D); e.op(0); e.rset(R_VHI + rd) } else { e.simd(0x1D); e.op(0); e.setdbits(rd) }
             }
+            8 | 10 if u == 1 => {
+                if sz == 3 && !q { return bad() }
+                shift_insert(e, rd, rn, sz, imm, opcode == 10, q);
+            }
             10 => { let s = imm - esize; e.v(rn); e.i32c(s as i32); e.simd([0x6B, 0x8B, 0xAB, 0xCB][sz as usize]); e.setvq(q, rd) } // shl
             0 => { let s = 2 * esize - imm; if s >= esize { return bad() } e.v(rn); e.i32c(s as i32); e.simd(if u == 1 { [0x6D, 0x8D, 0xAD, 0xCD][sz as usize] } else { [0x6C, 0x8C, 0xAC, 0xCC][sz as usize] }); e.setvq(q, rd) } // sshr/ushr
             20 => { // sshll/ushll (sxtl/uxtl)
@@ -1303,6 +1327,7 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     if i & 0xDF80_0400 == 0x5F00_0400 && (i >> 22) & 1 == 1 {
         let imm = (i >> 16) & 127; let opcode = (i >> 11) & 31;
         match (u, opcode) {
+            (1, 8 | 10) => { shift_insert(e, rd, rn, 3, imm, opcode == 10, false); return Ok(()) }
             (0, 10) => { e.dbits(rn); e.i64c((imm - 64) as i64); e.op(0x86) }
             (_, 0) => { let s = 128 - imm; if s >= 64 { if u == 1 { e.i64c(0) } else { e.dbits(rn); e.i64c(63); e.op(0x87) } } else { e.dbits(rn); e.i64c(s as i64); e.op(if u == 1 { 0x88 } else { 0x87 }) } }
             _ => return bad(),
@@ -1323,6 +1348,17 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     if i & 0xDF20_0400 == 0x5E20_0400 && size == 3 {
         let opcode = (i >> 11) & 31;
         match (u, opcode) {
+            (_, 6 | 7 | 17) => {
+                // Scalar comparisons produce a full 64-bit mask and clear the upper half.
+                e.i64c(0); e.dbits(rn); e.dbits(rm);
+                match opcode {
+                    6 => e.op(0x55 + u as u8), // cmgt, cmhi
+                    7 => e.op(0x59 + u as u8), // cmge, cmhs
+                    _ if u == 1 => e.op(0x51), // cmeq
+                    _ => { e.op(0x83); e.i64c(0); e.op(0x52) } // cmtst
+                }
+                e.op(0xAD); e.op(0x7D); e.setdbits(rd); return Ok(())
+            }
             (0, 16) => { e.dbits(rn); e.dbits(rm); e.op(0x7C); e.setdbits(rd); return Ok(()) }
             (1, 16) => { e.dbits(rn); e.dbits(rm); e.op(0x7D); e.setdbits(rd); return Ok(()) }
             _ => return bad(),
