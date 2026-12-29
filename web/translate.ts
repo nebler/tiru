@@ -41,7 +41,7 @@ function validate(bytes: Uint8Array) {
   if (!entry || !executable || entry % 4) throw new Error("Missing or invalid entry point. Choose an executable, not a shared library.");
 }
 
-export async function translate(file: File | string, progress: (stage: string, size?: number) => void) {
+export async function translate(file: File | string, progress: (stage: string, size?: number) => void, cooperative = false) {
   const blob = typeof file === "string" ? await fetch(`data/${file}/prog.elf`).then(r => {
     if (!r.ok) throw new Error("Couldn’t load the example. Try again.");
     return r.blob();
@@ -59,13 +59,13 @@ export async function translate(file: File | string, progress: (stage: string, s
       meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, j, len)));
     },
   } });
-  const e = instance.exports as unknown as { memory: WebAssembly.Memory; input(len: number): number; compile(): void };
+  const e = instance.exports as unknown as { memory: WebAssembly.Memory; input(len: number): number; compile(cooperative: number): void };
   progress("Translating arm64 to Wasm");
   const start = performance.now();
   try {
     const p = e.input(elf.length);
     new Uint8Array(e.memory.buffer, p, elf.length).set(elf);
-    e.compile();
+    e.compile(+cooperative);
   } catch {
     throw new Error("Translation stopped. The ELF may be malformed or exceed the translator’s 512 MiB memory limit.");
   }

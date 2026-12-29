@@ -102,6 +102,14 @@ export function loadProgram(wasmPath: string, metaPath: string, elfPath: string)
 
 /** run one guest process to exit in this Node process; stdout/stderr are collected unless callbacks are given */
 export function runNode(p: Program, o: NodeRunOptions): { code: number; stdout: Buffer; stderr: Buffer; host: LinuxHost } {
+  const { host, out, err } = prepareNode(p, o);
+  if (p.meta.pic) host.bootDynamic(p);
+  else host.boot(new WebAssembly.Instance(p.mod, host.imports()));
+  const code = host.run();
+  return { code, stdout: Buffer.concat(out), stderr: Buffer.concat(err), host };
+}
+
+function prepareNode(p: Program, o: NodeRunOptions) {
   const out: Uint8Array[] = [], err: Uint8Array[] = [];
   const host = new LinuxHost({
     elf: p.elf, meta: p.meta, argv: o.argv, env: o.env, fs: nodeFs, cwd: path.resolve(o.cwd ?? "."),
@@ -109,13 +117,10 @@ export function runNode(p: Program, o: NodeRunOptions): { code: number; stdout: 
     stdin: o.stdin ?? { bytes: new Uint8Array(0) }, tty: o.tty,
     cpuNs: o.wallCpu ? undefined : cpuNs, cpuMonotonic: o.cpuMonotonic, sleep, mounts: p.mounts, loadModule: p.loadModule, ...o.extra,
   });
-  if (p.meta.pic) host.bootDynamic(p);
-  else host.boot(new WebAssembly.Instance(p.mod, host.imports()));
-  const code = host.run();
-  return { code, stdout: Buffer.concat(out), stderr: Buffer.concat(err), host };
+  return { host, out, err };
 }
 
-function main() {
+async function main() {
   const argv = process.argv.slice(2);
   const rootMode = argv[0] === "--root";
   const [wasmPath, metaPath, elfPath, ...gargs0] = rootMode ? ["", "", argv[2], ...argv.slice(3)] : argv;
@@ -139,7 +144,7 @@ function main() {
   for (let k = 0; k < reps; k++) {
     for (const p of (env.TIRU_RM ?? "").split(",").filter(Boolean)) fs.rmSync(p, { force: true });
     const t2 = performance.now(); const c2 = process.cpuUsage();
-    const r = runNode(prog, {
+    const options: NodeRunOptions = {
       argv: [env.TIRU_ARGV0 ?? elfPath, ...gargs],
       env: ["PATH=/bin", "HOME=/", "TZ=UTC", "LC_ALL=C", ...(env.TIRU_ENV ? env.TIRU_ENV.split(",") : [])],
       stdin: env.TIRU_STDIN ? { path: path.resolve(env.TIRU_STDIN) } : stdinReader,
@@ -148,7 +153,9 @@ function main() {
         trace: !!env.TIRU_TRACE, strace: env.TIRU_STRACE ? (l) => stderr(Buffer.from(l + "\n")) : undefined, fntrace: Number(env.TIRU_FNTRACE ?? 0), regsOnTrap: !!env.TIRU_REGS,
         onCoverage: (a) => covHits.set(a, (covHits.get(a) ?? 0) + 1),
       },
-    });
+    };
+    const host = prog.meta.cooperative && !prog.meta.pic ? prepareNode(prog, options).host : undefined;
+    const r = host ? { host, code: await host.runCooperative(prog.mod) } : runNode(prog, options);
     code = r.code;
     flush();
     if (env.TIRU_TIME) {

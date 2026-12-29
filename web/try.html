@@ -36,6 +36,7 @@
       <textarea id="stdin" rows="4" maxlength="1048576" placeholder="Text to send before end of file" spellcheck="false"></textarea>
       <label for="inputs">Input files <span>optional · available by name in /</span></label>
       <input type="file" multiple id="inputs"><button id="clear" hidden>Clear files</button>
+      <label id="thread-option" hidden><input type="checkbox" id="threads"> Cooperative threads <span>for programs with worker pools</span></label>
       <div class="row actions"><button class="primary" id="run" disabled>Translate &amp; run</button><button id="stop" disabled>Stop</button></div>
     </div>
     <div class="result">

@@ -7,7 +7,7 @@
 import { LinuxHost } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
 
-interface Local { t: "local"; file: File | string; inputs: File[]; run: RunMsg }
+interface Local { t: "local"; cooperative: boolean; file: File | string; inputs: File[]; run: RunMsg }
 interface Load { t: "load"; base: string }
 export interface RunMsg {
   t: "run"; id: number; argv: string[]; cwd?: string; env?: string[]; tty?: boolean; winsize?: { rows: number; cols: number };
@@ -32,7 +32,7 @@ self.onmessage = async (ev: MessageEvent<Load | RunMsg | Local>) => {
     try {
       const { translate } = await import("./translate.ts");
       const progress = (stage: string, size?: number) => post({ t: "progress", stage, size });
-      const result = await translate(m.file, progress);
+      const result = await translate(m.file, progress, m.cooperative);
       elf = result.elf; meta = result.meta;
       const { wasm, ms, peak } = result;
       progress("Compiling Wasm");
@@ -41,7 +41,7 @@ self.onmessage = async (ev: MessageEvent<Load | RunMsg | Local>) => {
       const files: Record<string, Uint8Array> = {};
       for (const f of m.inputs) files["/" + f.name] = new Uint8Array(await f.arrayBuffer());
       progress("Running");
-      runOne({ ...m.run, files }, true);
+      await runOne({ ...m.run, files }, true);
     } catch (e) {
       // translate() uses plain Error for its user-facing validation messages.
       post({ t: "error", msg: String(e), notice: e instanceof Error && e.constructor === Error ? e.message : undefined });
@@ -59,10 +59,10 @@ self.onmessage = async (ev: MessageEvent<Load | RunMsg | Local>) => {
     } catch (err) { post({ t: "error", msg: String(err) }); }
     return;
   }
-  runOne(m);
+  await runOne(m);
 };
 
-function runOne(m: RunMsg, local = false) {
+async function runOne(m: RunMsg, local = false) {
   let fs = m.fsId ? fss.get(m.fsId) : undefined;
   if (!fs) { fs = new MemFs({}, local ? 32 << 20 : Infinity); if (m.fsId) fss.set(m.fsId, fs); }
   for (const [p, d] of Object.entries(m.files ?? {})) fs.writeFile(p, typeof d === "string" ? b64(d) : d);
@@ -105,9 +105,13 @@ function runOne(m: RunMsg, local = false) {
   const t0 = performance.now();
   let code: number, failure: string | undefined;
   try {
-    if (meta.pic) host.bootDynamic({ mod, meta });
-    else host.boot(new WebAssembly.Instance(mod, host.imports()));
-    code = host.run(); failure = host.failure;
+    if (local && meta.cooperative && !meta.pic) code = await host.runCooperative(mod);
+    else {
+      if (meta.pic) host.bootDynamic({ mod, meta });
+      else host.boot(new WebAssembly.Instance(mod, host.imports()));
+      code = host.run();
+    }
+    failure = host.failure;
   }
   catch (e) { failure = String(e); emit(2)(new TextEncoder().encode(`[host] ${e}\n`)); code = 70; }
   const ms = performance.now() - t0;
