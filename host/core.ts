@@ -102,10 +102,10 @@ class Fatal extends Error {}
 /** a thread created by clone, not yet run: its register file and CLONE_CHILD_CLEARTID address */
 interface Thread { tid: number; regs: (number | bigint)[]; ctid: number }
 
-const E = { PERM: -1, NOENT: -2, BADF: -9, NOMEM: -12, ACCES: -13, EXIST: -17, NOTDIR: -20, ISDIR: -21, INVAL: -22, NOTTY: -25, SPIPE: -29, RANGE: -34, NOSYS: -38, NOTEMPTY: -39, LOOP: -40 };
+const E = { FAULT: -14, PERM: -1, NOENT: -2, BADF: -9, NOMEM: -12, ACCES: -13, EXIST: -17, NOTDIR: -20, ISDIR: -21, INVAL: -22, NOTTY: -25, SPIPE: -29, RANGE: -34, NOSYS: -38, NOTEMPTY: -39, LOOP: -40 };
 const ERRNO: Record<string, number> = { EPERM: E.PERM, ENOENT: E.NOENT, EBADF: E.BADF, EACCES: E.ACCES, EEXIST: E.EXIST, ENOTDIR: E.NOTDIR, EISDIR: E.ISDIR, EINVAL: E.INVAL, ENOTEMPTY: E.NOTEMPTY, ELOOP: E.LOOP };
 const errno = (e: unknown, dflt = E.INVAL) => { const c = (e as { code?: string })?.code; return c && ERRNO[c] !== undefined ? ERRNO[c] : dflt; };
-const BRK_LIMIT = 0x0d000000, STACK_TOP = 0x0f000000, MMAP_BASE = 0x10000000, MMAP_LIMIT = 0xf0000000;
+const BRK_LIMIT = 0x0d000000, STACK_TOP = 0x0f000000, STACK_SIZE = 8 << 20, MMAP_BASE = 0x10000000, MMAP_LIMIT = 0xf0000000;
 // PIC guests: ELF files are placed in a code arena (one indirect-call table slot per 4 bytes from CODE_BASE, which
 // must equal tiru's TBASE); the heap (brk) starts above it
 const CODE_BASE = 0x00100000, CODE_LIMIT = 0x04000000, DYN_BRK = 0x04000000;
@@ -691,9 +691,11 @@ export class LinuxHost {
         case 174: case 175: case 176: case 177: return 0n; // getuid, geteuid, getgid, getegid
         case 214: { if (x0 >= this.brk0 && x0 <= BRK_LIMIT) { if (x0 > this.brkCur) u8.fill(0, this.brkCur, x0); this.brkCur = x0; } return B(this.brkCur); } // brk
         case 215: { if (x0 < MMAP_BASE) return 0n; const len = Math.ceil(x1 / 4096) * 4096; this.markPages(x0, len, false); if (!this.freeMaps.has(len)) this.freeMaps.set(len, []); this.freeMaps.get(len)!.push(x0); return 0n; } // munmap
-        case 216: return B(E.NOMEM); // mremap: libc falls back to mmap + copy
+        // mremap: libc falls back to mmap + copy. musl's pthread_getattr_np walks down the main stack
+        // until the error is no longer ENOMEM, so pages below the stack have to report EFAULT.
+        case 216: return B(x0 >= BRK_LIMIT && x0 < STACK_TOP - STACK_SIZE ? E.FAULT : E.NOMEM);
         case 222: return B(this.mmap(x0, x1, x3, Number(BigInt.asIntN(32, a4)), Number(a5)));
-        case 261: { if (x0 === 0 && x1 === 3 && x3 !== 0) { dv.setBigUint64(x3, 8n << 20n, true); dv.setBigUint64(x3 + 8, 0xffffffffffffffffn, true); } return 0n; } // prlimit64 (RLIMIT_STACK: 8 MiB)
+        case 261: { if (x0 === 0 && x1 === 3 && x3 !== 0) { dv.setBigUint64(x3, BigInt(STACK_SIZE), true); dv.setBigUint64(x3 + 8, 0xffffffffffffffffn, true); } return 0n; } // prlimit64 (RLIMIT_STACK: 8 MiB)
         case 278: { for (let i = 0; i < x1; i++) u8[x0 + i] = (i * 37 + 11) & 255; return B(x1); } // getrandom: deterministic
         case 293: return B(E.NOSYS); // rseq
         default: this.o.limits?.unsupported(n); return B(E.NOSYS);
