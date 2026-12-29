@@ -127,14 +127,14 @@ round 6 binaries and on binaries rebuilt from source by `programs/fetch.ts` alik
 | `jq-diff` | 69 cases over GitHub event JSON (paths, regex, dates, number formatting, errors, flags): stdout, stderr, exit code | the same ELF on native arm64 Linux (Docker), recorded in round 6 |
 | `quickjs-bellard`, `quickjs-ng` | t1.js plus the engines' own test files (8 + 23 cases) | the same ELFs on native arm64 Linux (Docker), `tests/record-native.ts` |
 | `browser-host` | Lua and the sqlite file database through `host/memfs.ts` (the browser path) | as above |
-| `neon` | 154 NEON instructions × 6 inputs in inline asm, one line per result | the program run natively on the Mac; the first 510 lines are round 6's recording |
+| `neon` | 1,033 instruction cases × 6 inputs in inline asm, one line per result | the program run natively on the Mac; the first 510 lines are round 6's recording |
 | `fuzz` | 256 fixed-seed random instruction-sequence cases and 6 regressions, 51 compiled random C programs (6 seeds at -O0..-O3, the programs of the bugs the fuzzers found); needs zig | the same ELFs on native arm64 Linux (Docker), `node tests/record-native.ts fuzz` |
 | `startup` | budgets from the translator's statistics (largest `br_table`, largest function, loop functions present, jq code size) and a whole `jq -n 1` process under 1.2 s CPU | regression guard for startup time |
 | `alpine` | stock Alpine programs, dynamically linked: a PIE/.so/dlopen/TLS demo, non-PIE, static PIE, C++ exceptions across a .so, Lua, CPython, the sqlite tests | the same files natively in arm64 Alpine (Docker), `tests/record-native.ts alpine` |
 | `alpine-jq` | Alpine's jq 1.8.2 (libjq, oniguruma): the 838 upstream tests and the 69 jq-diff cases | as above |
 
-All **3126 / 3126** checks pass (lua 1, sqlite 10, jq-upstream 838, jq-diff 69, browser-host 5, quickjs 8 + 23,
-neon 924, fuzz 313, startup 17, alpine 11, alpine-jq 907). The `alpine` groups need `node programs/alpine.ts` first
+All **8400 / 8400** checks pass (lua 1, sqlite 10, jq-upstream 838, jq-diff 69, browser-host 5, quickjs 8 + 23,
+neon 6198, fuzz 313, startup 17, alpine 11, alpine-jq 907). The `alpine` groups need `node programs/alpine.ts` first
 (Docker); the `fuzz` group needs zig. A failure prints where the output first differs.
 
 ### Fuzzers
@@ -176,9 +176,10 @@ function at the same interval without growing the Wasm stack.
   No `fork`, `exec`, signal delivery or `popen`. `ldaxr/stlxr` are plain loads/stores. Self-signals with a fatal default end the process with 128+signal.
 - **Host semantics are minimal.** One process, `mmap` of files copies the bytes (no shared mappings), record locks
   are always granted, `ppoll` only checks pipes, `getrandom` is deterministic, no sockets, no `/proc`.
-- **NEON coverage is what real programs needed** (glibc and musl string routines, clang autovectorisation in
-  sqlite and QuickJS). SVE, MTE, MOPS and `dc zva` are unsupported; glibc only selects them through HWCAP bits the
-  host does not advertise. Vector registers are two i64 halves, converted to `v128` per operation.
+- **Advanced SIMD** includes widening and narrowing, saturated and rounded integer arithmetic, indexed
+  multiplies, byte permutations, lane and structure memory operations, FP comparisons and conversions.
+  Gaps include half-precision conversion, round-to-odd, extended FP multiply and FP reciprocal estimates
+  and steps. Saturation does not update FPSR.QC. SVE, MTE, MOPS and `dc zva` are unavailable.
 - **FP:** scalar ops match ARM on arm64 hosts; fused multiply-add uses relaxed SIMD and NaN payloads follow the host
   CPU, so x86-64 hosts may differ. Rounding modes and FP exception flags are not modelled.
 - **Speed vs building from source:** about 2–3.5× slower than the same program compiled from source to Wasm on

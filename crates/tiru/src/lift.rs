@@ -437,6 +437,13 @@ pub fn lift(e: &mut Em, pc: u64, i: u32) -> Result<Ctl, String> {
                 }
                 e.setx(rd); return Ok(Ctl::Next);
             }
+            if i & 0xFFFF_FFE0 == 0xD51B_4200 { // MSR NZCV, Xt
+                e.fsrc = FSrc::None;
+                for (j, f) in [R_N, R_Z, R_C, R_V].into_iter().enumerate() {
+                    e.w(rd); e.i32c(31 - j as i32); e.op(0x76); e.i32c(1); e.op(0x71); e.setflag(f);
+                }
+                return Ok(Ctl::Next);
+            }
             if i & 0xFFF0_0000 == 0xD510_0000 {
                 e.x(rd);
                 match (i >> 5) & 0x7FFF { 0x5E82 => e.gset(G_TPIDR), 0x5A20 => e.gset(G_FPCR), 0x5A21 => e.gset(G_FPSR), _ => return bad() }
@@ -465,6 +472,16 @@ fn loadstore(e: &mut Em, pc: u64, i: u32) -> Result<(), String> {
         if o1 == 0 {
             if l == 1 { e.lget(ta); e.load_x(size, false, true); e.setx(rt) }
             else { e.lget(ta); e.x(rt); e.store_x(size); if o2 == 0 { e.i64c(0); e.setx(rs) } }
+        } else if o2 == 0 && size >= 2 {
+            // LDXP/STXP and acquire/release forms use the same single-thread
+            // model as LDXR/STXR. Capture the address before writing either Rt.
+            for (k, reg) in [rt, ((i >> 10) & 31) as usize].into_iter().enumerate() {
+                e.lget(ta);
+                if k != 0 { e.i32c(1 << size); e.op(0x6A) }
+                if l == 1 { e.load_x(size, false, true); e.setx(reg) }
+                else { e.x(reg); e.store_x(size) }
+            }
+            if l == 0 { e.i64c(0); e.setx(rs) }
         } else if o2 == 1 && (i >> 10) & 31 == 31 {
             // CAS family
             let told = e.tmp(I64);
@@ -514,7 +531,7 @@ fn loadstore(e: &mut Em, pc: u64, i: u32) -> Result<(), String> {
             e.xs(rn); if off != 0 { e.i64c(off); e.op(0x7C) }
         } else if (i >> 21) & 1 == 0 {
             off = sext((i >> 12) & 0x1FF, 9);
-            match (i >> 10) & 3 { 0 => {} 1 => wb = 1, 3 => wb = 3, _ => return bad() }
+            match (i >> 10) & 3 { 0 => {} 2 if !v => {} /* LDTR/STTR */ 1 => wb = 1, 3 => wb = 3, _ => return bad() }
             e.xs(rn); if wb != 1 && off != 0 { e.i64c(off); e.op(0x7C) }
         } else if (i >> 10) & 3 == 2 {
             let option = (i >> 13) & 7; let s = (i >> 12) & 1; let rm = ((i >> 16) & 31) as usize;
@@ -618,17 +635,23 @@ fn simd_ldst(e: &mut Em, i: u32) -> Result<(), String> {
                 e.setvq(q, (rt + k as usize) & 31);
             }
         } else {
-            // single lane LD1/ST1 (selem == 1 only)
-            if opcode & 1 != 0 || r != 0 { return bad() }
+            // Single lane, one to four consecutive registers.
+            let count = 1 + r + 2 * (opcode & 1);
             let qi = q as u32;
             let (scale, idx) = match opcode >> 1 {
                 0 => (0u32, (qi << 3) | (s << 2) | size),
                 1 => { if size & 1 != 0 { return bad() } (1, (qi << 2) | (s << 1) | (size >> 1)) }
                 _ => { if size == 0 { (2, (qi << 1) | s) } else if size == 1 && s == 0 { (3, qi) } else { return bad() } }
             };
-            nbytes = 1 << scale;
-            if l { e.v(rt); e.lget(ta); e.ld(lane_ld[scale as usize]); e.simd(lane_rep[scale as usize]); e.op(idx as u8); e.setv(rt) }
-            else { e.lget(ta); e.v(rt); e.simd(lane_ext[scale as usize]); e.op(idx as u8); e.ld(lane_st[scale as usize]) }
+            nbytes = (count as i64) << scale;
+            for k in 0..count {
+                let reg = (rt + k as usize) & 31;
+                if l { e.v(reg) }
+                e.lget(ta);
+                if k != 0 { e.i32c((k << scale) as i32); e.op(0x6A) }
+                if l { e.ld(lane_ld[scale as usize]); e.simd(lane_rep[scale as usize]); e.op(idx as u8); e.setv(reg) }
+                else { e.v(reg); e.simd(lane_ext[scale as usize]); e.op(idx as u8); e.ld(lane_st[scale as usize]) }
+            }
         }
     }
     if post { e.xs(rn); if rm == 31 { e.i64c(nbytes) } else { e.x(rm) } e.op(0x7C); e.setxs(rn) }
@@ -966,10 +989,14 @@ fn shift_insert(e: &mut Em, rd: usize, rn: usize, sz: u32, imm: u32, left: bool,
     e.setvq(q, rd)
 }
 
+#[path = "lanes.rs"]
+mod lanes;
+
 fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     let rd = (i & 31) as usize; let rn = ((i >> 5) & 31) as usize; let rm = ((i >> 16) & 31) as usize;
     let q = (i >> 30) & 1 == 1; let u = (i >> 29) & 1; let size = (i >> 22) & 3;
     let bad = || Err(format!("unsupported simd {:08x}", i));
+    if lanes::emit(e, i) { return Ok(()) }
     // modified immediate: 0 Q op 0111100000 a b c cmode 0 1 d e f g h Rd
     if i & 0x9FF8_0C00 == 0x0F00_0400 {
         let cmode = (i >> 12) & 0xF; let imm8 = ((((i >> 16) & 7) << 5) | ((i >> 5) & 31)) as u64;
@@ -1023,11 +1050,14 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     }
     // TBL with 2-4 consecutive table registers (len = bits 14:13): OR of swizzles of each table with the indices
     // moved down by 16 per table (an index below a table's range wraps to >= 240 and selects 0)
-    if i & 0xBFE0_9C00 == 0x0E00_0000 {
+    if i & 0xBFE0_8C00 == 0x0E00_0000 {
         let len = ((i >> 13) & 3) as usize;
         for k in 0..=len {
             e.v((rn + k) % 32); e.v(rm); if k > 0 { e.i32c(16 * k as i32); e.simd(0x0F); e.simd(0x71) } e.simd(0x0E);
             if k > 0 { e.simd(0x50) }
+        }
+        if i & 0x1000 != 0 { // TBX keeps the old destination for out-of-range indices
+            e.v(rd); e.v(rm); e.i32c(16 * (len as i32 + 1)); e.simd(0x0F); e.simd(0x26); e.simd(0x52);
         }
         e.setvq(q, rd);
         return Ok(());
@@ -1035,8 +1065,10 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     // EXT: 0 Q 101110 00 0 Rm 0 imm4 0 Rn Rd
     if i & 0xBFE0_8400 == 0x2E00_0000 {
         let imm4 = (i >> 11) & 15;
-        if !q { return bad() }
-        e.v(rn); e.v(rm); e.simd(0x0D); for k in 0..16 { e.op((imm4 + k) as u8) } e.setv(rd);
+        if !q && imm4 >= 8 { return bad() }
+        e.v(rn); e.v(rm); e.simd(0x0D);
+        for j in imm4..imm4 + 16 { e.op(if !q && j >= 8 { j + 8 } else { j } as u8) }
+        e.setvq(q, rd);
         return Ok(());
     }
     // round 6: USHL / SSHL (three same, opcode 01000): per-lane shift by the signed low byte of rm's lane
@@ -1309,7 +1341,7 @@ fn simd(e: &mut Em, i: u32) -> Result<(), String> {
     if i & 0xFFE0_FC00 == 0x5E00_0400 {
         let imm5 = (i >> 16) & 31; let sz = imm5.trailing_zeros(); let idx = imm5 >> (sz + 1);
         match sz { 3 => { if idx == 0 { e.dbits(rn) } else { e.rget(R_VHI + rn) } e.setdbits(rd) }
-            2 => { e.v(rn); e.simd(0x1B); e.op(idx as u8); e.op(0xAD); e.setdbits(rd) } _ => return bad() }
+            0..=2 => { e.v(rn); e.simd([0x16, 0x19, 0x1B][sz as usize]); e.op(idx as u8); e.op(0xAD); e.setdbits(rd) } _ => return bad() }
         return Ok(());
     }
     // scalar pairwise: 01 U 11110 size 11000 opcode 10 Rn Rd  (faddp d, v.2d ; addp d, v.2d)
