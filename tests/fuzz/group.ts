@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { serviceRun } from "../service.ts";
 import { loadProgram, runNode } from "../../host/node.ts";
 import { outDir, root, T } from "../cases.ts";
 
@@ -60,7 +61,7 @@ export function runFuzzGroup(notes: string[]): Check[] {
     const t = spawnSync(path.join(root, "target", "release", "tiru"), [p.elf, "-o", `${base}.wasm`]);
     if (t.status !== 0) { checks.push({ name: p.name, err: `tiru failed: ${t.stderr}` }); continue; }
     fs.writeFileSync(`${base}.json`, t.stdout);
-    const r = runNode(loadProgram(`${base}.wasm`, `${base}.json`, p.elf), { argv: [p.elf], stdin: { bytes: new Uint8Array(0) } });
+    const r = process.env.TIRU_TEST_SOCKET ? serviceRun(p.elf, { args: [], cwd: root }) : runNode(loadProgram(`${base}.wasm`, `${base}.json`, p.elf), { argv: [p.elf], stdin: { bytes: new Uint8Array(0) } });
     if (p.kind === "insn") {
       const w = want.insn[p.key];
       if (!w || w.elf !== hash(fs.readFileSync(p.elf))) { checks.push({ name: p.name, err: "generator output changed: re-record with node tests/record-native.ts fuzz" }); continue; }
