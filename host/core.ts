@@ -8,7 +8,7 @@
 // This is the union of the round 6 hosts (sqlite, jq, QuickJS, browser): about 60 system calls.
 
 export interface Meta {
-  entry: number; brk: number; regmem?: boolean;
+  entry: number; brk: number; regmem?: boolean; cooperative?: boolean;
   /** translated in PIC mode (shared object, PIE or dynamically linked executable): imports memory, table, registers */
   pic?: boolean; tbase?: number; text_lo?: number; text_hi?: number; interp?: boolean;
 }
@@ -163,13 +163,18 @@ export class LinuxHost {
   o: HostOptions;
   cwd: string;
   private stdinBuf: Uint8Array = new Uint8Array(0);
-  // Threads are cooperative and run to completion: clone records the new thread; when a thread would block on a
+  // In synchronous mode, threads run to completion: clone records the new thread; when a thread would block on a
   // futex (or yields), a waiting thread runs inside that system call until it exits, with the caller's register
   // file saved and restored around it. No preemption: a thread that waits for a thread below it on the stack
   // (for example for a lock its creator holds) cannot make progress and ends the process with an error.
   private altStack?: { base: bigint; size: bigint; flags: number };
   private pipeBytes = 0;
   private cloexec = new Set<number>();
+  private parked?: {
+    poll: () => Promise<bigint> | undefined;
+    wait: (addr: number, timeout: boolean, mask: number) => Promise<bigint>;
+    wake: (addr: number, count: number, mask: number) => number;
+  };
   private pending: Thread[] = []; private tid = 1; private nextTid = 2;
   constructor(o: HostOptions) {
     this.o = o; this.cwd = o.cwd ?? ".";
@@ -480,7 +485,7 @@ export class LinuxHost {
     return wall();
   }
 
-  /** the `env.sys` import. Returns bigint, or Promise<bigint> only for stdin reads from an asynchronous reader (JSPI). */
+  /** The env.sys import can suspend on async stdin or a cooperative thread switch. */
   sys = (nr: bigint, a0: bigint, a1: bigint, a2: bigint, a3: bigint, a4: bigint, a5: bigint): bigint | Promise<bigint> => {
     const r = this.sys0(nr, a0, a1, a2, a3, a4, a5);
     if (this.o.strace) { const show = (v: bigint | Promise<bigint>) => this.o.strace!(`sys ${nr}(${[a0, a1, a2, a3].map((x) => x.toString(16)).join(", ")}) = ${v}`); if (r instanceof Promise) r.then(show); else show(r); }
@@ -613,6 +618,15 @@ export class LinuxHost {
         case 172: return 1n; // getpid
         case 98: { // futex: a wait that would block runs a pending thread instead
           const op = x1 & 0x7f;
+          if (this.parked) {
+            if (x0 & 3) return B(E.INVAL);
+            const mask = op === 9 || op === 10 ? Number(BigInt.asUintN(32, a5)) : -1;
+            if (!mask) return B(E.INVAL);
+            if (op === 1 || op === 10) return B(this.parked.wake(x0, x2, mask));
+            if (op !== 0 && op !== 9) return B(E.NOSYS);
+            if (dv.getInt32(x0, true) !== Number(BigInt.asIntN(32, a2))) return -11n;
+            return this.parked.wait(x0, !!x3, mask);
+          }
           if ((op === 0 || op === 9) && this.nextTid > 2) {
             if (dv.getInt32(x0, true) !== Number(BigInt.asIntN(32, a2))) return B(-11); // EAGAIN
             // Run the most recently created worker first. An earlier consumer
@@ -623,7 +637,7 @@ export class LinuxHost {
           }
           return 0n;
         }
-        case 124: { const t = this.pending.shift(); if (t) this.runThread(t); return 0n; } // sched_yield
+        case 124: { if (this.parked) return this.parked.poll() ?? 0n; const t = this.pending.shift(); if (t) this.runThread(t); return 0n; } // sched_yield
         case 220: return B(this.clone(x0, x1, x2, x3, Number(BigInt.asUintN(64, a4)))); // clone
         case 99: case 134: case 135: case 226: return 0n; // set_robust_list, rt_sigaction, rt_sigprocmask, mprotect
         case 233: { // madvise
@@ -691,6 +705,7 @@ export class LinuxHost {
   }
 
   trap = (pc: bigint) => {
+    if (pc === -1n) return this.parked?.poll();
     if (pc >> 62n === 1n) { this.o.onCoverage?.(Number(pc & 0xffffffffn)); return; }
     const n = Number(pc); const l = this.loaded.find((l) => n >= l.base && n < l.hi);
     throw new Error(`guest trap at 0x${pc.toString(16)}${l ? ` (${l.path}+0x${(n - l.base).toString(16)})` : ""}`);
@@ -736,6 +751,72 @@ export class LinuxHost {
 
   /** run synchronously to exit; returns the exit code (70 for a trap) */
   run(): number { try { this.ex.run(); return 0; } catch (e) { return this.onThrow(e); } finally { this.closeAll(); } }
+  /** A static guest can use JSPI to park the actual Wasm stack at a futex.
+   * Only one thread runs at a time. A wake makes another continuation ready,
+   * and the switch happens after the current stack has suspended or exited. */
+  async runCooperative(mod: WebAssembly.Module): Promise<number> {
+    const W = WebAssembly as unknown as {
+      Suspending?: new (f: unknown) => unknown;
+      promising: (f: unknown) => () => Promise<void>;
+    };
+    if (!W.Suspending) throw new Error("Cooperative threads require WebAssembly JSPI support.");
+    const imports = this.imports(new W.Suspending(this.sys));
+    imports.env.trap = new W.Suspending(this.trap) as WebAssembly.ImportValue;
+    this.boot(new WebAssembly.Instance(mod, imports));
+    const start = W.promising(this.ex.run);
+    const ready: (() => void)[] = [];
+    const blocked: { addr: number; mask: number; timeout: boolean; resume: (v: bigint) => void }[] = [];
+    let ctid = 0;
+    try {
+      return await new Promise<number>((resolve, reject) => {
+        const wake = (addr: number, count: number, mask: number) => {
+          let n = 0;
+          for (let k = 0; k < blocked.length && n < count;) {
+            const b = blocked[k];
+            if (b.addr !== addr || !(mask & b.mask)) { k++; continue; }
+            blocked.splice(k, 1); ready.push(() => b.resume(0n)); n++;
+          }
+          return n;
+        };
+        const next = () => {
+          try {
+            this.refresh();
+            const t = this.pending.pop();
+            if (t) {
+              this.setRegFile(t.regs); this.tid = t.tid; ctid = t.ctid; this.altStack = undefined;
+              begin(); return;
+            }
+            const resume = ready.shift();
+            if (resume) { resume(); return; }
+            const k = blocked.findIndex(b => b.timeout);
+            if (k >= 0) { blocked.splice(k, 1)[0].resume(-110n); return; }
+            reject(new Fatal("All threads are waiting on futexes. No thread can make progress."));
+          } catch (e) { reject(e); }
+        };
+        const begin = () => {
+          start().then(() => resolve(0), e => {
+            if (!(e instanceof ThreadExit)) { reject(e); return; }
+            this.refresh();
+            if (ctid) { this.dv.setInt32(ctid, 0, true); wake(ctid, 1, -1); }
+            next();
+          }).catch(reject);
+        };
+        const wait = (addr: number, timeout: boolean, mask: number) => new Promise<bigint>(done => {
+          const regs = this.regFile(), tid = this.tid, clear = ctid, alt = this.altStack;
+          const resume = (v: bigint) => {
+            this.setRegFile(regs); this.tid = tid; ctid = clear; this.altStack = alt; done(v);
+          };
+          if (addr === -1) ready.push(() => resume(0n));
+          else blocked.push({ addr, timeout, mask, resume });
+          queueMicrotask(next);
+        });
+        this.parked = { wake, wait, poll: () => this.pending.length || ready.length ? wait(-1, false, -1) : undefined };
+        begin();
+      });
+    } catch (e) { return this.onThrow(e); }
+    finally { this.parked = undefined; this.closeAll(); }
+  }
+
   /** run under JSPI (sys may suspend) */
   async runAsync(): Promise<number> {
     const W = WebAssembly as unknown as { promising: (f: unknown) => () => Promise<void> };

@@ -105,15 +105,20 @@ async function checkLocal() {
   await p.fill("#args", ""); await p.fill("#stdin", "");
   // Optional release binaries, kept outside the repository.
   for (const [name, argv, input, content, expected] of [
+    ["rg", "-in memfs hello.txt", "hello.txt", "Tiru\nMemFs\n", "2:MemFs"],
+    ["jq171", "-nc '[range(5)]|map(.*2)'", "input.json", "[]", "[0,2,4,6,8]"],
+    ["dust", "-Pcs -T1 -w80 /", "hello.txt", "hello world\n", "hello.txt"],
     ["fd", "hello", "hello.txt", "hello world\n", "hello.txt"],
     ["just", "--list", "justfile", "hello:\n    echo hello\n", "    hello"],
   ]) {
     const binary = process.env["TIRU_CHECK_" + name.toUpperCase()];
     if (!binary) continue;
+    if (name === "dust") await p.check("#threads");
     await p.fill("#args", argv);
     await p.setInputFiles("#inputs", [file(input, Buffer.from(content))]);
     await drop(binary);
     const output = await result();
+    if (name === "dust") await p.uncheck("#threads");
     ok("drop " + name, await p.textContent("#status") === "Exit 0" && output.includes(expected)
       && !await p.textContent("#notice"), output.slice(-300));
   }

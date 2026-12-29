@@ -1581,10 +1581,21 @@ impl<'a> FnCtx<'a> {
             }
         }
     }
+    // A worker pool can spin on ordinary shared loads, without a syscall.
+    // In cooperative mode poll the host periodically on a hot back edge.
+    // Wasm locals survive JSPI suspension. No guest register is changed.
+    fn poll(&mut self) {
+        if !self.opts.cooperative { return }
+        let e = &mut self.em;
+        let ticks = e.new_local(I32);
+        e.lget(ticks); e.i32c(1); e.op(0x6A); e.ltee(ticks);
+        e.i32c(4095); e.op(0x71); e.op(0x45); e.op(0x04); e.op(0x40);
+        e.i64c(-1); e.call(F_TRAP); e.op(0x0B);
+    }
     fn do_tree(&mut self, x: usize, stats: &mut Stats) {
         let ys = self.kids[x].clone();
         if self.is_loop[x] {
-            self.em.op(0x03); self.em.op(0x40); self.stack.push(Lab::Loop(x));
+            self.em.op(0x03); self.em.op(0x40); self.stack.push(Lab::Loop(x)); self.poll();
             self.node_within(x, &ys, stats);
             self.stack.pop(); self.em.op(0x0B);
         } else { self.node_within(x, &ys, stats) }
@@ -1600,7 +1611,7 @@ impl<'a> FnCtx<'a> {
     fn emit_dispatch(&mut self, stats: &mut Stats) {
         let n = self.f.blocks.len();
         self.bb = self.em.new_local(I32);
-        self.em.op(0x03); self.em.op(0x40); self.stack.push(Lab::Other);
+        self.em.op(0x03); self.em.op(0x40); self.stack.push(Lab::Other); self.poll();
         for _ in 0..n { self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX)); }
         let bb = self.bb; self.em.lget(bb); self.em.op(0x0E); self.em.u((n - 1) as u64); for k in 0..n { self.em.u(k as u64) }
         for k in 0..n {
@@ -1622,7 +1633,7 @@ fn g_jtsave(o: &Opts) -> u32 { g_calls(o) + 1 }
 fn g_jksave(o: &Opts) -> u32 { g_calls(o) + 2 }
 fn g_again(o: &Opts) -> u32 { g_calls(o) + 5 }
 
-struct Opts { pic: bool, summaries: bool, reentry: bool, reentry_period: i32, fntrace: bool, count_calls: bool, no_share_tables: bool, regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
+struct Opts { cooperative: bool, pic: bool, summaries: bool, reentry: bool, reentry_period: i32, fntrace: bool, count_calls: bool, no_share_tables: bool, regmem: bool, no_irr_fix: bool, lazy: bool, trust: bool, dispatch: bool, fuse: bool, tailcalls: bool, syms: bool, stats_only: bool, eager_flush: bool }
 
 // Computed-goto interpreters (`goto *tbl[op]` at the end of every handler) give one indirect jump per handler, all
 // through the same table: an all-to-all mesh with one entry per handler, which is irreducible. Route every such site
@@ -1904,7 +1915,7 @@ fn helper_umulh(signed: bool) -> Vec<u8> {
 }
 
 fn defaults() -> Opts {
-    Opts { pic: false, summaries: true, reentry: true, reentry_period: REENTRY_PERIOD, fntrace: false, count_calls: false, no_share_tables: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false }
+    Opts { cooperative: false, pic: false, summaries: true, reentry: true, reentry_period: REENTRY_PERIOD, fntrace: false, count_calls: false, no_share_tables: false, regmem: false, no_irr_fix: false, lazy: false, trust: false, dispatch: false, fuse: true, tailcalls: true, syms: false, stats_only: false, eager_flush: false }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1915,12 +1926,12 @@ fn main() {}
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--map map.json] [--no-names] [--no-pic] [--stats-only] [--syms] [--count-calls] [--fntrace]\n       ablations: [--trust-abi] [--lazy-flush] [--eager-flush] [--dispatch] [--no-irr-fix] [--no-share-tables] [--no-fuse] [--no-tailcalls] [--no-summaries] [--no-reentry] [--reentry-period N] [--regmem]\n       prints translation statistics as JSON on stdout (the host needs its entry and brk)"); std::process::exit(2) }
+    if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--map map.json] [--no-names] [--no-pic] [--cooperative] [--stats-only] [--syms] [--count-calls] [--fntrace]\n       ablations: [--trust-abi] [--lazy-flush] [--eager-flush] [--dispatch] [--no-irr-fix] [--no-share-tables] [--no-fuse] [--no-tailcalls] [--no-summaries] [--no-reentry] [--reentry-period N] [--regmem]\n       prints translation statistics as JSON on stdout (the host needs its entry and brk)"); std::process::exit(2) }
     let mut opts = defaults();
     let mut outp: Option<String> = None; let mut mapp: Option<String> = None; let mut names = true; let mut no_pic = false;
     let mut k = 2;
     while k < args.len() {
-        match args[k].as_str() { "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--map" => { mapp = Some(args[k + 1].clone()); k += 1 } "--names" => names = true, "--no-pic" => no_pic = true, "--no-names" => names = false, "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false, "--no-reentry" => opts.reentry = false, "--no-summaries" => opts.summaries = false, "--reentry-period" => { opts.reentry_period = args[k + 1].parse().expect("--reentry-period N"); k += 1 }
+        match args[k].as_str() { "--cooperative" => opts.cooperative = true, "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--map" => { mapp = Some(args[k + 1].clone()); k += 1 } "--names" => names = true, "--no-pic" => no_pic = true, "--no-names" => names = false, "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false, "--no-reentry" => opts.reentry = false, "--no-summaries" => opts.summaries = false, "--reentry-period" => { opts.reentry_period = args[k + 1].parse().expect("--reentry-period N"); k += 1 }
             "--syms" => opts.syms = true, "--fntrace" => opts.fntrace = true, "--stats-only" => opts.stats_only = true, "--eager-flush" => opts.eager_flush = true, "--no-share-tables" => opts.no_share_tables = true, "--count-calls" => opts.count_calls = true, x => { eprintln!("unknown arg {}", x); std::process::exit(2) } }
         k += 1;
     }
@@ -2223,6 +2234,7 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
     macro_rules! println { ($($arg:tt)*) => {{ use std::fmt::Write; writeln!(json, $($arg)*).unwrap() }} }
     println!("{{");
     println!("  \"pic\": {}, \"tbase\": {}, \"interp\": {},", opts.pic, TBASE, p.elf.interp);
+    if opts.cooperative { println!("  \"cooperative\": true,"); }
     println!("  \"regmem\": {}, \"file\": \"{}\", \"etype\": {}, \"text_lo\": {}, \"text_hi\": {}, \"entry\": {}, \"brk\": {}, \"phoff\": {}, \"phnum\": {}, \"phent\": {},", opts.regmem, file, p.elf.etype, lo, hi, p.elf.entry, brk, p.elf.phoff, p.elf.phnum, p.elf.phent);
     println!("  \"text_words\": {}, \"undecodable_words_linear\": {}, \"reachable_insns\": {}, \"reachable_unsupported\": {}, \"reachable_unsupported_distinct\": {},", total_words, stats.bad_insns, reach_insns, reach_bad.values().sum::<u32>(), reach_bad.len());
     println!("  \"funcs\": {}, \"blocks\": {}, \"max_blocks_in_func\": {}, \"discovery_rounds\": {}, \"seeds_code_taken\": {}, \"seeds_data_taken\": {}, \"direct_call_targets\": {},", stats.funcs, stats.blocks, stats.max_blocks, stats.discovery_rounds, n_code_taken, n_data_taken, calls.len());

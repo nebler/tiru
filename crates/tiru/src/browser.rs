@@ -16,7 +16,8 @@ pub fn input(len: usize) -> *mut u8 {
 }
 
 #[no_mangle]
-pub fn compile() {
-    let (wasm, stats) = super::translate(INPUT.take(), super::defaults(), true, false, None, "");
+pub fn compile(cooperative: u32) {
+    let opts = super::Opts { cooperative: cooperative != 0, ..super::defaults() };
+    let (wasm, stats) = super::translate(INPUT.take(), opts, true, false, None, "");
     unsafe { result(wasm.as_ptr(), wasm.len(), stats.as_ptr(), stats.len()) }
 }

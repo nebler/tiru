@@ -6,6 +6,8 @@ const binary = $<HTMLInputElement>("binary"), inputs = $<HTMLInputElement>("inpu
 const args = $<HTMLInputElement>("args"), stdin = $<HTMLTextAreaElement>("stdin");
 const run = $<HTMLButtonElement>("run"), stop = $<HTMLButtonElement>("stop");
 const download = $<HTMLAnchorElement>("download"), drop = $("drop");
+const threads = $<HTMLInputElement>("threads");
+$("thread-option").hidden = !("Suspending" in WebAssembly);
 const output = document.querySelector<HTMLElement>(".term")!;
 const size = (n: number) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KiB" : (n / 1048576).toFixed(2) + " MiB";
 const time = (ms: number) => ms < 1000 ? ms.toFixed(1) + " ms" : (ms / 1000).toFixed(2) + " s";
@@ -46,7 +48,10 @@ function explain(raw: string) {
   if (/stack size|stack overflow|too much recursion/i.test(raw)) return "The program ran out of call stack space.";
   if (/null function|signature mismatch|indirect call|table (index|out of bounds)/i.test(raw)) return "The program jumped to an address that Tiru could not resolve.";
   if (/guest trap|unreachable/i.test(raw)) return "An unsupported instruction or unresolved jump stopped the program.";
-  if (/futex|no thread can run/i.test(raw)) return "The program is waiting for a thread that cannot run with Tiru’s cooperative scheduling.";
+  if (/futex|no thread can run/i.test(raw)) {
+    if (!threads.checked && !$("thread-option").hidden) return "A worker is waiting for another thread. Enable Cooperative threads and run again.";
+    return "The program is waiting for a thread that cannot run with Tiru’s cooperative scheduling.";
+  }
   if (/memory limit|failed to grow|out of memory/i.test(raw)) return "The program needs more memory than this tab can provide.";
   if (/out of bounds|RangeError/i.test(raw)) return "The program tried to access memory outside the available range.";
   if (/output exceeded/i.test(raw)) return "The program wrote more than the 64 KiB output limit.";
@@ -108,7 +113,7 @@ function start() {
         finish("Stopped", m.notice ?? explain(m.msg));
       }
     };
-    w.postMessage({ t: "local", file, inputs: files, run: { t: "run", id: 1, argv, stdin: new TextEncoder().encode(stdin.value) } });
+    w.postMessage({ t: "local", cooperative: threads.checked, file, inputs: files, run: { t: "run", id: 1, argv, stdin: new TextEncoder().encode(stdin.value) } });
   } catch (e) { finish("Stopped", e instanceof Error ? e.message : String(e)); }
 }
 

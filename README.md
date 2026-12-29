@@ -171,7 +171,12 @@ function at the same interval without growing the Wasm stack.
 - **Jump tables are recovered by pattern matching.** 18 bugs found so far were all missing shapes or instructions
   (docs/testing.md); a `br` that stays unresolved becomes an indirect jump that traps if its target is not a
   function entry. The fuzzers keep finding these: the post-merge run found one new lifter gap (fixed).
-- **Threads are cooperative**: a new thread runs to completion when another would block in `futex`; no preemption.
+- **Threads are cooperative.** By default a thread runs to completion when another blocks in `futex`.
+  For static programs with worker pools, enable **Cooperative threads** on the Try page or translate with
+  `--cooperative` and use the Node CLI. This mode requires WebAssembly JSPI. It parks Wasm stacks on
+  futex waits and polls for runnable workers every 4096 iterations of a loop. The synchronous `runNode`
+  API still uses nested execution. There is no parallel execution or general preemption.
+  Timed waits can expire early and a blocking pipe still needs a peer that can run to completion.
   Pipes hold up to 64 KiB. Blocking reads and writes need a runnable peer. The host tracks alternate signal stacks.
   No `fork`, `exec`, signal delivery or `popen`. `ldaxr/stlxr` are plain loads/stores. Self-signals with a fatal default end the process with 128+signal.
 - **Host semantics are minimal.** One process, `mmap` of files copies the bytes (no shared mappings), record locks

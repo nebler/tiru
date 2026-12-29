@@ -14,6 +14,8 @@ label { display: block; margin-bottom: 6px; font-size: 14px; font-weight: 600; }
 label span, dt { color: var(--muted); font-size: 13px; font-weight: 400; }
 input, textarea { width: 100%; margin-bottom: 14px; }
 #args, #stdin { display: block; background: var(--card); color: var(--fg); padding: 10px; border: 1px solid var(--line); font: 14px/1.5 var(--mono); border-radius: 7px; resize: vertical; }
+#threads { width: auto; margin: 0 4px 0 0; }
+#thread-option[hidden] { display: none; }
 #inputs { font-size: 14px; }
 #clear { margin-bottom: 10px; }
 .actions { margin-top: 6px; }
