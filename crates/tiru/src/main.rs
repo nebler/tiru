@@ -498,12 +498,32 @@ fn window_state(p: &Prog, idx: usize, calls: &HashSet<u64>, preds: &HashMap<u64,
             let size = w >> 30; let opc = (w >> 22) & 3; let sbit = (w >> 12) & 1;
             let scaled_ok = (sbit == 1) || size == 0;
             let (base, hoisted) = match st[rn] { Sym::Const(c, ai) => (Some(c), ai == 0), _ => (ncd(p, p.lo + 4 * s as u64, rn, calls).filter(|_| !(s..k).any(|j| (p.infos[j].defs >> rn) & 1 == 1)), true) };
+            // A range check may branch over a non-returning error call. The apparent
+            // fallthrough can obscure a constant on the guarded edge. Use that edge
+            // only for discovering relative targets, never for index dispatch.
+            let mut candidate = None;
+            if base.is_none() && size < 3 && scaled_ok && k == s && rn != 31 && rm != 31 {
+                if let Some([b]) = preds.get(&a).map(Vec::as_slice) {
+                    let j = ((b - p.lo) / 4) as usize;
+                    let br = p.infos[j].word;
+                    if j > 0 && br & 0xFF00_0010 == 0x5400_0000 && matches!(br & 15, 3 | 9) {
+                        let cmp = p.infos[j - 1].word;
+                        if cmp & 0x7FC0_03FF == 0x7100_001F | ((rm as u32) << 5) {
+                            let n = ((cmp >> 10) & 4095) as u64 + u64::from(br & 15 == 9);
+                            candidate = linear_const_def(p, *b, rn, calls)
+                                .filter(|&c| n > 0 && p.elf.readonly(c, n << size));
+                            if candidate.is_some() { bound = Some(n); certain = true }
+                        }
+                    }
+                }
+            }
             // the first table load decides (later redefinitions of the compared register do not matter)
             if let Some(m) = bound_reg_in { certain = (m >> rm) & 1 == 1 }
             bound_reg = None;
             // index extension: uxtw -> 0 (u32), sxtw -> 1 (i32), lsl/uxtx -> 2 (u64), sxtx -> 3 (i64)
             let ix = match (w >> 13) & 7 { 2 => Some(0u8), 6 => Some(1), 3 => Some(2), 7 => Some(3), _ => None }.filter(|_| rm != 31).map(|x| (rm as u8, x, k));
-            st[rd] = match base { Some(c) if scaled_ok && (opc == 1 || opc == 2) => Sym::Load { tbl: c, esize: 1 << size, signed: opc == 2, hoisted, ix }, _ => Sym::Unk };
+            let ix = ix.filter(|_| candidate.is_none());
+            st[rd] = match base.or(candidate) { Some(c) if scaled_ok && (opc == 1 || opc == 2) => Sym::Load { tbl: c, esize: 1 << size, signed: opc == 2, hoisted, ix }, _ => Sym::Unk };
             if matches!(st[rd], Sym::Load { .. }) { idx_reg = (!(s..k).any(|j| (p.infos[j].defs >> rm) & 1 == 1)).then_some(rm) }
             continue;
         }
