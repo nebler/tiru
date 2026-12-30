@@ -405,7 +405,11 @@ export class LinuxHost {
     const saved = this.regFile(), savedTid = this.tid, savedAlt = this.altStack;
     this.altStack = undefined;
     this.setRegFile(t.regs); this.tid = t.tid;
-    try { this.ex.run(); } catch (e) { if (!(e instanceof ThreadExit)) throw e; } finally { this.setRegFile(saved); this.tid = savedTid; this.altStack = savedAlt; this.refresh(); }
+    try { this.ex.run(); } catch (e) {
+      if (e instanceof GuestExit || e instanceof Fatal) throw e;
+      // a crash in the thread ends the process; the system call that ran the thread must not turn it into an errno
+      if (!(e instanceof ThreadExit)) throw new Fatal(`thread ${t.tid} at 0x${this.getReg(100).toString(16)}: ${e}`);
+    } finally { this.setRegFile(saved); this.tid = savedTid; this.altStack = savedAlt; this.refresh(); }
     if (t.ctid) this.dv.setInt32(t.ctid, 0, true);
   }
 
