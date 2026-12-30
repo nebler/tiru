@@ -446,10 +446,7 @@ pub fn lift(e: &mut Em, pc: u64, i: u32) -> Result<Ctl, String> {
             }
             if i & 0xFFF0_0000 == 0xD510_0000 {
                 e.x(rd);
-                match (i >> 5) & 0x7FFF { 0x5E82 => e.gset(G_TPIDR), 0x5A20 => {
-                    e.gset(G_FPCR); e.gget(G_FPCR); e.op(0x50); e.op(0x45);
-                    e.op(0x04); e.op(0x40); e.i64c(-2); e.call(F_TRAP); e.op(0x00); e.op(0x0B);
-                }, 0x5A21 => e.gset(G_FPSR), _ => return bad() }
+                match (i >> 5) & 0x7FFF { 0x5E82 => e.gset(G_TPIDR), 0x5A20 => e.gset(G_FPCR), 0x5A21 => e.gset(G_FPSR), _ => return bad() }
                 return Ok(Ctl::Next);
             }
             if i & 0xFFFF_FC1F == 0xD61F_0000 { return Ok(Ctl::JumpReg(rn as u8)) }
