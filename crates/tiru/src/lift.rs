@@ -398,7 +398,7 @@ pub fn lift(e: &mut Em, pc: u64, i: u32) -> Result<Ctl, String> {
                 }
                 7 => {
                     let n = (i >> 22) & 1; let lsb = (i >> 10) & 63; let size = if sf { 64 } else { 32 };
-                    if (i >> 29) & 3 != 0 || (n == 1) != sf || lsb >= size { return bad() }
+                    if i & (1 << 21) != 0 || (i >> 29) & 3 != 0 || (n == 1) != sf || lsb >= size { return bad() }
                     if lsb == 0 { e.reg(sf, rm) }
                     else if rn == rm { e.reg(sf, rm); e.kc(sf, lsb as u64); e.ar(sf, 0x78) }
                     else { e.reg(sf, rn); e.kc(sf, (size - lsb) as u64); e.ar(sf, 0x74); e.reg(sf, rm); e.kc(sf, lsb as u64); e.ar(sf, 0x76); e.ar(sf, 0x72) }
@@ -502,7 +502,7 @@ fn loadstore(e: &mut Em, pc: u64, i: u32) -> Result<(), String> {
     if i & 0x3A00_0000 == 0x2800_0000 {
         let ty = (i >> 23) & 3; let l = (i >> 22) & 1 == 1; let rt2 = ((i >> 10) & 31) as usize;
         let scale = if v { 2 + size } else { 2 + (size >> 1) };
-        if size == 3 || (!v && size == 1 && !l) { return bad() }
+        if size == 3 || (!v && size == 1 && (!l || ty == 0)) { return bad() }
         let off = sext((i >> 15) & 0x7F, 7) << scale;
         let tn = e.tmp(I64);
         e.xs(rn); if ty != 1 && off != 0 { e.i64c(off); e.op(0x7C) } if ty == 1 || ty == 3 { e.ltee(tn) } e.op(0xA7); e.lset(ta);
@@ -675,10 +675,10 @@ fn dpreg(e: &mut Em, i: u32) -> Result<(), String> {
         } else {
             let sub = (i >> 30) & 1 == 1; let s = (i >> 29) & 1 == 1;
             if (i >> 21) & 1 == 0 {
-                if !sf && imm6 >= 32 { return bad() }
+                if sh == 3 || !sf && imm6 >= 32 { return bad() }
                 e.reg(sf, rn); e.shifted(sf, rm, sh, imm6); e.addsub(sf, sub, s, rd, false);
             } else {
-                if sh != 0 { return bad() }
+                if sh != 0 || imm6 & 7 > 4 { return bad() }
                 e.regs(sf, rn); e.extended(sf, rm, (i >> 13) & 7, (i >> 10) & 7); e.addsub(sf, sub, s, rd, !s);
             }
         }
@@ -748,6 +748,7 @@ fn dpreg(e: &mut Em, i: u32) -> Result<(), String> {
             e.cond(c); e.op(0x1B); e.setreg(sf, rd);
         }
         6 => {
+            if i & (1 << 29) != 0 { return bad() }
             let opcode = (i >> 10) & 63;
             if (i >> 30) & 1 == 0 {
                 match opcode {
@@ -765,6 +766,7 @@ fn dpreg(e: &mut Em, i: u32) -> Result<(), String> {
                     _ => return bad(),
                 }
             } else {
+                if rm != 0 || (!sf && opcode == 3) { return bad() }
                 let tx = e.tmp(I64);
                 let swap = |e: &mut Em, m: u64, s: i64| { e.lget(tx); e.i64c(m as i64); e.op(0x83); e.i64c(s); e.op(0x86); e.lget(tx); e.i64c(s); e.op(0x88); e.i64c(m as i64); e.op(0x83); e.op(0x84); e.lset(tx); };
                 match opcode {
@@ -786,6 +788,7 @@ fn dpreg(e: &mut Em, i: u32) -> Result<(), String> {
             }
         }
         8..=15 => {
+            if (i >> 29) & 3 != 0 { return bad() }
             let op31 = (i >> 21) & 7; let o0 = (i >> 15) & 1;
             match op31 {
                 0 => { e.reg(sf, ra); e.reg(sf, rn); e.reg(sf, rm); e.ar(sf, 0x6C); e.ar(sf, if o0 == 1 { 0x6B } else { 0x6A }); e.setreg(sf, rd) }

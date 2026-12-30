@@ -239,3 +239,12 @@ fn flags_pass_through_leaf_unless_overwritten() {
     let flow = call_flags(&[CMP, 0x9400_0004, CMP, CSET, RET], &[CMP, RET]);
     assert!(flow.inputs.is_empty() && flow.outputs.is_empty());
 }
+
+#[test]
+fn reject_reserved_integer_fields_and_pac() {
+    // Arm A64 encoding tables for EXTR, shifted/extended ADD, LDNP and DP register.
+    for word in [0xdac10020, 0xdac11020, 0xfac00020, 0x5ac00c20, 0xbac00820,
+                 0x93e00000, 0x8bc00000, 0x8b201400, 0xbb000000, 0x68400000] {
+        assert!(lift(&mut Em::new(), 0, word).is_err(), "{word:08x}");
+    }
+}
