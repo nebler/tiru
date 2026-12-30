@@ -6,9 +6,9 @@ tiru is tested differentially: the same static arm64 Linux ELF runs natively (ar
 | layer | what | command |
 |---|---|---|
 | program suite | Lua, sqlite3, jq, two QuickJS engines, the NEON inline-asm test | `node tests/suite.ts` |
-| fixed-seed fuzz cases | 261 instruction-sequence cases (incl. 5 regressions) and 50 compiled C programs (incl. regressions), recorded natively | `node tests/suite.ts --only fuzz` (part of the full suite) |
+| fixed-seed fuzz cases | 262 instruction-sequence cases (incl. 6 regressions) and 85 compiled C programs (incl. regressions) | `node tests/suite.ts --only fuzz` (part of the full suite) |
 | instruction fuzzer | random A64 sequences, minimised on failure | `tiru-fuzz insn --time 300` |
-| control-flow fuzzer | random C programs at -O0..-O3, reduced on failure | `tiru-fuzz cfg --time 300` |
+| control-flow fuzzer | random C programs at -O0..-O3, -Os and -Oz, reduced on failure | `tiru-fuzz cfg --time 300` |
 | both | half the budget each | `tiru-fuzz all --time 600` |
 | unit tests | lifter decoder coverage, generator invariants, LLVM cross-check of the generator | `cargo test` |
 
@@ -71,7 +71,7 @@ counted as flaky, not failing.
 ## The control-flow fuzzer
 
 ```sh
-target/release/tiru-fuzz cfg --time 300                     # random seed, 6 programs x 4 levels per round
+target/release/tiru-fuzz cfg --time 300                     # random seed, 8 programs x 6 levels per round
 target/release/tiru-fuzz cfg --seed 4 --progs 6 --opt O1,O2
 target/release/tiru-fuzz cfg --repro 0x01f6b0103fe7fba1     # rerun one program; on failure reduce it
 TIRU_BIN=/path/to/older/tiru target/release/tiru-fuzz cfg --repro ...   # reduce against another build
@@ -96,10 +96,16 @@ over the ids, 64 candidates per round compiled 4 at a time, takes a 3000-line pr
 `tiru-fuzz suite-gen <dir>` writes the suite's programs: 4 ELFs x 64 instruction cases (seed 1), `regress.elf` with
 the minimised sequences of the bugs below (`crates/tiru-fuzz/src/regress.rs`), and 6 small C programs (seeds 1-6).
 The `fuzz` group of `tests/suite.ts` (`tests/fuzz/group.ts`) compiles the C programs and the reduced bug programs in
-`tests/fuzz/regress/` at -O0..-O3, translates and runs everything, and compares with `tests/fuzz/expected.json`:
+`tests/fuzz/regress/` at -O0..-O3, -Os and -Oz, translates and runs everything, and compares with `tests/fuzz/expected.json`:
 a hash per instruction-case record (and of each ELF, so a generator change is reported as such) and the native
 stdout and exit code of each C program (identical at every level, checked when recording). After changing a
 generator or adding a regression, re-record natively with `node tests/record-native.ts fuzz`.
+
+The two outlined-call regressions were initially checked on arm64 macOS. `outlined-strnlen.c`
+uses `-fno-builtin` so it calls musl, and expects `min(len, max)` for every pair. `outlined-flags.c`
+uses A64 assembly to keep the direct, nested and tail calls independent of compiler heuristics.
+The size builds also exercise longjmp in stripped musl binaries, where tiru recognises setjmp
+by its stores of x19-x30 and SP.
 
 ## Bugs found
 

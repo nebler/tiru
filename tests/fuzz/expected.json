@@ -374,6 +374,16 @@
    "code": 52,
    "out": "0 44fca4c9bbaf2d13\n1 3dd544697ea5446d\n2 9458bc6f22842eb9\n3 092296c7a3e61aab\n4 0c0a3255a9087e8f\n5 a00278319db51e97\n"
   },
+  "regress-outlined-flags": {
+   "seed": "(regression)",
+   "code": 0,
+   "out": "8\n10\n9\n42\n7\n"
+  },
+  "regress-outlined-strnlen": {
+   "seed": "(regression)",
+   "code": 0,
+   "out": "done\n"
+  },
   "regress-switch-spilled-target": {
    "seed": "(regression)",
    "code": 7,

@@ -192,3 +192,50 @@ fn sparse_table_keeps_guest_order_and_remaps_both_target_lists() {
     assert_eq!(*slots, [(12, 3), (0x40000000, 2)].into());
     assert_eq!(ix.slots, [Some(2), None, Some(3), Some(2)]);
 }
+
+// A caller and a leaf, each with a single block. Decode the actual words so the
+// tests also exercise the lifter's use/def records for fused conditions.
+fn call_flags(caller: &[u32], leaf: &[u32]) -> crate::FlagFlow {
+    use crate::{Block, FlagFlow, Func, Info, Term};
+    let mut infos = Vec::new();
+    let mut funcs = Vec::new();
+    for words in [caller, leaf] {
+        let entry = 4 * infos.len() as u64;
+        for &word in words {
+            let mut e = Em::new();
+            let ctl = lift(&mut e, 4 * infos.len() as u64, word).unwrap();
+            infos.push(Info { ok: true, ctl, uses: e.uses, defs: e.defs, cond_uses: e.cond_uses, raw: e.raw_flags, konst: e.konst, word });
+        }
+        let block = Block { start: entry, end: 4 * infos.len() as u64, term: Term::Ret(30), has_term_insn: true, succs: vec![] };
+        funcs.push(Func { entry, blocks: vec![block] });
+    }
+    FlagFlow::analyze(&funcs, &Default::default(), |a| &infos[a as usize / 4])
+}
+
+const CMP: u32 = 0xf100_001f; // cmp x0, #0
+const CSET: u32 = 0x9a9f_17e0; // cset x0, eq
+const RET: u32 = 0xd65f_03c0;
+
+#[test]
+fn flags_into_outlined_call() {
+    let flow = call_flags(&[CMP, 0x9400_0002, RET], &[CSET, RET]);
+    assert_eq!(flow.input(12), 1 << crate::R_Z);
+    assert_eq!(flow.input(0), 0);
+    assert!(flow.outputs.is_empty());
+}
+
+#[test]
+fn flags_out_of_outlined_call() {
+    let flow = call_flags(&[0x9400_0003, CSET, RET], &[CMP, RET]);
+    assert_eq!(flow.outputs[&12], 1 << crate::R_Z);
+    assert!(flow.inputs.is_empty());
+}
+
+#[test]
+fn flags_pass_through_leaf_unless_overwritten() {
+    let flow = call_flags(&[0x9400_0003, CSET, RET], &[RET]);
+    assert_eq!(flow.input(0), 1 << crate::R_Z);
+    assert_eq!(flow.input(12), 1 << crate::R_Z);
+    let flow = call_flags(&[CMP, 0x9400_0004, CMP, CSET, RET], &[CMP, RET]);
+    assert!(flow.inputs.is_empty() && flow.outputs.is_empty());
+}

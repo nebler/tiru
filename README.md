@@ -130,20 +130,20 @@ round 6 binaries and on binaries rebuilt from source by `programs/fetch.ts` alik
 | `quickjs-bellard`, `quickjs-ng` | t1.js plus the engines' own test files (8 + 23 cases) | the same ELFs on native arm64 Linux (Docker), `tests/record-native.ts` |
 | `browser-host` | Lua and the sqlite file database through `host/memfs.ts` (the browser path) | as above |
 | `neon` | 1,033 instruction cases × 6 inputs in inline asm, one line per result | the program run natively on the Mac; the first 510 lines are round 6's recording |
-| `fuzz` | 256 fixed-seed random instruction-sequence cases and 6 regressions, 51 compiled random C programs (6 seeds at -O0..-O3, the programs of the bugs the fuzzers found); needs zig | the same ELFs on native arm64 Linux (Docker), `node tests/record-native.ts fuzz` |
+| `fuzz` | 256 fixed-seed random instruction-sequence cases and 6 regressions, 85 compiled C programs (6 seeds and regressions at -O0..-O3, -Os and -Oz, plus 7 seeds at -O1); needs zig | native Linux recordings and two arm64 macOS regressions (see [testing](docs/testing.md)) |
 | `startup` | budgets from the translator's statistics (largest `br_table`, largest function, loop functions present, jq code size) and a whole `jq -n 1` process under 1.2 s CPU | regression guard for startup time |
 | `alpine` | stock Alpine programs, dynamically linked: a PIE/.so/dlopen/TLS demo, non-PIE, static PIE, C++ exceptions across a .so, Lua, CPython, the sqlite tests | the same files natively in arm64 Alpine (Docker), `tests/record-native.ts alpine` |
 | `alpine-jq` | Alpine's jq 1.8.2 (libjq, oniguruma): the 838 upstream tests and the 69 jq-diff cases | as above |
 
-All **8400 / 8400** checks pass (lua 1, sqlite 10, jq-upstream 838, jq-diff 69, browser-host 5, quickjs 8 + 23,
-neon 6198, fuzz 313, startup 17, alpine 11, alpine-jq 907). The `alpine` groups need `node programs/alpine.ts` first
+All **8434 / 8434** checks pass (lua 1, sqlite 10, jq-upstream 838, jq-diff 69, browser-host 5, quickjs 8 + 23,
+neon 6198, fuzz 347, startup 17, alpine 11, alpine-jq 907). The `alpine` groups need `node programs/alpine.ts` first
 (Docker); the `fuzz` group needs zig. A failure prints where the output first differs.
 
 ### Fuzzers
 
 ```sh
 target/release/tiru-fuzz insn --time 300   # random A64 instruction sequences, native arm64 Linux (Docker) vs translated
-target/release/tiru-fuzz cfg --time 300    # random C programs at -O0..-O3 (zig cc), same comparison
+target/release/tiru-fuzz cfg --time 300    # random C programs at -O0..-O3, -Os, -Oz (zig cc), same comparison
 target/release/tiru-fuzz all --time 600    # both, half the budget each
 ```
 

@@ -2,7 +2,7 @@
 //
 //   tiru-fuzz insn [--seed N] [--time S] [--rounds N] [--elfs N] [--cases N] [--len N] [--only class,..] [--no-min]
 //   tiru-fuzz insn --repro <case seed> --len N [--only class,..]
-//   tiru-fuzz cfg  [--seed N] [--time S] [--progs N] [--opt O0,O1,O2,O3]
+//   tiru-fuzz cfg  [--seed N] [--time S] [--progs N] [--opt O0,O1,O2,O3,Os,Oz]
 //   tiru-fuzz cfg  --repro <program seed>
 //   tiru-fuzz all  [--seed N] [--time S]  both fuzzers, half the time budget each
 //   tiru-fuzz selfcheck [--n N]            generated encodings vs. the text assembled by zig's LLVM assembler
@@ -36,6 +36,8 @@ impl Args {
 }
 fn parse_num(s: &str) -> u64 { if let Some(h) = s.strip_prefix("0x") { u64::from_str_radix(h, 16).expect("hex number") } else { s.parse().expect("number") } }
 
+fn default_levels() -> Vec<String> { ["O0", "O1", "O2", "O3", "Os", "Oz"].map(String::from).into() }
+
 fn main() {
     let v: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = v.first().cloned() else { eprintln!("{}", USAGE); std::process::exit(2) };
@@ -65,7 +67,7 @@ fn main() {
         "cfg" => {
             need_docker();
             let o = cfg::Opts { seed: a.val("--seed").map(|s| parse_num(&s)).unwrap_or_else(time_seed), time: Duration::from_secs(a.num("--time", 60)), progs: a.num("--progs", 8) as usize,
-                rounds: a.num("--rounds", u64::MAX) as usize, opts: { let l = a.list("--opt"); if l.is_empty() { vec!["O0".into(), "O1".into(), "O2".into(), "O3".into()] } else { l } }, out: out.join("cfg"),
+                rounds: a.num("--rounds", u64::MAX) as usize, opts: { let l = a.list("--opt"); if l.is_empty() { default_levels() } else { l } }, out: out.join("cfg"),
                 repro: a.val("--repro").map(|s| parse_num(&s)) };
             let n = cfg::fuzz(&o).unwrap_or_else(|e| die(&e));
             i32::from(n > 0)
@@ -77,7 +79,7 @@ fn main() {
             println!("instruction fuzzer: seed {seed:#x}, budget {} s", t / 2);
             let o = insn::Opts { seed, time: Duration::from_secs(t / 2), rounds: usize::MAX, elfs: 4, cases: 64, len: 16, only: Vec::new(), minimize: true, out: out.join("insn") };
             let n1 = insn::fuzz(&o).unwrap_or_else(|e| die(&e));
-            let o = cfg::Opts { seed, time: Duration::from_secs(t / 2), progs: 6, rounds: usize::MAX, opts: vec!["O0".into(), "O1".into(), "O2".into(), "O3".into()], out: out.join("cfg"), repro: None };
+            let o = cfg::Opts { seed, time: Duration::from_secs(t / 2), progs: 6, rounds: usize::MAX, opts: default_levels(), out: out.join("cfg"), repro: None };
             let n2 = cfg::fuzz(&o).unwrap_or_else(|e| die(&e));
             println!("all: {n1} instruction-level and {n2} control-flow failures");
             i32::from(n1 + n2 > 0)

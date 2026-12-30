@@ -236,6 +236,7 @@ struct Prog {
     tables: HashMap<u64, Table>,
     unresolved_tablelike: Vec<u64>,
     true_entries: HashSet<u64>,
+    flags: FlagFlow,
     halt_after: HashSet<u64>,
     pads: HashMap<u64, u64>, continuations: HashSet<u64>,
 }
@@ -1066,6 +1067,84 @@ struct FnCtx<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum Lab { Loop(usize), Blk(usize), Other }
 
+/// LLVM's machine outliner can pass NZCV in either direction across a BL. Compute demand on the
+/// original CFG, before loop splitting (which itself needs to know whether flags are live).
+#[derive(Default)]
+struct FlagFlow {
+    inputs: HashMap<u64, u128>,
+    outputs: HashMap<u64, u128>,
+    indirect: u128,
+}
+
+impl FlagFlow {
+    fn input(&self, t: u64) -> u128 { self.inputs.get(&t).copied().unwrap_or(0) }
+
+    fn analyze<'a>(funcs: &[Func], taken: &HashSet<u64>, info: impl Fn(u64) -> &'a Info) -> Self {
+        // One node per block entry and one per function's return value. The last two nodes
+        // join the inputs and outputs of possible indirect targets. Edges point from a use
+        // back to its source. A setter cuts the chain, even if it also reads flags (CCMP).
+        let mut count = funcs.len();
+        let mut first = HashMap::new();
+        for (k, f) in funcs.iter().enumerate() {
+            first.insert(f.entry, (count, k));
+            count += f.blocks.len();
+        }
+        let indirect = (count, count + 1);
+        let mut deps = vec![Vec::new(); count + 2];
+        let mut live = vec![0u128; count + 2];
+        for f in funcs {
+            let (base, ret) = first[&f.entry];
+            if taken.contains(&f.entry) {
+                deps[base].push(indirect.0);
+                deps[indirect.1].push(ret);
+            }
+            for (bi, b) in f.blocks.iter().enumerate() {
+                let mut src = Some(base + bi);
+                for a in (b.start..b.end).step_by(4) {
+                    let i = info(a);
+                    if let Some(s) = src { live[s] |= i.uses & FLAGS }
+                    if i.defs & FLAGS != 0 || matches!(i.ctl, Ctl::Svc) { src = None }
+                    let (entry, output) = match i.ctl {
+                        Ctl::Call(t) => first.get(&t).copied().unwrap_or(indirect),
+                        Ctl::CallReg(_) => indirect,
+                        _ => continue,
+                    };
+                    if let Some(s) = src { deps[entry].push(s) }
+                    src = Some(output);
+                }
+                if let Some(s) = src { for &j in &b.succs { deps[base + j].push(s) } }
+                // A tail call consumes the current flags and returns directly to our caller.
+                // Propagate return demand even when the tail caller has set flags itself.
+                let mut tail = |(entry, output): (usize, usize)| {
+                    if let Some(s) = src { deps[entry].push(s) }
+                    deps[ret].push(output);
+                };
+                match &b.term {
+                    Term::Ret(_) => if let Some(s) = src { deps[ret].push(s) },
+                    Term::Jump(Edge::Tail(t)) => if let Some(&to) = first.get(t) { tail(to) },
+                    Term::Cond(x, y) => for e in [x, y] {
+                        if let Edge::Tail(t) = e { if let Some(&to) = first.get(t) { tail(to) } }
+                    },
+                    Term::IndTail(_) | Term::Table { .. } => tail(indirect),
+                    _ => {}
+                }
+            }
+        }
+        let mut work: Vec<_> = (0..live.len()).filter(|&i| live[i] != 0).collect();
+        while let Some(i) = work.pop() {
+            for &j in &deps[i] {
+                if live[i] & !live[j] != 0 { live[j] |= live[i]; work.push(j) }
+            }
+        }
+        let mut flow = Self { indirect: live[indirect.0], ..Self::default() };
+        for (t, (entry, ret)) in first {
+            if live[entry] != 0 { flow.inputs.insert(t, live[entry]); }
+            if live[ret] != 0 { flow.outputs.insert(t, live[ret]); }
+        }
+        flow
+    }
+}
+
 const X30: u128 = 1 << 30;
 const SVC_ARGS: u128 = 0x13F; // x0-x5, x8
 const ALLREGS: u128 = ((1u128 << NREG) - 1) & !FLAGS;
@@ -1086,7 +1165,10 @@ impl<'a> FnCtx<'a> {
     }
     fn body_range(&self, b: &Block) -> (u64, u64) { (b.start, if b.has_term_insn { b.end - 4 } else { b.end }) }
 
-    fn dataflow(&mut self) {
+    // When computing a summary, treat every possible output as live at each exit. A register
+    // written only on some paths needs its old value in the globals for the other paths.
+    // Actual emission leaves those untouched globals alone.
+    fn dataflow(&mut self, outputs: u128) {
         let f = self.f; let n = f.blocks.len();
         let trust = self.opts.trust;
         // registers whose dirtiness is tracked (flushed to globals at sync points)
@@ -1109,8 +1191,8 @@ impl<'a> FnCtx<'a> {
                     let inf = self.p.info(a);
                     match inf.ctl {
                         // a direct call stores what the callee may read; what it neither reads nor writes stays dirty
-                        Ctl::Call(t) => { let c = self.callee(t); let dd = d | X30; self.flush.insert(a, dd & c.reads); d = dd & !c.reads & !c.writes & track }
-                        Ctl::CallReg(_) => { self.flush.insert(a, d | X30); d = 0 }
+                        Ctl::Call(t) => { let c = self.callee(t); let dd = d | X30; self.flush.insert(a, (dd & c.reads) | self.p.flags.input(t)); d = dd & !c.reads & !c.writes & track }
+                        Ctl::CallReg(_) => { self.flush.insert(a, d | X30 | self.p.flags.indirect); d = 0 }
                         Ctl::Svc => { self.flush.insert(a, d); d = 0 }
                         _ => d |= inf.defs & track }
                     a += 4;
@@ -1137,14 +1219,18 @@ impl<'a> FnCtx<'a> {
                 if any { let mut fd = 0u128; for bb in &f.blocks { let mut a = bb.start; while a < bb.end { fd |= self.p.info(a).defs; a += 4 } } self.term_flush[bi] |= fd & TEMPS; }
             }
         }
-        // condition flags that cross a tail edge into code shared with another "function" (a split point inside a
-        // real function): materialise them and pass them through the flag globals
-        let mut tail_flags = vec![false; n];
-        for bi in 0..n {
-            let b = &f.blocks[bi];
-            let fl = |e: &Edge| matches!(e, Edge::Tail(t) if flags_live_at(self.p, *t));
-            let any = match &b.term { Term::Jump(e) => fl(e), Term::Cond(x, y) => fl(x) || fl(y), _ => false };
-            if any { tail_flags[bi] = true; self.term_flush[bi] |= FLAGS }
+        // A flag crosses a boundary only if some path reads it before the next setter.
+        let flags = &self.p.flags;
+        let output = flags.outputs.get(&f.entry).copied().unwrap_or(0);
+        let tail = |e: &Edge| if let Edge::Tail(t) = e { flags.input(*t) } else { 0 };
+        for (bi, b) in f.blocks.iter().enumerate() {
+            self.term_flush[bi] |= match &b.term {
+                Term::Ret(_) => output,
+                Term::Jump(e) => tail(e),
+                Term::Cond(x, y) => tail(x) | tail(y),
+                Term::IndTail(_) | Term::Table { .. } => flags.indirect,
+                _ => 0,
+            };
         }
         let mut lin = vec![0u128; n]; self.live_out = vec![0; n];
         changed = true;
@@ -1153,8 +1239,8 @@ impl<'a> FnCtx<'a> {
             for bi in (0..n).rev() {
                 let b = &f.blocks[bi];
                 let mut lo = 0u128; for &s in &b.succs { lo |= lin[s] }
-                self.live_out[bi] = lo | if tail_flags[bi] { FLAGS } else { 0 };
-                let tf = self.term_flush[bi];
+                let tf = self.term_flush[bi] | outputs;
+                self.live_out[bi] = lo | (tf & FLAGS);
                 let mut live = match &b.term {
                     Term::Ret(r) | Term::IndTail(r) => tf | (1 << *r),
                     Term::Table { reg, ix, .. } => lo | tf | (if *reg == JT { 0 } else { 1 << *reg }) | ix.as_ref().filter(|x| (x.reg as usize) < NREG).map_or(0, |x| 1 << x.reg),
@@ -1173,8 +1259,8 @@ impl<'a> FnCtx<'a> {
                     a -= 4;
                     let inf = self.p.info(a);
                     match inf.ctl {
-                        Ctl::Call(t) => { let rw = rmask & self.callee(t).writes & !FLAGS; self.reload.insert(a, live & rw); live = (live & !rw & !FLAGS) | (self.flush[&a] & !X30) }
-                        Ctl::CallReg(r) => { self.reload.insert(a, live & rmask & !FLAGS); live = (live & !rmask & !FLAGS) | (self.flush[&a] & !X30) | (1 << r) }
+                        Ctl::Call(t) => { let rw = (rmask & self.callee(t).writes) | FLAGS; self.reload.insert(a, live & rw); live = (live & !rw) | (self.flush[&a] & !X30) }
+                        Ctl::CallReg(r) => { self.reload.insert(a, live & (rmask | FLAGS)); live = (live & !rmask & !FLAGS) | (self.flush[&a] & !X30) | (1 << r) }
                         Ctl::Svc => { self.reload.insert(a, live & 1); live = (live & !1 & !FLAGS) | self.flush[&a] | SVC_ARGS }
                         _ => live = inf.uses | (live & !inf.defs),
                     }
@@ -1337,7 +1423,11 @@ impl<'a> FnCtx<'a> {
                     let ji = self.p.info(j);
                     if !ji.ok { break }
                     if ji.raw { need = true } fut |= ji.cond_uses;
-                    if ji.defs & FLAGS != 0 || matches!(ji.ctl, Ctl::Call(_) | Ctl::CallReg(_) | Ctl::Svc) { killed = true; break }
+                    if matches!(ji.ctl, Ctl::Call(_) | Ctl::CallReg(_)) {
+                        need |= self.flush[&j] & FLAGS != 0;
+                        killed = true; break
+                    }
+                    if ji.defs & FLAGS != 0 || matches!(ji.ctl, Ctl::Svc) { killed = true; break }
                     j += 4;
                 }
                 if !killed && self.live_out[bi] & FLAGS != 0 { need = true }
@@ -1706,7 +1796,7 @@ fn plan_function(p: &Prog, mut f0: Func, fidx: &HashMap<u64, u32>, opts: &Opts, 
     let f = &f0;
     // can a loop function with entry block 0 (Term::Resume) and header `h` be emitted? (no flags live at the header,
     // reducible, `h` a loop header; none of this depends on the call summaries)
-    let viable = |g: &Func, h: usize| { let mut c = FnCtx::new(p, g, fidx, opts); c.reenter = Some(h); c.resume = true; c.dataflow(); c.structure() && c.reenter.is_some() && c.is_loop[h] };
+    let viable = |g: &Func, h: usize| { let mut c = FnCtx::new(p, g, fidx, opts); c.reenter = Some(h); c.resume = true; c.dataflow(0); c.structure() && c.reenter.is_some() && c.is_loop[h] };
     if opts.reentry && !opts.dispatch && !opts.eager_flush && !p.continuations.contains(&f.entry) {
         if let Some(h) = big_loop_header(f, REENTRY_MIN_BLOCKS) {
             if h == 0 && opts.tailcalls {
@@ -1787,8 +1877,8 @@ fn summarize(p: &Prog, units: &[&Unit], fidx: &HashMap<u64, u32>, opts: &Opts) -
     while let Some(k) = work.pop() {
         queued[k] = false;
         if s[k] == Summ::ALL || s[k].reads == ALLREGS { continue }
-        let mut c = unit_ctx(p, units[k], fidx, opts, Some(&s)); c.dataflow();
-        let mut r = s[k].reads | c.entry_load; for &cc in &callees[k] { r |= s[cc].reads }
+        let mut c = unit_ctx(p, units[k], fidx, opts, Some(&s)); c.dataflow(s[k].writes);
+        let mut r = s[k].reads | (c.entry_load & ALLREGS); for &cc in &callees[k] { r |= s[cc].reads }
         if r != s[k].reads { s[k].reads = r; for &cl in &callers[k] { if !queued[cl] { queued[cl] = true; work.push(cl) } } }
     }
     if std::env::var("TIRU_SUMM").is_ok() {
@@ -1822,14 +1912,14 @@ fn emit_unit_pass(p: &Prog, u: &Unit, fidx: &HashMap<u64, u32>, opts: &Opts, sum
     let f = &u.f;
     let mut c = unit_ctx(p, u, fidx, opts, summ);
     let ordered = remap.is_some(); c.em.remap = remap;
-    c.dataflow();
+    c.dataflow(0);
     if opts.eager_flush {
         // ablation: flush and reload every register the function touches at every call
         let mut all = 0u128;
         for b in &f.blocks { let mut a = b.start; while a < b.end { let i = p.info(a); all |= (i.uses | i.defs) & !FLAGS; a += 4 } }
         all |= X30;
-        for v in c.flush.values_mut() { *v = all } for v in c.reload.values_mut() { *v = all }
-        for v in c.term_flush.iter_mut() { *v = all } for v in c.end_flush.iter_mut() { *v = 0 } c.entry_load = all;
+        for v in c.flush.values_mut().chain(c.reload.values_mut()).chain(c.term_flush.iter_mut()) { *v = all | (*v & FLAGS) }
+        c.end_flush.fill(0); c.entry_load = all | (c.entry_load & FLAGS);
     }
     let reducible = c.structure();
     if !reducible { assert!(u.reenter.is_none(), "loop function became irreducible"); stats.irreducible += 1; c.dispatch = true; if std::env::var("TIRU_IRR").is_ok() { eprintln!("IRR {:x} blocks={}", f.entry, f.blocks.len()) } }
@@ -1955,7 +2045,7 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
     let lo = elf.segs.iter().filter(|s| s.flags & 1 != 0).map(|s| s.vaddr).min().expect("no exec segment");
     let hi = elf.segs.iter().filter(|s| s.flags & 1 != 0).map(|s| s.vaddr + s.filesz).max().unwrap();
     let lo = lo & !3; let hi = (hi + 3) & !3;
-    let mut p = Prog { elf, lo, hi, infos: Vec::new(), tables: HashMap::new(), unresolved_tablelike: Vec::new(), true_entries: HashSet::new(), halt_after: HashSet::new(), pads: HashMap::new(), continuations: HashSet::new() };
+    let mut p = Prog { elf, lo, hi, infos: Vec::new(), tables: HashMap::new(), unresolved_tablelike: Vec::new(), true_entries: HashSet::new(), flags: FlagFlow::default(), halt_after: HashSet::new(), pads: HashMap::new(), continuations: HashSet::new() };
     let mut stats = Stats::default();
     // analysis pass over all text words
     let mut calls: HashSet<u64> = HashSet::new();
@@ -2033,7 +2123,19 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
         }
     }
     stats.plt_stubs = plt.len() as u32;
-    let mut true_entries: HashSet<u64> = seeds.iter().copied().collect(); true_entries.extend(calls.iter().copied());
+    let mut taken: HashSet<u64> = seeds.iter().copied().collect();
+    let mut true_entries = taken.clone(); true_entries.extend(calls.iter().copied());
+    // Zig strips the symbol table at -Os/-Oz. Recognise musl's setjmp by the stores of
+    // x19..x30 and SP into the jmp_buf at x0, so longjmp still has a continuation.
+    const SAVE_CONTEXT: [u32; 8] = [
+        0xa9005013, 0xa9015815, 0xa9026017, 0xa9036819,
+        0xa904701b, 0xa905781d, 0x910003e2, 0xf9003402,
+    ];
+    for &t in &calls {
+        if p.intext(t) && p.infos[((t - lo) / 4) as usize..].iter().take(SAVE_CONTEXT.len()).map(|i| i.word).eq(SAVE_CONTEXT) {
+            setjmp_fns.insert(t);
+        }
+    }
     // return sites of setjmp become entry points so a longjmp can re-enter there
     for k in 0..p.infos.len() { if let Ctl::Call(t) = p.infos[k].ctl { if p.infos[k].ok && setjmp_fns.contains(&t) { let r = lo + 4 * k as u64 + 4; if p.intext(r) { p.continuations.insert(r); seeds.insert(r); } } } }
     // the instruction after `svc` with x8 = SYS_clone is where a new thread starts (the host runs threads from there)
@@ -2056,6 +2158,8 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
     p.true_entries = true_entries;
     let (funcs, noret) = discover(&p, &seeds, &noret_seed, &mut stats);
     let _ = &noret;
+    for table in p.tables.values() { taken.extend(table.targets.iter().copied()); }
+    p.flags = FlagFlow::analyze(&funcs, &taken, |a| p.info(a));
     let t_analysis = elapsed();
     stats.funcs = funcs.len() as u32;
     let fbase = FBASE;
@@ -2256,31 +2360,6 @@ fn cov_words() -> &'static HashSet<u32> {
         Ok(p) => std::fs::read_to_string(p).unwrap_or_default().split_whitespace().filter_map(|w| u32::from_str_radix(w, 16).ok()).collect(),
         Err(_) => HashSet::new(),
     })
-}
-
-// may code at t read the condition flags before writing them? Follows direct jumps and both ways of conditional
-// branches (a split point is often followed by a cbz/tbz before the flag use); an indirect jump is assumed to read
-// them, a call or return kills them (the ABI does not preserve NZCV across calls)
-fn flags_live_at(p: &Prog, t: u64) -> bool {
-    let mut work = vec![t]; let mut seen: HashSet<u64> = HashSet::new();
-    while let Some(mut a) = work.pop() {
-        loop {
-            if seen.len() > 1024 { return true }
-            if !p.intext(a) || !seen.insert(a) { break }
-            let i = p.info(a);
-            if !i.ok { break }
-            if i.uses & FLAGS != 0 { return true }
-            if i.defs & FLAGS != 0 { break }
-            match i.ctl {
-                Ctl::Next | Ctl::Svc => a += 4,
-                Ctl::Jump(x) => { work.push(x); break }
-                Ctl::Cond(x) => { work.push(x); a += 4 }
-                Ctl::JumpReg(_) => return true,
-                Ctl::Call(_) | Ctl::CallReg(_) | Ctl::Ret(_) | Ctl::Trap => break,
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]

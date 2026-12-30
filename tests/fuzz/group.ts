@@ -1,7 +1,7 @@
 // The fixed-seed fuzz programs of the differential suite (group `fuzz`) and their native recording.
 //
 // `tiru-fuzz suite-gen` writes 4 ELFs of 64 random instruction-sequence cases each (seed 1) and 6 random C programs
-// (seeds 1-6), which are compiled here with zig cc at -O0..-O3. tests/fuzz/expected.json holds, per instruction
+// (seeds 1-6), which are compiled here with zig cc at -O0..-O3, -Os and -Oz. tests/fuzz/expected.json holds, per instruction
 // ELF, its hash (to notice generator changes) and a hash of every case's 1280-byte output record, and per C program
 // the native stdout and exit code (the same at every optimisation level: the programs are free of UB).
 // Re-record with `node tests/record-native.ts fuzz` after changing the generators.
@@ -14,7 +14,7 @@ import { loadProgram, runNode } from "../../host/node.ts";
 import { outDir, root, T } from "../cases.ts";
 
 export const REC = 1280;
-export const LEVELS = ["O0", "O1", "O2", "O3"];
+export const LEVELS = ["O0", "O1", "O2", "O3", "Os", "Oz"];
 export const fuzzDir = path.join(outDir, "fuzz-suite");
 const zig = process.env.ZIG ?? "zig";
 export const hash = (b: Uint8Array) => crypto.createHash("sha256").update(b).digest("hex").slice(0, 24);
@@ -37,13 +37,14 @@ export function prepare(): Prog[] {
     if (p.elf) { out.push({ name: p.elf, elf: path.join(fuzzDir, p.elf), kind: "insn", key: p.elf, cases: p.cases, seeds: p.seeds, names: p.names }); continue; }
     for (const o of p.levels ?? LEVELS) {
       const elf = path.join(fuzzDir, p.c!.replace(/\.c$/, `-${o}.elf`));
-      jobs.push(["cc", "-target", "aarch64-linux-musl", `-${o}`, "-w", "-o", elf, path.join(fuzzDir, p.c!)]);
+      const extra = p.c === "regress-outlined-strnlen.c" ? ["-fno-builtin"] : [];
+      jobs.push(["cc", "-target", "aarch64-linux-musl", `-${o}`, "-w", "-o", elf, ...extra, path.join(fuzzDir, p.c!)]);
       out.push({ name: `${p.c} -${o}`, elf, kind: "cfg", key: p.c!.replace(/\.c$/, ""), seeds: [p.seed!] });
     }
   }
-  // compile six at a time, then report the first failure with its compiler output
+  // compile four at a time, then report the first failure with its compiler output
   const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-  for (let i = 0; i < jobs.length; i += 6) spawnSync("sh", ["-c", jobs.slice(i, i + 6).map((j) => [zig, ...j].map(q).join(" ")).join(" & ") + " & wait"]);
+  for (let i = 0; i < jobs.length; i += 4) spawnSync("sh", ["-c", jobs.slice(i, i + 4).map((j) => [zig, ...j].map(q).join(" ")).join(" & ") + " & wait"]);
   for (const j of jobs) if (!fs.existsSync(j[6])) { const r = spawnSync(zig, j); throw new Error(`zig ${j.join(" ")} failed: ${r.stderr}`); }
   return out;
 }

@@ -190,7 +190,7 @@ pub fn program(seed: u64) -> String { program_with(seed, &BTreeSet::new()).0 }
 /// the program with the statements whose ids are in `skip` left out; also returns the number of statement ids
 pub fn program_with(seed: u64, skip: &BTreeSet<usize>) -> (String, usize) { program_gen(seed, skip, false) }
 
-/// `small`: fewer functions and statements (the fixed-seed programs of the suite, which compiles them at four levels)
+/// `small`: fewer functions and statements (the fixed-seed programs of the suite, which compiles them at six levels)
 fn program_gen(seed: u64, skip: &BTreeSet<usize>, small: bool) -> (String, usize) {
     let mut r = Rng::new(seed);
     let nf = r.range(2, if small { 4 } else { 7 }) as usize;

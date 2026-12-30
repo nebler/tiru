@@ -99,9 +99,9 @@ impl Em {
     pub fn gget(&mut self, i: u32) { self.op(0x23); self.u(i as u64) }
     pub fn gset(&mut self, i: u32) { self.op(0x24); self.u(i as u64) }
     // guest register file: Wasm globals, or fixed slots in linear memory (REGBASE + 8*n)
-    pub fn sget(&mut self, g: u32) { if self.regmem { self.i32c((REGBASE + 8 * g) as i32); let f = (g as usize) < NREG && regtype(g as usize) == F64; self.op(if f { 0x2B } else { 0x29 }); self.op(0); self.op(0) } else { self.gget(g) } }
+    pub fn sget(&mut self, g: u32) { if self.regmem { self.i32c((REGBASE + 8 * g) as i32); self.op(match regtype(g as usize) { I32 => 0x28, F64 => 0x2B, _ => 0x29 }); self.op(0); self.op(0) } else { self.gget(g) } }
     pub fn sset_pre(&mut self, g: u32) { if self.regmem { self.i32c((REGBASE + 8 * g) as i32) } }
-    pub fn sset_post(&mut self, g: u32) { if self.regmem { let f = (g as usize) < NREG && regtype(g as usize) == F64; self.op(if f { 0x39 } else { 0x37 }); self.op(0); self.op(0) } else { self.gset(g) } }
+    pub fn sset_post(&mut self, g: u32) { if self.regmem { self.op(match regtype(g as usize) { I32 => 0x36, F64 => 0x39, _ => 0x37 }); self.op(0); self.op(0) } else { self.gset(g) } }
     /// push the run-time value of link-time address `v` (i64)
     pub fn addr64(&mut self, v: i64) { self.i64c(v); if self.pic { self.gget(G_BASE); self.op(0x7C) } }
     /// push the run-time value of link-time address `v`, wrapped to a 32-bit memory address
