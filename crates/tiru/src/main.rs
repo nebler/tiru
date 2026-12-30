@@ -1593,17 +1593,32 @@ impl<'a> FnCtx<'a> {
 
                 let t = self.em.tmp(I64);
                 if let (Some(ix), false) = (ix.as_ref().filter(|x| x.slots.len() <= BR_TABLE_MAX), self.dispatch) {
-                    // switch on the guest's table index; anything out of range takes the address-based way out
+                    // The index predicts a branch, but only the guest address authorizes it.
+                    // Give each distinct destination a label and check it before branching.
                     let n = ix.slots.len(); stats.max_table_slots = stats.max_table_slots.max(n as u32);
-                    self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX));
-                    let depths: Vec<u32> = ix.slots.iter().map(|s| match s { Some(k) => self.br_depth(x, Edge::Blk(*k)).expect("table target label"), None => 0 }).collect();
+                    let labels: HashMap<_, _> = slots.values().enumerate().map(|(i, &k)| (k, i)).collect();
+                    for _ in 0..=slots.len() {
+                        self.em.op(0x02); self.em.op(0x40); self.stack.push(Lab::Blk(usize::MAX));
+                    }
                     let il = self.reg_local(ix.reg);
                     let e = &mut self.em;
                     if ix.ext < 2 { e.lget(il); e.op(0xA7) } else { e.lget(il); e.op(0xA7); e.i32c(n as i32); e.lget(il); e.i64c(n as i64); e.op(0x54); e.op(0x1B) }
                     e.op(0x0E); e.u(n as u64);
-                    for d in &depths { e.u(*d as u64) }
-                    e.u(0);
+                    for k in &ix.slots { e.u(k.and_then(|k| labels.get(&k).copied()).unwrap_or(slots.len()) as u64) }
+                    e.u(slots.len() as u64);
+                    for (i, (&addr, &k)) in slots.iter().enumerate() {
+                        self.stack.pop(); self.em.op(0x0B);
+                        self.em.lget(l); self.em.addr64(addr as i64); self.em.op(0x52);
+                        self.em.op(0x0D); self.em.u((slots.len() - i - 1) as u64);
+                        self.do_edge(x, Edge::Blk(k), stats);
+                    }
                     self.stack.pop(); self.em.op(0x0B);
+                    // Mutable tables and alternate bases can send us to another local label.
+                    for (&addr, &k) in &slots {
+                        let d = self.br_depth(x, Edge::Blk(k)).expect("table target label");
+                        self.em.lget(l); self.em.addr64(addr as i64); self.em.op(0x51);
+                        self.em.op(0x0D); self.em.u(d as u64);
+                    }
                     self.ind_tail(x, reg, stats);
                     return;
                 }

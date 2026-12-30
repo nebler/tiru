@@ -58,3 +58,10 @@ svc #0
 cset w0, eq
 mov x8, #93
 svc #0`, 1)
+
+// Change slot zero after translation. The loaded address must win.
+check(shared.replace('.rodata', '.data').replace('mov w0, #1', `
+  adr x9, .Ltable
+  ldr x8, [x9, #8]
+  str x8, [x9]
+  mov w0, #0`), 42)
