@@ -65,3 +65,10 @@ check(shared.replace('.rodata', '.data').replace('mov w0, #1', `
   ldr x8, [x9, #8]
   str x8, [x9]
   mov w0, #0`), 42)
+
+// Arm FPCR.RMode 01 requests rounding toward positive infinity.
+check(`mov x0, #0x400000
+msr fpcr, x0
+mov w0, #0
+mov x8, #93
+svc #0`, 70)

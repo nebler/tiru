@@ -708,6 +708,7 @@ export class LinuxHost {
 
   trap = (pc: bigint) => {
     if (pc === -1n) return this.parked?.poll();
+    if (pc === -2n) throw new Error("unsupported non-default Arm FPCR (rounding or floating-point control)");
     if (pc >> 62n === 1n) { this.o.onCoverage?.(Number(pc & 0xffffffffn)); return; }
     const n = Number(pc); const l = this.loaded.find((l) => n >= l.base && n < l.hi);
     throw new Error(`guest trap at 0x${pc.toString(16)}${l ? ` (${l.path}+0x${(n - l.base).toString(16)})` : ""}`);
