@@ -783,10 +783,11 @@ fn fix_irreducible(f: &mut Func) -> u32 {
         let d = f.blocks.len();
         f.blocks.push(Block { start: 0, end: 0, term: Term::Switch(entries.clone()), has_term_insn: false, succs: Vec::new() });
         let idx_of = |k: usize| entries.iter().position(|e| *e == k).map(|i| i as u32);
-        let mut tramp: HashMap<usize, usize> = HashMap::new();
         let nb = f.blocks.len();
         for bi in 0..nb {
             if bi == d { continue }
+            // A trampoline shared across the SCC boundary would itself become a second entry.
+            let mut tramp: HashMap<usize, usize> = HashMap::new();
             let fixe = |e: &mut Edge| { if let Edge::Blk(k) = *e { if let Some(i) = idx_of(k) { *e = Edge::Via(d, i) } } };
             let mut term = f.blocks[bi].term.clone();
             match &mut term {

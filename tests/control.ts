@@ -49,3 +49,4 @@ const shared = `
   .quad .Lcase0, .Lcase1
 `
 check(shared, 42)
+assert.equal(check(shared, 42, '--no-share-tables').dispatch_funcs, 0)
