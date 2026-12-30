@@ -2,7 +2,7 @@
 //
 //   node programs/fetch.ts                     build everything that is missing (downloads are sha256-checked)
 //   node programs/fetch.ts --force             rebuild everything
-//   node programs/fetch.ts --import <dir>      copy the round 6 binaries from a round6/ folder instead
+//   node programs/fetch.ts --import <dir>      copy prebuilt binaries from a folder instead
 //                                              (their sha256 must match programs/manifest.json)
 //   node programs/fetch.ts --only lua,neon     restrict to some programs
 //   TIRU_PROGRAMS=<dir>                        write to <dir> instead of programs/bin (tests/suite.ts reads the same variable)
@@ -98,7 +98,7 @@ const recipes: Record<string, Recipe> = {
     if (process.arch === "arm64") { sh("cargo", ["build", "--release"], crate); fs.copyFileSync(path.join(crate, "target/release/neontest"), path.join(bin, "neontest.native")); }
   },
 };
-// round 6 file names inside the round6/ folder
+// file names inside the --import folder
 const round6: Record<string, string[]> = {
   lua: ["browser/bin/lua.guest", "browser/bin/lua.native"], sqlite3: ["sqlite/bin/sqlite3.guest", "sqlite/bin/sqlite3.native"],
   jq: ["jq/bin/jq-rel.guest"], qjs: ["quickjs/bin/qjs.guest", "quickjs/bin/qjs.native"], ngqjs: ["quickjs/bin/ngqjs.guest", "quickjs/bin/ngqjs.native"],

@@ -175,7 +175,7 @@ CREATE TABLE functions(program TEXT, name TEXT, entry INT, arm64_insns INT, bloc
 }
 
 function copyUnkernel() {
-  const src = process.env.UNKERNEL_DIR ?? "node_modules/unkernel";
+  const src = process.env.UNKERNEL_DIR ?? path.join(root, "node_modules", "unkernel");
   const dst = path.join(site, "vendor", "unkernel");
   fs.rmSync(dst, { recursive: true, force: true });
   if (!fs.existsSync(path.join(src, "dist", "web.mjs"))) { log("unkernel not found: the race panel will show recorded numbers only"); return; }

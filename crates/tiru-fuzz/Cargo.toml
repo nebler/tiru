@@ -2,6 +2,7 @@
 name = "tiru-fuzz"
 version = "0.0.1"
 edition = "2021"
+license = "MIT"
 description = "differential fuzzers for tiru: random A64 instruction sequences and random C programs, native arm64 Linux vs translated"
 
 [dependencies]

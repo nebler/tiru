@@ -14,8 +14,8 @@ exceptions): every ELF file is translated once into its own position-independent
 
 The **showcase site** (`web/`) runs sqlite3, jq, Lua and QuickJS in a browser tab: interactive prompts, a jq
 playground, jq's 838 upstream tests and the other suite checks in-page, a side-by-side arm64 ↔ Wasm translation view,
-and a live race against an emulator. Correctness is checked by a differential suite of 3126 checks against native
-runs and by two differential fuzzers (`crates/tiru-fuzz`).
+and a live race against an emulator. Correctness is checked by a differential suite against native
+runs (most of its 8434 checks are single output lines of one SIMD test program) and by two differential fuzzers (`crates/tiru-fuzz`).
 
 ## Layout
 
@@ -40,7 +40,7 @@ reference outputs.
 ```sh
 cargo build --release
 node programs/fetch.ts                    # builds lua, sqlite3, qjs, ngqjs, neontest; downloads jq (sha256-pinned)
-                                          # or: node programs/fetch.ts --import <dir>
+                                          # or: node programs/fetch.ts --import <dir with prebuilt binaries>
 
 target/release/tiru programs/bin/lua.guest -o out/lua.wasm > out/lua.json
 node host/node.ts out/lua.wasm out/lua.json programs/bin/lua.guest -e 'print(_VERSION)'
@@ -167,6 +167,10 @@ function at the same interval without growing the Wasm stack.
 
 ## Current limits
 
+**tiru is experimental.** It still has known bugs that can give a wrong result without an error. Don't use it where
+a wrong answer matters. **It is not a security sandbox either:** the Node host gives guests your real files, `--root`
+can be escaped, and `getrandom` returns predictable bytes, so don't run untrusted programs or generate keys with it.
+
 - **Dynamic linking is musl only, Node only.** The guest's own `ld-musl` loads libraries; glibc's `ld.so` is untested.
   The browser host runs the four static programs; dynamic programs need the Node host's module cache (each new ELF
   is translated on first use, 1.5–3.5 s per MB of text). Details and the remaining gaps in docs/shared-libraries.md.
@@ -202,3 +206,7 @@ function at the same interval without growing the Wasm stack.
 Built in rounds of experiments (round 5: the translator on Lua; round 6: sqlite3, jq, QuickJS and the browser).
 After that, four branches were developed in parallel and merged into main in the order `fuzz`, `startup`, `shlib`,
 `showcase` (merge commits keep each branch's history; their messages say how the conflicts were resolved).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Vendored tests keep their own licences, see [THIRD-PARTY.md](THIRD-PARTY.md).
