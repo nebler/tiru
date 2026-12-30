@@ -1823,7 +1823,7 @@ fn unit_ctx<'a>(p: &'a Prog, u: &'a Unit, fidx: &'a HashMap<u64, u32>, opts: &'a
     // indexed dispatch: the table loads of blocks that end in an indexed table or jump to an indexed shared one
     let indexed_d: HashSet<usize> = u.f.blocks.iter().enumerate().filter(|(_, b)| matches!(b.term, Term::Table { reg: JT, ix: Some(_), .. })).map(|(k, _)| k).collect();
     for b in &u.f.blocks {
-        let want = match &b.term { Term::Table { ix: Some(_), .. } => true, Term::TableJump(_, Edge::Blk(d)) => indexed_d.contains(d), Term::TableJump(_, Edge::Tail(LOOP_FN)) => true, _ => false };
+        let want = match &b.term { Term::Table { ix: Some(_), .. } => true, Term::TableJump(_, Edge::Blk(d)) => indexed_d.contains(d), Term::TableJump(_, Edge::Tail(LOOP_FN) | Edge::Via(..)) => true, _ => false };
         if want && b.start != 0 { if let Some(&(r, _, ld)) = p.tables.get(&(b.end - 4)).and_then(|t| t.index.as_ref()) { if ld >= b.start && ld < b.end { c.stash.insert(ld, r); } } }
     }
     c
