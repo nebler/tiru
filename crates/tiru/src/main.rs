@@ -1104,7 +1104,7 @@ impl FlagFlow {
                 for a in (b.start..b.end).step_by(4) {
                     let i = info(a);
                     if let Some(s) = src { live[s] |= i.uses & FLAGS }
-                    if i.defs & FLAGS != 0 || matches!(i.ctl, Ctl::Svc) { src = None }
+                    if i.defs & FLAGS != 0 { src = None }
                     let (entry, output) = match i.ctl {
                         Ctl::Call(t) => first.get(&t).copied().unwrap_or(indirect),
                         Ctl::CallReg(_) => indirect,
@@ -1194,7 +1194,7 @@ impl<'a> FnCtx<'a> {
                         // a direct call stores what the callee may read; what it neither reads nor writes stays dirty
                         Ctl::Call(t) => { let c = self.callee(t); let dd = d | X30; self.flush.insert(a, (dd & c.reads) | self.p.flags.input(t)); d = dd & !c.reads & !c.writes & track }
                         Ctl::CallReg(_) => { self.flush.insert(a, d | X30 | self.p.flags.indirect); d = 0 }
-                        Ctl::Svc => { self.flush.insert(a, d); d = 0 }
+                        Ctl::Svc => { self.flush.insert(a, d | FLAGS); d = 0 }
                         _ => d |= inf.defs & track }
                     a += 4;
                 }
@@ -1262,7 +1262,7 @@ impl<'a> FnCtx<'a> {
                     match inf.ctl {
                         Ctl::Call(t) => { let rw = (rmask & self.callee(t).writes) | FLAGS; self.reload.insert(a, live & rw); live = (live & !rw) | (self.flush[&a] & !X30) }
                         Ctl::CallReg(r) => { self.reload.insert(a, live & (rmask | FLAGS)); live = (live & !rmask & !FLAGS) | (self.flush[&a] & !X30) | (1 << r) }
-                        Ctl::Svc => { self.reload.insert(a, live & 1); live = (live & !1 & !FLAGS) | self.flush[&a] | SVC_ARGS }
+                        Ctl::Svc => { self.reload.insert(a, live & 1); live = (live & !1) | self.flush[&a] | SVC_ARGS }
                         _ => live = inf.uses | (live & !inf.defs),
                     }
                 }
@@ -1424,11 +1424,11 @@ impl<'a> FnCtx<'a> {
                     let ji = self.p.info(j);
                     if !ji.ok { break }
                     if ji.raw { need = true } fut |= ji.cond_uses;
-                    if matches!(ji.ctl, Ctl::Call(_) | Ctl::CallReg(_)) {
+                    if matches!(ji.ctl, Ctl::Call(_) | Ctl::CallReg(_) | Ctl::Svc) {
                         need |= self.flush[&j] & FLAGS != 0;
                         killed = true; break
                     }
-                    if ji.defs & FLAGS != 0 || matches!(ji.ctl, Ctl::Svc) { killed = true; break }
+                    if ji.defs & FLAGS != 0 { killed = true; break }
                     j += 4;
                 }
                 if !killed && self.live_out[bi] & FLAGS != 0 { need = true }

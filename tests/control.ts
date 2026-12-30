@@ -50,3 +50,11 @@ const shared = `
 `
 check(shared, 42)
 assert.equal(check(shared, 42, '--no-share-tables').dispatch_funcs, 0)
+
+// Linux restores PSTATE after getpid.
+check(`cmp xzr, xzr
+mov x8, #172
+svc #0
+cset w0, eq
+mov x8, #93
+svc #0`, 1)
