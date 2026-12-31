@@ -20,6 +20,8 @@ const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 pub(crate) const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PHDR_SIZE: u16 = 56;
+/// Linux runs no file with more than 64 KiB of program headers
+const MAX_PHNUM: u16 = u16::MAX / PHDR_SIZE;
 
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
@@ -45,7 +47,10 @@ const STT_FUNC: u8 = 2;
 const STT_GNU_IFUNC: u8 = 10;
 const SYM_SIZE: usize = 24;
 const RELA_SIZE: usize = 24;
-/// longer symbol names are ignored, so that a string table without terminators cannot cost quadratic time
+/// Tables that overlap in the file could make a small one cost much memory and time. No well-formed file has its contents
+/// in tables or segments this many times over.
+const MAX_OVERLAP: u64 = 4;
+/// longer symbol names are ignored
 const MAX_NAME: usize = 1 << 16;
 
 /// an executable PT_LOAD layout wider than this must be at least a quarter code (see `Error::SparseText`)
@@ -112,7 +117,7 @@ pub(crate) struct Elf<'a> {
 
 #[derive(Clone)]
 struct Section<'a> {
-    name: Cow<'a, str>,
+    name: &'a [u8],
     ty: u32,
     flags: u64,
     addr: u64,
@@ -146,6 +151,9 @@ impl<'a> Elf<'a> {
         let shent = r.u16()?;
         let shnum = r.u16()?;
         let shstrndx = r.u16()?;
+        if phnum > MAX_PHNUM {
+            return Err(Error::Unsupported { field: "e_phnum", value: phnum.into(), expected: "at most 1170" });
+        }
         if phnum != 0 {
             expect("e_phentsize", phent.into(), PHDR_SIZE.into(), "56")?;
         }
@@ -194,10 +202,11 @@ impl<'a> Elf<'a> {
         }
         elf.relmap = elf.relative.iter().copied().collect();
         elf.read_sections();
+        elf.xsecs = merge(std::mem::take(&mut elf.xsecs));
         let unwind = eh_frame_hdr.map(|hdr| eh_frame::header(&elf, hdr)).unwrap_or_default();
         elf.fdes = unwind.functions;
         // stripped section headers: the program header still leads to .eh_frame
-        let section = elf.sections.iter().find(|s| s.name == ".eh_frame");
+        let section = elf.sections.iter().find(|s| s.name == b".eh_frame");
         elf.eh_frame = section.map(|s| (s.addr, s.addr.saturating_add(s.size))).or(unwind.eh_frame);
         // no .eh_frame_hdr (static glibc binaries), or without a table: walk .eh_frame itself
         if elf.fdes.is_empty() {
@@ -219,11 +228,25 @@ impl<'a> Elf<'a> {
         let code = || self.segs.iter().filter(|s| s.executable() && s.filesz > 0);
         let lo = code().map(|s| s.vaddr).min().ok_or(Error::NoExecutableSegment)?;
         let hi = code().map(|s| s.file_end()).max().ok_or(Error::NoExecutableSegment)?;
-        let (span, bytes) = (hi - lo, code().fold(0u64, |n, s| n.saturating_add(s.filesz)));
-        if span > SPARSE_TEXT_MIN && span / 4 > bytes {
+        // segments may share file contents
+        let bytes = code().fold(0u64, |n, s| n.saturating_add(s.filesz)).min(self.file_len());
+        let span = hi - lo;
+        if span > SPARSE_TEXT_MIN && span / 4 > bytes || usize::try_from(span).is_err() {
             return Err(Error::SparseText { span, code: bytes });
         }
         Ok((lo & !3, hi.saturating_add(3) & !3))
+    }
+
+    pub(crate) fn file_len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    /// how many bytes to read at most from tables that should not overlap
+    pub(crate) fn read_limit(&self) -> u64 {
+        MAX_OVERLAP * self.file_len()
+    }
+    /// whether `a` is in an executable section, if there are section headers
+    pub(crate) fn in_code_section(&self, a: u64) -> bool {
+        self.xsecs.is_empty() || find_range(&self.xsecs, a).is_some()
     }
 
     /// the end of the highest segment, where the heap starts
@@ -254,12 +277,14 @@ impl<'a> Elf<'a> {
         if let (Some((rela, size)), Some(&symtab), Some(&strtab)) =
             (table(DT_JMPREL, DT_PLTRELSZ), tags.get(&DT_SYMTAB), tags.get(&DT_STRTAB))
         {
+            let mut names = NameLimit(self.read_limit());
             for r in self.rela_at(rela, size) {
                 if r.ty != R_AARCH64_JUMP_SLOT {
                     continue;
                 }
                 let sym = symtab.wrapping_add(SYM_SIZE as u64 * u64::from(r.sym));
-                if let Some(name) = self.u32at(sym).and_then(|n| self.name_at(strtab.wrapping_add(n))) {
+                if let Some(name) = self.u32at(sym).and_then(|n| names.read(self.segment_from(strtab.wrapping_add(n))?))
+                {
                     self.jmpslots.insert(r.offset, name);
                 }
             }
@@ -283,8 +308,10 @@ impl<'a> Elf<'a> {
     /// covered address are relocated. The value is stored in place.
     fn read_relr(&mut self, addr: u64, size: u64) {
         let mut next = 0u64;
+        // each relocated word is in the file
+        let limit = self.relative.len() + (self.read_limit() / 8) as usize;
         for a in entries(addr, size, 8) {
-            let Some(entry) = self.u64at(a) else { break };
+            let Some(entry) = self.u64at(a).filter(|_| self.relative.len() < limit) else { break };
             if entry & 1 == 0 {
                 self.relative.extend(self.u64at(entry).map(|v| (entry, v)));
                 next = entry.wrapping_add(8);
@@ -299,6 +326,13 @@ impl<'a> Elf<'a> {
     }
 
     fn read_sections(&mut self) {
+        let mut names = NameLimit(self.read_limit());
+        let mut limit = self.read_limit();
+        let mut table = |elf: &Elf<'a>, s: &Section| {
+            let bytes = elf.file_range(s.off, s.size.min(limit));
+            limit -= bytes.len() as u64;
+            bytes
+        };
         for s in self.sections.clone() {
             match s.ty {
                 SHT_PROGBITS if s.flags & SHF_EXECINSTR != 0 => {
@@ -306,14 +340,14 @@ impl<'a> Elf<'a> {
                 }
                 // in a static binary: IRELATIVE (ifunc resolvers, called from apply_irel through blr)
                 SHT_RELA => {
-                    let rela = self.file_range(s.off, s.size).chunks_exact(RELA_SIZE);
+                    let rela = table(self, &s).chunks_exact(RELA_SIZE);
                     let rela = rela.filter_map(|c| Rela::read(&mut BinaryReader::new(c)).ok());
                     self.irel.extend(rela.filter(|r| r.ty == R_AARCH64_IRELATIVE).map(|r| r.addend));
                 }
                 SHT_SYMTAB | SHT_DYNSYM => {
-                    let strings = self.sections.get(s.link).map_or(&[][..], |t| self.file_range(t.off, u64::MAX));
-                    for c in self.file_range(s.off, s.size).chunks_exact(SYM_SIZE) {
-                        self.read_symbol(c, s.ty, strings);
+                    let strings = self.sections.get(s.link).map_or(&[][..], |t| self.file_range(t.off, t.size));
+                    for c in table(self, &s).chunks_exact(SYM_SIZE) {
+                        self.read_symbol(c, s.ty, strings, &mut names);
                     }
                 }
                 _ => {}
@@ -321,7 +355,7 @@ impl<'a> Elf<'a> {
         }
     }
 
-    fn read_symbol(&mut self, sym: &'a [u8], table: u32, strings: &'a [u8]) {
+    fn read_symbol(&mut self, sym: &'a [u8], table: u32, strings: &'a [u8], names: &mut NameLimit) {
         let mut r = BinaryReader::new(sym);
         let (Ok(name), Ok(info), Ok(_other), Ok(shndx), Ok(value)) = (r.u32(), r.u8(), r.u8(), r.u16(), r.u64()) else {
             return;
@@ -330,7 +364,7 @@ impl<'a> Elf<'a> {
             return;
         }
         if table == SHT_SYMTAB { &mut self.funcsyms } else { &mut self.dynfuncs }.push(value);
-        let name = strings.get(name as usize..).and_then(name_in).unwrap_or_default();
+        let name = strings.get(name as usize..).and_then(|s| names.read(s)).unwrap_or_default();
         if is_setjmp(&name) {
             self.setjmp_syms.push(value);
         }
@@ -352,8 +386,7 @@ impl<'a> Elf<'a> {
 
     /// the function range of the unwind tables that contains `a`
     pub(crate) fn fde_of(&self, a: u64) -> Option<(u64, u64)> {
-        let i = self.fdes.partition_point(|f| f.0 <= a).checked_sub(1)?;
-        Some(self.fdes[i]).filter(|f| a < f.1)
+        find_range(&self.fdes, a)
     }
 
     /// the file contents from address `a` to the end of its segment
@@ -382,9 +415,6 @@ impl<'a> Elf<'a> {
     pub(crate) fn u64at(&self, a: u64) -> Option<u64> {
         BinaryReader::new(self.bytes_at(a, 8)?).u64().ok()
     }
-    fn name_at(&self, a: u64) -> Option<Cow<'a, str>> {
-        name_in(self.segment_from(a)?)
-    }
 
     /// `size` bytes at file offset `off`, clamped to the end of the file
     fn file_range(&self, off: u64, size: u64) -> &'a [u8] {
@@ -407,10 +437,35 @@ fn entries(addr: u64, size: u64, step: u64) -> impl Iterator<Item = u64> {
     (0..size / step).map_while(move |k| addr.checked_add(k * step).filter(|a| a.checked_add(step).is_some()))
 }
 
-/// a NUL-terminated name as UTF-8 (malformed sequences become U+FFFD)
-fn name_in(bytes: &[u8]) -> Option<Cow<'_, str>> {
-    let bytes = &bytes[..bytes.len().min(MAX_NAME)];
-    BinaryReader::new(bytes).cstr().ok().map(String::from_utf8_lossy)
+/// the last of the sorted `ranges` that starts at or before `a`, if it contains `a`
+fn find_range(ranges: &[(u64, u64)], a: u64) -> Option<(u64, u64)> {
+    let i = ranges.partition_point(|r| r.0 <= a).checked_sub(1)?;
+    Some(ranges[i]).filter(|r| a < r.1)
+}
+/// sorted, disjoint ranges that cover the same addresses
+fn merge(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+/// how many more bytes of names to read: many symbols can have the same long name
+struct NameLimit(u64);
+
+impl NameLimit {
+    /// the NUL-terminated name at the start of `bytes` as UTF-8 (malformed sequences become U+FFFD)
+    fn read<'a>(&mut self, bytes: &'a [u8]) -> Option<Cow<'a, str>> {
+        let bytes = &bytes[..bytes.len().min(MAX_NAME).min(self.0 as usize)];
+        let name = BinaryReader::new(bytes).cstr();
+        self.0 -= name.as_ref().map_or(bytes.len(), |name| name.len()) as u64;
+        name.ok().map(String::from_utf8_lossy)
+    }
 }
 
 struct Phdr {
@@ -472,12 +527,14 @@ fn read_sections(bytes: &[u8], shoff: u64, shent: u16, shnum: u16, shstrndx: u16
         names.push(r.u32()?);
         let (ty, flags, addr, off, size, link) = (r.u32()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u32()?);
         r.skip(20)?; // sh_info, sh_addralign, sh_entsize
-        sections.push(Section { name: Cow::default(), ty, flags, addr, off, size, link: link as usize });
+        sections.push(Section { name: &[], ty, flags, addr, off, size, link: link as usize });
     }
     if let Some(strings) = sections.get(usize::from(shstrndx)).map(|s| s.off) {
         for (s, name) in sections.iter_mut().zip(names) {
-            let start = strings.saturating_add(name.into()).min(bytes.len() as u64);
-            s.name = name_in(&bytes[start as usize..]).unwrap_or_default();
+            let start = strings.saturating_add(name.into()).min(bytes.len() as u64) as usize;
+            // long enough for the names that matter
+            let name = &bytes[start..bytes.len().min(start + 64)];
+            s.name = BinaryReader::new(name).cstr().unwrap_or_default()
         }
     }
     Ok(sections)
@@ -535,7 +592,8 @@ mod tests {
 
     #[test]
     fn header_fields_that_reach_past_the_file() {
-        assert!(matches!(error(&put(file(), E_PHNUM, [0xFF; 2])), Error::Truncated { .. }));
+        assert!(matches!(error(&put(file(), E_PHNUM, 1170u16.to_le_bytes())), Error::Truncated { .. }));
+        assert!(matches!(error(&put(file(), E_PHNUM, 1171u16.to_le_bytes())), Error::Unsupported { value: 1171, .. }));
         assert!(matches!(error(&put(file(), E_PHOFF, [0xFF; 8])), Error::Truncated { .. }));
         assert!(matches!(error(&put(file(), P_OFFSET, [0xFF; 8])), Error::BadSegment { index: 0, .. }));
         assert!(matches!(error(&put(file(), P_VADDR, [0xFF; 8])), Error::BadSegment { index: 0, .. }));
@@ -552,6 +610,75 @@ mod tests {
             assert!(elf.sections.is_empty() && elf.xsecs.is_empty(), "{shoff:#x}");
             assert_eq!(elf.text_range().unwrap(), (TEXT, TEXT + 8));
         }
+    }
+
+    /// a file with these program headers (type, flags, offset, address, file size) and then `contents`
+    fn with_headers(headers: &[(u32, u32, u64, u64, u64)], contents: &[u8]) -> Vec<u8> {
+        let mut out = put(file()[..64].to_vec(), E_PHNUM, (headers.len() as u16).to_le_bytes());
+        for &(ty, flags, off, addr, size) in headers {
+            out.extend([ty, flags].map(u32::to_le_bytes).concat());
+            out.extend([off, addr, addr, size, size, 8].map(u64::to_le_bytes).concat());
+        }
+        out.extend(contents);
+        out
+    }
+
+    /// 1000 executable segments with the same 64 KiB: together they look like 64 MiB of code in a 256 MiB range
+    #[test]
+    fn segments_that_share_their_contents_count_once() {
+        let size = 1 << 16;
+        let headers: Vec<_> = (0..1000).map(|k| (PT_LOAD, PF_X, 0, k << 18, size)).collect();
+        let bytes = with_headers(&headers, &vec![0; size as usize]);
+        let elf = Elf::parse(&bytes).unwrap();
+        let Err(Error::SparseText { span, code }) = elf.text_range() else { panic!("accepted") };
+        assert_eq!((span, code), ((999 << 18) + size, bytes.len() as u64));
+        assert!(crate::translate(&bytes, &crate::Config::default()).is_err());
+    }
+
+    #[test]
+    fn data_segments_that_share_their_contents_are_read_a_few_times() {
+        let mut contents = [RET.to_le_bytes(), [0; 4]].concat();
+        let code = 64 + 56 * 1001;
+        contents.extend(TEXT.to_le_bytes().repeat(1000));
+        let mut headers = vec![(PT_LOAD, PF_X, code, TEXT, 8)];
+        headers.extend((0..1000).map(|k| (PT_LOAD, 0, code + 8, DATA + (k << 16), 8000)));
+        let bytes = with_headers(&headers, &contents);
+        let text = crate::scan::Text::scan(Elf::parse(&bytes).unwrap()).unwrap();
+        let found = text.data_pointers().len();
+        assert!((1000..bytes.len()).contains(&found), "{found}");
+    }
+
+    /// pairs of an address, always the same one, and a bitmap of 63 words after it
+    #[test]
+    fn relative_relocations_are_limited_by_the_file_size() {
+        let (table, pairs) = (64 + 56, 2048);
+        let size = table + 16 * pairs;
+        let contents = [0, u64::MAX].map(u64::to_le_bytes).concat().repeat(pairs as usize);
+        let bytes = with_headers(&[(PT_LOAD, 0, 0, 0, size)], &contents);
+        let mut elf = Elf::parse(&bytes).unwrap();
+        elf.read_relr(table, 16 * pairs);
+        let limit = elf.read_limit() / 8;
+        assert!(64 * pairs > 2 * limit);
+        assert!((limit..limit + 64).contains(&(elf.relative.len() as u64)));
+    }
+
+    #[test]
+    fn names_are_limited_by_the_file_size() {
+        let mut names = NameLimit(10);
+        assert_eq!(names.read(b"abc\0").as_deref(), Some("abc"));
+        assert_eq!(names.read(b"abcdef\0").as_deref(), Some("abcdef"));
+        assert_eq!(names.read(b"ab\0"), None);
+        assert_eq!(names.read(b"\0"), None);
+    }
+
+    #[test]
+    fn executable_sections_are_merged() {
+        assert_eq!(merge(vec![(8, 12), (0, 4), (3, 6), (0, 2), (12, 16), (20, 24)]), [(0, 6), (8, 16), (20, 24)]);
+        let ranges = [(0, 6), (8, 16)];
+        assert_eq!(
+            [0, 5, 6, 8, 15, 16].map(|a| find_range(&ranges, a).is_some()),
+            [true, true, false, true, true, false]
+        );
     }
 
     #[test]

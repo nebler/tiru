@@ -77,12 +77,16 @@ impl<'a> BinaryReader<'a> {
         Err(Error::Leb128 { offset: start as u64 })
     }
 
-    /// signed LEB128 of at most ten bytes
+    /// signed LEB128; more bits than fit in 64 are an error
     pub(crate) fn sleb128(&mut self) -> Result<i64, Error> {
         let start = self.pos;
         let mut v = 0i64;
         for shift in (0..64).step_by(7) {
             let b = self.u8()?;
+            // the tenth byte has the sign bit and copies of it
+            if shift == 63 && !matches!(b, 0 | 0x7F) {
+                break;
+            }
             v |= i64::from(b & 0x7F) << shift;
             if b & 0x80 == 0 {
                 let used = shift + 7;
@@ -154,6 +158,11 @@ mod tests {
         assert_eq!(s(&[0x3f]), Ok(63));
         assert_eq!(s(&[0x40]), Ok(-64));
         assert_eq!(s(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f]), Ok(i64::MIN));
+        assert_eq!(s(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]), Ok(i64::MAX));
+        for last in [0x01, 0x40, 0x7e, 0x80, 0xff] {
+            let bytes = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, last, 0];
+            assert_eq!(s(&bytes), Err(Error::Leb128 { offset: 0 }), "{last:#x}");
+        }
     }
 
     #[test]

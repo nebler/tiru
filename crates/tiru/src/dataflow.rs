@@ -595,7 +595,7 @@ mod tests {
             assert_eq!(of(at(3)).writes, x(&[6, 7]));
             assert_eq!(of(at(3)).reads, x(&[30]));
             assert_eq!(of(at(0)).writes, x(&[6, 7, 8, 30]));
-            assert_eq!(of(at(0)).reads, x(&[7]) | of(at(0)).reads & x(&[30]));
+            assert_eq!(of(at(0)).reads, x(&[7, 30]));
         });
     }
 
@@ -613,6 +613,19 @@ mod tests {
             let mut callee = Flow::analyze(prog, &funcs[1], None, None, 0);
             callee.flush_everything(prog, &funcs[1]);
             assert_eq!(callee.term_flush[0], x(&[0, 30]) | (1 << R_Z));
+        });
+    }
+
+    /// a callee may change x30: it is reloaded where the caller reads it after the call
+    #[test]
+    fn flushing_everything_reloads_a_live_x30() {
+        let code = [bl(2), RET, RET];
+        let cfg = Config { eager_flush: true, ..Config::default() };
+        with_prog(&TestElf::new(&code).build(), &cfg, |prog, funcs| {
+            let mut f = Flow::analyze(prog, &funcs[0], None, None, 0);
+            assert_eq!(f.reload[&at(0)] & x(&[30]), x(&[30]));
+            f.flush_everything(prog, &funcs[0]);
+            assert_eq!(f.reload[&at(0)] & x(&[30]), x(&[30]));
         });
     }
 }

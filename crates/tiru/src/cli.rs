@@ -18,14 +18,27 @@ const USAGE: &str = "usage: tiru <elf> [-o out.wasm] [--map map.json] [--no-name
 #[derive(Debug)]
 enum CliError {
     Usage(String),
-    Io { action: &'static str, path: PathBuf, source: std::io::Error },
-    Translate { path: PathBuf, source: Error },
+    /// a file with invalid contents
+    Contents {
+        path: PathBuf,
+        what: String,
+    },
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Translate {
+        path: PathBuf,
+        source: Error,
+    },
 }
 
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CliError::Usage(what) => write!(f, "{what}\n{USAGE}"),
+            CliError::Contents { path, what } => write!(f, "{}: {what}", path.display()),
             CliError::Io { action, path, source } => write!(f, "cannot {action} {}: {source}", path.display()),
             CliError::Translate { path, source } => write!(f, "{}: {source}", path.display()),
         }
@@ -115,8 +128,11 @@ fn debug(list: &str) -> Result<Debug, CliError> {
             "summaries" => debug.summaries = true,
             "functions" => debug.functions = true,
             _ => {
-                let entry = item.strip_prefix("blocks=").map(|a| a.trim_start_matches("0x"));
-                let entry = entry.and_then(|a| u64::from_str_radix(a, 16).ok());
+                let entry = item.strip_prefix("blocks=").map(|a| {
+                    let digits = a.strip_prefix("0x").or_else(|| a.strip_prefix("0X")).unwrap_or(a);
+                    u64::from_str_radix(digits, 16)
+                });
+                let entry = entry.and_then(Result::ok);
                 let unknown = || CliError::Usage(format!("--debug does not know {item}"));
                 debug.blocks = Some(entry.ok_or_else(unknown)?)
             }
@@ -130,7 +146,8 @@ fn coverage_words(path: &Path) -> Result<BTreeSet<u32>, CliError> {
     let read = std::fs::read_to_string(path);
     let text = read.map_err(|source| CliError::Io { action: "read", path: path.into(), source })?;
     let word = |w: &str| {
-        u32::from_str_radix(w, 16).map_err(|_| CliError::Usage(format!("{}: {w} is not a hex word", path.display())))
+        let invalid = |_| CliError::Contents { path: path.into(), what: format!("{w} is not a hex word") };
+        u32::from_str_radix(w, 16).map_err(invalid)
     };
     text.split_whitespace().map(word).collect()
 }
@@ -147,7 +164,8 @@ fn translate_file(args: Args) -> Result<(), CliError> {
         std::fs::write(path, bytes).map_err(|source| CliError::Io { action: "write", path: path.into(), source })
     };
     // the coverage list can also come from the environment (host/node.ts)
-    if let Some(path) = coverage.or_else(|| std::env::var_os("TIRU_COV").map(PathBuf::from)) {
+    let from_env = || std::env::var_os("TIRU_COV").filter(|path| !path.is_empty()).map(PathBuf::from);
+    if let Some(path) = coverage.or_else(from_env) {
         cfg.coverage = coverage_words(&path)?
     }
     cfg.clock = clock;
@@ -238,7 +256,20 @@ mod tests {
         let a = parse_strs(&["a.elf", "--debug", "tables,blocks=0x4010,reentry"]).unwrap().unwrap();
         assert!(a.cfg.debug.tables && a.cfg.debug.reentry && !a.cfg.debug.branches);
         assert_eq!(a.cfg.debug.blocks, Some(0x4010));
+        let blocks = |arg| parse_strs(&["a.elf", "--debug", arg]).map(|a| a.unwrap().cfg.debug.blocks);
+        assert_eq!(blocks("blocks=0X4010").unwrap(), Some(0x4010));
+        assert_eq!(blocks("blocks=4010").unwrap(), Some(0x4010));
+        assert!(blocks("blocks=0x0x4010").is_err());
         assert_eq!(usage_error(&["a.elf", "--debug", "tables,blcoks=1"]), "--debug does not know blcoks=1");
+    }
+
+    #[test]
+    fn a_bad_coverage_file_is_not_a_usage_error() {
+        let path = std::env::temp_dir().join(format!("tiru-coverage-{}", std::process::id()));
+        std::fs::write(&path, "d65f03c0\nxyz\n").unwrap();
+        let error = coverage_words(&path).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(&error, CliError::Contents { what, .. } if what == "xyz is not a hex word"), "{error}");
     }
 
     #[test]

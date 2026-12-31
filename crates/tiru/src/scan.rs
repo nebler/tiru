@@ -86,10 +86,7 @@ impl<'a> Text<'a> {
 
     /// whether `a` is the address of an instruction word (in an executable section, if there are section headers)
     pub(crate) fn intext(&self, a: u64) -> bool {
-        a >= self.lo
-            && a < self.hi
-            && a & 3 == 0
-            && (self.elf.xsecs.is_empty() || self.elf.xsecs.iter().any(|r| a >= r.0 && a < r.1))
+        a >= self.lo && a < self.hi && a & 3 == 0 && self.elf.in_code_section(a)
     }
     /// whether `a` is the address of a supported instruction
     pub(crate) fn is_code(&self, a: u64) -> bool {
@@ -124,9 +121,11 @@ impl<'a> Text<'a> {
             return self.elf.relative.iter().copied().filter(|&(_, v)| self.is_code(v)).collect();
         }
         let mut out = Vec::new();
+        let mut words = self.elf.read_limit() / 8;
         for s in self.elf.segs.iter().filter(|s| !s.executable()) {
             let mut a = s.vaddr.saturating_add(7) & !7;
-            while let Some(v) = self.elf.u64at(a) {
+            while let Some(v) = self.elf.u64at(a).filter(|_| words > 0) {
+                words -= 1;
                 if self.is_code(v) {
                     out.push((a, v));
                 }
@@ -192,6 +191,8 @@ pub(crate) struct Seeds {
     pub(crate) halt_after: HashSet<u64>,
     /// return address of a call -> the landing pad that handles an exception from it
     pub(crate) pads: HashMap<u64, u64>,
+    /// those landing pads
+    pub(crate) landing_pads: HashSet<u64>,
     /// entries inside a function's activation: return addresses of setjmp, and landing pads
     pub(crate) continuations: HashSet<u64>,
     pub(crate) counts: SeedCounts,
@@ -351,6 +352,7 @@ impl Seeds {
                 self.counts.landing_pads += 1
             }
             self.continuations.insert(p.pad);
+            self.landing_pads.insert(p.pad);
             for k in text.range((p.start, p.end)) {
                 if matches!(text.infos[k].ctl, Ctl::Call(_) | Ctl::CallReg(_)) {
                     self.pads.insert(text.addr(k) + 4, p.pad);

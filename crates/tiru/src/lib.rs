@@ -12,7 +12,7 @@
 //! - `module` puts the Wasm module together (`wasm` has the encoding); `map` and `stats` describe the result.
 #![warn(unreachable_pub)]
 // see clippy.toml
-#![deny(clippy::disallowed_methods)]
+#![deny(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod cfg;
 mod config;
 mod dataflow;
@@ -37,9 +37,6 @@ mod tests;
 mod testutil;
 mod types;
 mod wasm;
-
-#[cfg(target_arch = "wasm32")]
-mod browser;
 
 pub use config::{Config, Debug, REENTRY_PERIOD};
 pub use error::Error;

@@ -636,12 +636,14 @@ impl<'a> Emitter<'a> {
     fn after_call(&mut self, b: &Block, a: u64, x30_is_ret: bool) {
         let start = self.em.c.len();
         self.catch_unwinder(a + 4);
-        let leaves = a == b.last() && self.continues_elsewhere(b);
-        if !leaves {
+        let ends = a == b.last() && matches!(b.term, Term::Halt);
+        if !(ends && self.landing_pad_follows(b)) {
             self.check_return(a + 4, x30_is_ret)
         }
         self.em.span(start, Glue::ReturnCheck);
-        self.reload(self.plan.flow.reload[&a]);
+        if !ends {
+            self.reload(self.plan.flow.reload[&a])
+        }
         self.em.fsrc = FSrc::None
     }
 
@@ -734,18 +736,19 @@ impl<'a> Emitter<'a> {
                 self.indirect_tail(x, l)
             }
             Term::Trap => self.trap(b.last()),
-            // after a call that should not return; `body` left out the return check if other code follows it
-            Term::Halt if self.continues_elsewhere(b) => self.em.return_(),
+            // after a call that should not return; `body` left out the return check if a landing pad follows it
+            Term::Halt if self.landing_pad_follows(b) => self.em.return_(),
             Term::Halt => self.trap(b.last()),
             Term::Switch(targets) => self.switch(x, targets),
         }
     }
 
-    /// Whether the code after the call that ends `b` (a `Term::Halt` block) is an entry point of its own, such as a landing
-    /// pad after `throw;` or the next function. Then the guest pc after the call always leads to other code, also when
-    /// it is the return address.
-    fn continues_elsewhere(&self, b: &Block) -> bool {
-        matches!(b.term, Term::Halt) && self.plan.prog.index.contains_key(&b.end)
+    /// Whether a landing pad follows the call that ends `b`, a `Term::Halt` block (`throw;` is often the last call before
+    /// one). Then the guest pc after the call can be its return address without the call having returned: an unwinder that
+    /// restores the context with RET goes to that pad for an older activation of the function, which may be recursive.
+    /// This activation has to return, too. (A pad of this very call was already caught by `catch_unwinder`.)
+    fn landing_pad_follows(&self, b: &Block) -> bool {
+        self.plan.prog.seeds.landing_pads.contains(&b.end)
     }
     /// stop the program with an error at the instruction at `a`
     fn trap(&mut self, a: u64) {
@@ -1039,7 +1042,7 @@ mod tests {
     use crate::config::Config;
     use crate::lift::G_BASE;
     use crate::reentry;
-    use crate::testutil::{asm::*, with_prog, TestElf, TEXT};
+    use crate::testutil::{asm::*, unwind_tables, with_prog, TestElf, DATA, TEXT};
 
     /// the code of the function at instruction `k`
     fn body(elf: &TestElf, cfg: &Config, k: u64) -> Vec<u8> {
@@ -1076,16 +1079,38 @@ mod tests {
         assert!(contains(&body(&elf, &Config::default(), 0), &trap_at(TEXT)));
     }
 
-    /// The word after the call is a function's entry (it could be a landing pad): the return address is a valid place to
-    /// continue, and only the caller can go there.
+    /// also if another function starts right after the call
     #[test]
-    fn code_after_a_call_that_does_not_return_is_left_to_the_caller() {
-        let body = body(&TestElf::new(&[bl(1), b(0)]), &Config::default(), 0);
-        assert!(!contains(&body, &trap_at(TEXT)));
-        assert!(body.ends_with(&code(|c| {
-            c.return_();
-            c.op(op::END)
-        })));
+    fn a_call_before_an_unrelated_function_traps_if_it_returns() {
+        let elf = TestElf::new(&[bl(1), b(0)]);
+        with_prog(&elf.build(), &Config::default(), |prog, _| assert!(prog.index.contains_key(&(TEXT + 4))));
+        assert!(contains(&body(&elf, &Config::default(), 0), &trap_at(TEXT)));
+    }
+
+    /// An unwinder can go to the pad for an older activation of the function while this one is at the call, so this one
+    /// returns whatever the pc is.
+    #[test]
+    fn a_call_before_a_landing_pad_returns() {
+        // f(n): if n == 0, throw (1); otherwise call (3), which the pad (2) protects
+        let code_words = [cbz(0, 3), bl(4), RET, bl(3), RET, b(0), RET];
+        let lsda = [0xFF, 0xFF, 0x01, 4, 12, 4, 8, 0];
+        let unwind = unwind_tables(&[(TEXT, TEXT + 20, Some(DATA))]);
+        let elf = TestElf::new(&code_words).data(&lsda).unwind(unwind);
+        with_prog(&elf.build(), &Config::default(), |prog, _| {
+            assert_eq!(prog.seeds.landing_pads, [TEXT + 8].into());
+            assert_eq!(prog.seeds.pads, [(TEXT + 16, TEXT + 8)].into());
+        });
+        for eager_flush in [false, true] {
+            let body = body(&elf, &Config { eager_flush, ..Config::default() }, 0);
+            assert!(!contains(&body, &trap_at(TEXT + 4)));
+            // the call to the function at 5, and nothing but the return after it
+            let throw = with_prog(&elf.build(), &Config::default(), |prog, _| prog.index[&(TEXT + 20)]);
+            let call = code(|c| {
+                c.call(throw);
+                c.return_()
+            });
+            assert!(contains(&body, &call));
+        }
     }
 
     #[test]

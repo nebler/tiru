@@ -17,9 +17,9 @@ extern "C" fn input(len: usize) -> *mut u8 {
 
 #[no_mangle]
 extern "C" fn compile(cooperative: u32) {
-    let cfg = crate::Config { cooperative: cooperative != 0, ..Default::default() };
+    let cfg = tiru::Config { cooperative: cooperative != 0, ..Default::default() };
     // the page checks the file before it calls; an error it did not foresee traps, which it reports as a failure
-    let out = match crate::translate(&INPUT.take(), &cfg) {
+    let out = match tiru::translate(&INPUT.take(), &cfg) {
         Ok(out) => out,
         Err(e) => panic!("{e}"),
     };
