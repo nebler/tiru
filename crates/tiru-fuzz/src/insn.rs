@@ -125,17 +125,29 @@ fn run_marked_wave(
     Ok(out)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchResolution {
+    pub cases: Vec<Vec<CaseResult>>,
+    /// Sub-ranges `(batch_idx, start, end)` whose combined ELF reproducibly failed at the module
+    /// level (no start marker) even though all bisected sub-ranges passed.
+    pub batch_failures: Vec<(usize, usize, usize)>,
+}
+
 /// Resolve a set of batches through one or more waves:
 /// - If a wave returns no start marker at all (`row[0].tiru == RunState::NotRun`), that indicates a
 ///   module-level failure (invalid Wasm, Node crash, or timeout before case 0 started). Rather than
 ///   blaming case 0, bisect the range into halves until any offending single case is isolated.
+/// - If all descendants of a bisected parent pass and `check_batch_failures` is true, rerun the
+///   smallest such parent range once to rule out a transient fault; if it still produces no start
+///   marker (or fails), record it in `batch_failures` so batch-level bugs are never dropped.
 /// - If case `k` started and trapped (`RunState::Trapped`), leaving `k+1..` as `RunState::NotRun`,
 ///   and `resume_traps` is true, rerun `k+1..` in a continuation wave.
 pub(crate) fn resolve_batches_with<F>(
     batches: &[Vec<Case>],
     resume_traps: bool,
+    check_batch_failures: bool,
     mut run_wave: F,
-) -> Result<Vec<Vec<CaseResult>>, String>
+) -> Result<BatchResolution, String>
 where
     F: FnMut(&str, &[&[Case]]) -> Result<Vec<Vec<CaseResult>>, String>,
 {
@@ -157,6 +169,7 @@ where
         .filter(|(_, cases)| !cases.is_empty())
         .map(|(b, cases)| (b, 0, cases.len()))
         .collect();
+    let mut bisected: Vec<(usize, usize, usize)> = Vec::new();
 
     let mut wave = 0usize;
     while !pending.is_empty() {
@@ -185,6 +198,7 @@ where
                         slot: row[0].slot,
                     };
                 } else {
+                    bisected.push((b, start, end));
                     let mid = start + len / 2;
                     next_pending.push((b, start, mid));
                     next_pending.push((b, mid, end));
@@ -214,7 +228,35 @@ where
         pending = next_pending;
         wave += 1;
     }
-    Ok(res)
+
+    let mut batch_failures = Vec::new();
+    if check_batch_failures && !bisected.is_empty() {
+        // Inspect smallest bisected ranges first so a minimal failing sub-batch is reported
+        // without redundantly re-checking its enclosing ancestors.
+        bisected.sort_by_key(|&(b, start, end)| (end - start, b, start));
+        for (idx, (b, start, end)) in bisected.into_iter().enumerate() {
+            if res[b][start..end].iter().any(fails) {
+                continue;
+            }
+            if batch_failures
+                .iter()
+                .any(|&(fb, fs, fe)| fb == b && fs >= start && fe <= end)
+            {
+                continue;
+            }
+            let rerun = run_wave(&format!("recheck{idx}_b"), &[&batches[b][start..end]])?;
+            if let Some(row) = rerun.first() {
+                if !row.is_empty() && (row[0].tiru == RunState::NotRun || row.iter().any(fails)) {
+                    batch_failures.push((b, start, end));
+                }
+            }
+        }
+    }
+
+    Ok(BatchResolution {
+        cases: res,
+        batch_failures,
+    })
 }
 
 /// Run batches of cases (one ELF each) natively and translated.
@@ -222,16 +264,20 @@ fn run_batches_inner(
     dir: &Path,
     batches: &[Vec<Case>],
     resume_traps: bool,
-) -> Result<Vec<Vec<CaseResult>>, String> {
-    resolve_batches_with(batches, resume_traps, |prefix, slices| {
-        run_marked_wave(dir, prefix, slices)
-    })
+    check_batch_failures: bool,
+) -> Result<BatchResolution, String> {
+    resolve_batches_with(
+        batches,
+        resume_traps,
+        check_batch_failures,
+        |prefix, slices| run_marked_wave(dir, prefix, slices),
+    )
 }
 
 /// Run several batches of cases (one ELF each) natively and translated, resuming past tiru traps
-/// and bisecting module-level failures.
-pub fn run_batches(dir: &Path, batches: &[Vec<Case>]) -> Result<Vec<Vec<CaseResult>>, String> {
-    run_batches_inner(dir, batches, true)
+/// and bisecting/recording module-level failures.
+pub fn run_batches(dir: &Path, batches: &[Vec<Case>]) -> Result<BatchResolution, String> {
+    run_batches_inner(dir, batches, true, true)
 }
 
 /// Select the shortest candidate from a round that both failed in the batch and is confirmed to
@@ -293,7 +339,13 @@ pub fn minimize(c: &Case, dir: &Path) -> Result<Case, String> {
         if cands.is_empty() {
             break;
         }
-        let res = run_batches_inner(&dir.join(format!("min{round}")), &[cands.clone()], false)?;
+        let res = run_batches_inner(
+            &dir.join(format!("min{round}")),
+            &[cands.clone()],
+            false,
+            false,
+        )?
+        .cases;
         match pick_confirmed_candidate(&cands, &res[0], rerun_one)? {
             Some(b) => cur = b,
             None => break,
@@ -359,7 +411,8 @@ pub fn report(c: &Case, min: Option<&Case>, p: &CaseResult) -> String {
 pub fn rerun_one(c: &Case) -> Result<CaseResult, String> {
     let dir =
         std::env::temp_dir().join(format!("tiru-fuzz-one-{}-{:x}", std::process::id(), c.seed));
-    let r = run_batches_inner(&dir, &[vec![c.clone()]], false).map(|mut v| v.remove(0).remove(0));
+    let r = run_batches_inner(&dir, &[vec![c.clone()]], false, false)
+        .map(|mut v| v.cases.remove(0).remove(0));
     let _ = std::fs::remove_dir_all(&dir);
     r
 }
@@ -417,8 +470,44 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
         let expected_in_round: usize = batches.iter().map(Vec::len).sum();
         total_expected += expected_in_round;
         let dir = o.out.join(format!("round{round}"));
-        let res = run_batches(&dir, &batches)?;
+        let resolved = run_batches(&dir, &batches)?;
+        let res = &resolved.cases;
         let mut round_fail = false;
+        for &(b, start, end) in &resolved.batch_failures {
+            nfail += 1;
+            round_fail = true;
+            let slice = &batches[b][start..end];
+            let tag = format!("batch-{:016x}-{}..{}", slice[0].seed, start, end);
+            let elf_path = fdir.join(format!("{tag}.elf"));
+            let txt_path = fdir.join(format!("{tag}.txt"));
+            std::fs::write(&elf_path, build_marked(slice)).map_err(|e| e.to_string())?;
+            let mut txt = format!(
+                "batch-level module failure in batch {b} cases {start}..{end} ({} cases)\n\
+                 tiru produced no start marker when these cases were combined, even though smaller slices passed.\n\
+                 saved ELF: {}\n",
+                slice.len(),
+                elf_path.display()
+            );
+            for (i, c) in slice.iter().enumerate() {
+                txt.push_str(&format!(
+                    "  case {} (seed {:#x}, len {}):\n",
+                    start + i,
+                    c.seed,
+                    c.seq.len()
+                ));
+                for l in listing(c) {
+                    txt.push_str("    ");
+                    txt.push_str(&l);
+                    txt.push('\n');
+                }
+            }
+            std::fs::write(&txt_path, &txt).map_err(|e| e.to_string())?;
+            println!(
+                "FAIL (batch-level module failure) {}\n{}",
+                txt_path.display(),
+                txt
+            );
+        }
         for (b, cases) in batches.iter().enumerate() {
             for (k, c) in cases.iter().enumerate() {
                 let p = &res[b][k];
@@ -445,7 +534,10 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                     // passes AND the case contains an `excl-store` where ONLY that store-exclusive's status
                     // register (and optionally its memory) differed with native == 1, tiru == 0.
                     let again = run_batches(&dir.join(format!("again{b}")), &batches[b..b + 1])?;
-                    if !fails(&again[0][k]) && is_excl_status_only_diff(c, p) {
+                    if !fails(&again.cases[0][k])
+                        && again.batch_failures.is_empty()
+                        && is_excl_status_only_diff(c, p)
+                    {
                         nfail -= 1;
                         nflaky += 1;
                         let _ = std::fs::remove_file(&f);
@@ -458,7 +550,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                         );
                         continue;
                     }
-                    if !fails(&again[0][k]) {
+                    if !fails(&again.cases[0][k]) && again.batch_failures.is_empty() {
                         println!(
                             "FAIL (non-deterministic, NOT spurious store-exclusive) {}\n{}",
                             f.display(),

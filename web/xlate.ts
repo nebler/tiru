@@ -114,7 +114,8 @@ class Pane {
     this.first = first; this.last = last;
     this.win.style.top = `${first * ROW}px`;
     if (overlap) {
-      // Reuse existing DOM nodes in the overlapping window so focused links/buttons are never destroyed.
+      // Reuse existing DOM nodes in the overlapping window so a focused link/button stays
+      // intact as long as its row remains within the rendered overscan window.
       for (let i = prevFirst; i < first; i++) this.win.firstElementChild?.remove();
       for (let i = last; i < prevLast; i++) this.win.lastElementChild?.remove();
       if (first < prevFirst) {

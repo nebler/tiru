@@ -232,7 +232,7 @@ fn module_level_failure_bisects_and_minimize_confirms_winner() {
 
     // Simulate a module-level failure (empty tiru output -> all NotRun, no start marker)
     // whenever the slice contains case 5 (e.g. invalid Wasm emitted for case 5).
-    let resolved = resolve_batches_with(&[batch.clone()], true, |_prefix, slices| {
+    let resolved = resolve_batches_with(&[batch.clone()], true, true, |_prefix, slices| {
         Ok(slices
             .iter()
             .map(|cases| {
@@ -256,7 +256,8 @@ fn module_level_failure_bisects_and_minimize_confirms_winner() {
     .unwrap();
 
     // Case 5 alone must be isolated as Trapped; cases 0..5 and 6..8 must all pass (no cascade).
-    for (k, cr) in resolved[0].iter().enumerate() {
+    assert!(resolved.batch_failures.is_empty());
+    for (k, cr) in resolved.cases[0].iter().enumerate() {
         if k == 5 {
             assert_eq!(cr.tiru, RunState::Trapped, "case 5 should be isolated");
             assert!(fails(cr));
@@ -300,6 +301,72 @@ fn module_level_failure_bisects_and_minimize_confirms_winner() {
     })
     .unwrap();
     assert_eq!(picked.map(|c| c.seed), Some(c_real.seed));
+}
+
+#[test]
+fn batch_level_module_failure_is_not_dropped() {
+    let batch: Vec<Case> = (0..8u64)
+        .map(|s| Case::gen(s, 4, &["int".into()]))
+        .collect();
+    let ok_rec = vec![0x55u8; REC];
+
+    // 1) Reproducible batch-level failure: full 8-case ELF produces no start marker (NotRun),
+    //    while every smaller bisected slice passes. Must be reported in `batch_failures`.
+    let resolved = resolve_batches_with(&[batch.clone()], true, true, |_prefix, slices| {
+        Ok(slices
+            .iter()
+            .map(|cases| {
+                let bad = cases.len() == 8;
+                cases
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, _)| CaseResult {
+                        native: RunState::Done(ok_rec.clone()),
+                        tiru: if bad {
+                            RunState::NotRun
+                        } else {
+                            RunState::Done(ok_rec.clone())
+                        },
+                        slot,
+                    })
+                    .collect()
+            })
+            .collect())
+    })
+    .unwrap();
+    assert_eq!(resolved.batch_failures, vec![(0, 0, 8)]);
+    assert!(resolved.cases[0].iter().all(|cr| !fails(cr)));
+
+    // 2) Transient batch-level failure: fails once on the initial 8-case run, passes on recheck.
+    let mut full_runs = 0usize;
+    let transient = resolve_batches_with(&[batch], true, true, |_prefix, slices| {
+        Ok(slices
+            .iter()
+            .map(|cases| {
+                let bad = if cases.len() == 8 {
+                    full_runs += 1;
+                    full_runs == 1
+                } else {
+                    false
+                };
+                cases
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, _)| CaseResult {
+                        native: RunState::Done(ok_rec.clone()),
+                        tiru: if bad {
+                            RunState::NotRun
+                        } else {
+                            RunState::Done(ok_rec.clone())
+                        },
+                        slot,
+                    })
+                    .collect()
+            })
+            .collect())
+    })
+    .unwrap();
+    assert!(transient.batch_failures.is_empty());
 }
 
 #[test]

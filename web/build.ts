@@ -70,11 +70,17 @@ function computeBuildHash(): string {
       if (m.page) delete m.page.translateMs; // exclude non-deterministic timing from build hash
       h.update(`${prog}/meta.json`); h.update(JSON.stringify(m));
     }
-    for (const rel of ["prog.wasm", "prog.elf", "tiru.db"]) {
+    for (const rel of ["prog.wasm", "prog.elf"]) {
       const p = path.join(site, "data", prog, rel);
       if (fs.existsSync(p)) { h.update(`${prog}/${rel}`); h.update(fs.readFileSync(p)); }
     }
     hashDir(h, path.join(site, "data", prog, "map"), `data/${prog}/map`);
+  }
+  if (fs.existsSync(path.join(site, "data", "sqlite3", "tiru.db"))) {
+    // Hash the sample DB's deterministic SQL with translate_ms normalized to 0 rather than raw
+    // tiru.db bytes, so rebuilds with identical inputs produce the exact same BUILD_HASH.
+    h.update("data/sqlite3/tiru.db:sql");
+    h.update(sampleDbSql(false).sql);
   }
   hashDir(h, path.join(site, "data", "tests"), "data/tests");
   hashDir(h, path.join(site, "vendor", "unkernel"), "vendor/unkernel");
@@ -201,13 +207,13 @@ function buildTests() {
 }
 
 // ------------------------------------------------------------------ the sample database, made by the translated sqlite3
-function buildSampleDb() {
-  const dir = path.join(site, "data", "sqlite3");
+function sampleDbSql(includeTiming: boolean): { sql: string; rowCount: number } {
   const rows: string[] = [];
   const progs: string[] = [];
   for (const name of Object.keys(PROGRAMS)) {
     const meta = JSON.parse(fs.readFileSync(path.join(site, "data", name, "meta.json"), "utf8"));
-    progs.push(`('${name}', ${meta.page.elfBytes}, ${meta.reachable_insns}, ${meta.funcs}, ${meta.blocks}, ${meta.br_jump_table}, ${meta.irreducible_funcs}, ${meta.wasm_bytes}, ${meta.page.translateMs})`);
+    const tms = includeTiming ? meta.page.translateMs : 0;
+    progs.push(`('${name}', ${meta.page.elfBytes}, ${meta.reachable_insns}, ${meta.funcs}, ${meta.blocks}, ${meta.br_jump_table}, ${meta.irreducible_funcs}, ${meta.wasm_bytes}, ${tms})`);
     const idx: [number, string, number, number, number, number, number, number, number][] = JSON.parse(fs.readFileSync(path.join(site, "data", name, "map", "index.json"), "utf8"));
     for (const [, fname, entry, insns, bytes, blocks, jt, irr, glue] of idx) rows.push(`('${name}','${fname.replace(/'/g, "''")}',${entry},${insns},${blocks},${bytes},${glue},${jt},${irr})`);
   }
@@ -218,6 +224,12 @@ CREATE TABLE functions(program TEXT, name TEXT, entry INT, arm64_insns INT, bloc
 `;
   for (let i = 0; i < rows.length; i += 500) sql += `INSERT INTO functions VALUES ${rows.slice(i, i + 500).join(",")};\n`;
   sql += "CREATE INDEX functions_by_program ON functions(program, wasm_bytes);\nVACUUM;\n";
+  return { sql, rowCount: rows.length };
+}
+
+function buildSampleDb() {
+  const dir = path.join(site, "data", "sqlite3");
+  const { sql, rowCount } = sampleDbSql(true);
   const mod = new WebAssembly.Module(fs.readFileSync(path.join(dir, "prog.wasm")));
   const mem = new MemFs({ "/db/.keep": "" });
   const err: Uint8Array[] = [];
@@ -226,7 +238,7 @@ CREATE TABLE functions(program TEXT, name TEXT, entry INT, arm64_insns INT, bloc
   const code = host.run();
   if (code !== 0 || err.length) throw new Error(`sample db: exit ${code} ${Buffer.concat(err)}`);
   fs.writeFileSync(path.join(dir, "tiru.db"), mem.readFile("/db/tiru.db"));
-  log(`sample database: ${rows.length} functions, ${fs.statSync(path.join(dir, "tiru.db")).size} bytes (written by translated sqlite3)`);
+  log(`sample database: ${rowCount} functions, ${fs.statSync(path.join(dir, "tiru.db")).size} bytes (written by translated sqlite3)`);
 }
 
 function copyUnkernel() {
