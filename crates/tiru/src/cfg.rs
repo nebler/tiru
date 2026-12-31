@@ -366,3 +366,148 @@ pub(crate) fn share_tables(f: &Func, tables: &Tables) -> Option<Func> {
     g.link();
     Some(g)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{block_addr, cond, func, jump, table, trace, Rng};
+    use crate::types::IndexExt;
+
+    fn same_traces(f: &Func, g: &Func) {
+        for seed in 1..=20 {
+            assert_eq!(trace(f, f, None, seed), trace(f, g, None, seed), "seed {seed}\n{f:#?}\n{g:#?}");
+        }
+    }
+    fn switches(f: &Func) -> usize {
+        f.blocks.iter().filter(|b| matches!(b.term, Term::Switch(_))).count()
+    }
+
+    #[test]
+    fn structure_of_nested_loops_and_merges() {
+        // 0 -> 1 { 2 { 3 | 4 } 5 } 6
+        let f = func(vec![jump(1), jump(2), cond(3, 4), jump(5), jump(5), cond(2, 6), cond(1, 7), Term::Ret(30)]);
+        let s = Structure::new(&f).unwrap();
+        let blocks = |flags: &[bool]| (0..flags.len()).filter(|&k| flags[k]).collect::<Vec<_>>();
+        assert_eq!(blocks(&s.is_loop), [1, 2]);
+        assert_eq!(blocks(&s.is_merge), [5]);
+        assert_eq!(s.kids[2], [5]);
+        assert!(s.is_back_edge(5, 2) && s.is_back_edge(2, 2) && !s.is_back_edge(2, 5));
+    }
+
+    #[test]
+    fn dominators_skip_unreachable_blocks() {
+        let f = func(vec![cond(1, 2), jump(3), jump(3), Term::Ret(30), jump(3)]);
+        let d = Dominators::new(&f);
+        assert!(d.dominates(0, 3) && !d.dominates(1, 3) && !d.dominates(4, 3) && !d.dominates(0, 4));
+        assert!(!d.is_reachable(4));
+        assert!(Structure::new(&f).is_some());
+    }
+
+    #[test]
+    fn a_loop_with_two_entries_gets_a_dispatch_block() {
+        let mut f = func(vec![cond(1, 2), cond(2, 3), jump(1), Term::Ret(30)]);
+        let original = f.clone();
+        assert!(Structure::new(&f).is_none());
+        assert_eq!(fix_irreducible(&mut f), 1);
+        assert!(matches!(&f.blocks[4].term, Term::Switch(targets) if *targets == [1, 2]));
+        assert!(Structure::new(&f).is_some());
+        same_traces(&original, &f);
+    }
+
+    /// a table outside the region and one inside need a trampoline each: a shared one would be a second entry
+    #[test]
+    fn tables_enter_a_region_through_their_own_trampolines() {
+        let mut f = func(vec![table(&[1, 2, 3]), cond(2, 3), table(&[1, 3]), Term::Ret(30)]);
+        let Term::Table { index, .. } = &mut f.blocks[0].term else { panic!() };
+        *index = Some(Index { ext: IndexExt::U32, slots: vec![Some(3), None, Some(1), Some(2)] });
+        let original = f.clone();
+        assert_eq!(fix_irreducible(&mut f), 1);
+        assert!(Structure::new(&f).is_some());
+        let Term::Table { slots, index: Some(index), .. } = &f.blocks[0].term else { panic!() };
+        assert_eq!(index.slots, [Some(3), None, Some(slots[&block_addr(1)]), Some(slots[&block_addr(2)])]);
+        same_traces(&original, &f);
+    }
+
+    #[test]
+    fn regions_nested_in_a_loop_are_found() {
+        // the loop 1..=4 is fine, but the one of 2 and 3 in it has two entries
+        let mut f = func(vec![jump(1), cond(2, 3), cond(3, 4), jump(2), cond(1, 5), Term::Ret(30)]);
+        let original = f.clone();
+        assert_eq!(find_multi_entry(&f), Some(vec![2, 3]));
+        assert_eq!(fix_irreducible(&mut f), 1);
+        assert!(Structure::new(&f).is_some());
+        same_traces(&original, &f);
+    }
+
+    fn random_func(rng: &mut Rng) -> Func {
+        let n = 3 + rng.below(10);
+        let target = |rng: &mut Rng| 1 + rng.below(n - 1);
+        let mut term = |_| match rng.below(8) {
+            0 => Term::Ret(30),
+            1 | 2 => jump(target(rng)),
+            3 => table(&(0..1 + rng.below(4)).map(|_| target(rng)).collect::<Vec<_>>()),
+            _ => cond(target(rng), target(rng)),
+        };
+        func((0..n).map(&mut term).collect())
+    }
+
+    #[test]
+    fn repair_and_table_sharing_keep_the_behaviour_of_random_graphs() {
+        let mut rng = Rng(1);
+        let (mut repaired, mut shared) = (0, 0);
+        for _ in 0..600 {
+            let f = random_func(&mut rng);
+            let mut g = f.clone();
+            if let Some(merged) = share_tables(&f, &Tables::default()) {
+                shared += 1;
+                same_traces(&f, &merged);
+                g = merged
+            }
+            if Structure::new(&g).is_none() {
+                repaired += 1;
+                assert!(fix_irreducible(&mut g) > 0);
+                assert!(switches(&g) > 0);
+                same_traces(&f, &g);
+                assert!(Structure::new(&g).is_some(), "still irreducible: {f:#?}");
+            }
+        }
+        assert!(repaired > 100 && shared > 30, "{repaired} {shared}");
+    }
+
+    /// sites 1 and 2 have a target in common, and so do 2 and 3: all three share one dispatch block. Site 4 does not.
+    #[test]
+    fn table_sharing_is_transitive() {
+        let mut terms = vec![table(&[1, 5]), table(&[5, 6]), table(&[6, 7]), table(&[7, 8]), table(&[9, 10])];
+        terms.extend([jump(2), jump(3), jump(4), jump(4), Term::Ret(30), Term::Ret(30)]);
+        let f = func(terms);
+        let g = share_tables(&f, &Tables::default()).unwrap();
+        assert_eq!(g.blocks.len(), f.blocks.len() + 1);
+        let shared = Edge::Blk(11);
+        for k in 0..4 {
+            assert!(matches!(g.blocks[k].term, Term::TableJump(9, e) if e == shared), "{k}");
+        }
+        assert!(matches!(g.blocks[4].term, Term::Table { src: TableSrc::Reg(9), .. }));
+        let Term::Table { src: TableSrc::Shared, slots, index: None } = &g.blocks[11].term else { panic!() };
+        assert!(slots.keys().copied().eq([1, 5, 6, 7, 8].map(block_addr)));
+        same_traces(&f, &g);
+    }
+
+    #[test]
+    fn single_tables_are_not_shared() {
+        let f = func(vec![table(&[2, 3]), table(&[4, 5]), jump(1), jump(1), Term::Ret(30), Term::Ret(30)]);
+        assert!(share_tables(&f, &Tables::default()).is_none());
+    }
+
+    #[test]
+    fn deep_graphs_need_no_deep_stack() {
+        // each loop contains the next one
+        let n = 1000;
+        let mut terms: Vec<Term> = (1..n).map(jump).collect();
+        terms.push(cond(n - 1, n));
+        terms.extend((n..2 * n - 1).map(|k| cond(2 * n - 1 - k, k + 1)));
+        terms.push(Term::Ret(30));
+        let f = func(terms);
+        assert!(find_multi_entry(&f).is_none());
+        assert!(Structure::new(&f).is_some());
+    }
+}

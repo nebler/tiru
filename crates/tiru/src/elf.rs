@@ -98,6 +98,8 @@ pub(crate) struct Elf<'a> {
     pub(crate) xsecs: Vec<(u64, u64)>,
     /// function address ranges from the unwind tables, sorted
     pub(crate) fdes: Vec<(u64, u64)>,
+    /// address range of .eh_frame
+    eh_frame: Option<(u64, u64)>,
     /// functions defined in .symtab and in .dynsym
     pub(crate) funcsyms: Vec<u64>,
     pub(crate) dynfuncs: Vec<u64>,
@@ -179,6 +181,7 @@ impl<'a> Elf<'a> {
             jmpslots: HashMap::new(),
             xsecs: Vec::new(),
             fdes: Vec::new(),
+            eh_frame: None,
             funcsyms: Vec::new(),
             dynfuncs: Vec::new(),
             symnames: HashMap::new(),
@@ -191,12 +194,14 @@ impl<'a> Elf<'a> {
         }
         elf.relmap = elf.relative.iter().copied().collect();
         elf.read_sections();
-        if let Some(hdr) = eh_frame_hdr {
-            elf.fdes = eh_frame::search_table(&elf, hdr);
-        }
-        // no .eh_frame_hdr (static glibc binaries): walk .eh_frame itself
+        let unwind = eh_frame_hdr.map(|hdr| eh_frame::header(&elf, hdr)).unwrap_or_default();
+        elf.fdes = unwind.functions;
+        // stripped section headers: the program header still leads to .eh_frame
+        let section = elf.sections.iter().find(|s| s.name == ".eh_frame");
+        elf.eh_frame = section.map(|s| (s.addr, s.addr.saturating_add(s.size))).or(unwind.eh_frame);
+        // no .eh_frame_hdr (static glibc binaries), or without a table: walk .eh_frame itself
         if elf.fdes.is_empty() {
-            if let Some((start, end)) = elf.eh_frame_range() {
+            if let Some((start, end)) = elf.eh_frame {
                 let fdes = eh_frame::fdes(&elf, start, end);
                 elf.fdes = fdes
                     .iter()
@@ -336,13 +341,7 @@ impl<'a> Elf<'a> {
 
     /// C++ landing pads (see `eh_frame::landing_pads`)
     pub(crate) fn landing_pads(&self) -> Vec<eh_frame::LandingPad> {
-        self.eh_frame_range().map_or_else(Vec::new, |(start, end)| eh_frame::landing_pads(self, start, end))
-    }
-
-    /// the address range of .eh_frame, from its section header
-    fn eh_frame_range(&self) -> Option<(u64, u64)> {
-        let s = self.sections.iter().find(|s| s.name == ".eh_frame")?;
-        Some((s.addr, s.addr.saturating_add(s.size)))
+        self.eh_frame.map_or_else(Vec::new, |(start, end)| eh_frame::landing_pads(self, start, end))
     }
 
     /// whether [a, a + n) is file contents of a segment that is not writable
@@ -482,4 +481,82 @@ fn read_sections(bytes: &[u8], shoff: u64, shent: u16, shnum: u16, shstrndx: u16
         }
     }
     Ok(sections)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{asm::*, TestElf, DATA, TEXT};
+
+    fn file() -> Vec<u8> {
+        TestElf::new(&[movz(0, 1), RET]).data(&[1, 2, 3, 4, 5, 6, 7, 8]).build()
+    }
+    fn error(bytes: &[u8]) -> Error {
+        Elf::parse(bytes).err().expect("the file was accepted")
+    }
+    fn put<const N: usize>(mut bytes: Vec<u8>, at: usize, value: [u8; N]) -> Vec<u8> {
+        bytes[at..at + N].copy_from_slice(&value);
+        bytes
+    }
+    // offsets in the file header
+    const E_MACHINE: usize = 18;
+    const E_PHOFF: usize = 32;
+    const E_SHOFF: usize = 40;
+    const E_PHNUM: usize = 56;
+    const E_SHNUM: usize = 60;
+    const P_OFFSET: usize = 64 + 8;
+    const P_VADDR: usize = 64 + 16;
+    const P_FILESZ: usize = 64 + 32;
+
+    #[test]
+    fn a_small_program() {
+        let bytes = file();
+        let elf = Elf::parse(&bytes).unwrap();
+        assert_eq!((elf.entry, elf.etype, elf.phnum), (TEXT, ET_EXEC, 2));
+        assert_eq!(elf.text_range().unwrap(), (TEXT, TEXT + 8));
+        assert_eq!(elf.brk(), DATA + 8);
+        assert_eq!(elf.u32at(TEXT + 4), Some(RET.into()));
+        assert_eq!(elf.u64at(DATA), Some(0x0807_0605_0403_0201));
+        assert_eq!((elf.u64at(DATA + 1), elf.u8at(DATA + 8), elf.u8at(u64::MAX)), (None, None, None));
+        assert!(elf.readonly(DATA, 8) && !elf.readonly(DATA, 9) && !elf.readonly(u64::MAX, 2));
+        assert!(!elf.is_relocatable() && !elf.has_relocations());
+    }
+
+    #[test]
+    fn every_truncation_is_an_error() {
+        let bytes = file();
+        for len in 0..bytes.len() {
+            Elf::parse(&bytes[..len]).err().unwrap_or_else(|| panic!("{len} bytes were accepted"));
+        }
+        assert!(matches!(error(&bytes[..3]), Error::NotElf));
+        assert!(matches!(error(&bytes[..40]), Error::Truncated { .. }));
+        assert!(matches!(error(&bytes[..bytes.len() - 1]), Error::BadSegment { .. }));
+    }
+
+    #[test]
+    fn header_fields_that_reach_past_the_file() {
+        assert!(matches!(error(&put(file(), E_PHNUM, [0xFF; 2])), Error::Truncated { .. }));
+        assert!(matches!(error(&put(file(), E_PHOFF, [0xFF; 8])), Error::Truncated { .. }));
+        assert!(matches!(error(&put(file(), P_OFFSET, [0xFF; 8])), Error::BadSegment { index: 0, .. }));
+        assert!(matches!(error(&put(file(), P_VADDR, [0xFF; 8])), Error::BadSegment { index: 0, .. }));
+        assert!(matches!(error(&put(file(), P_FILESZ, [0xFF; 8])), Error::BadSegment { index: 0, .. }));
+        assert!(matches!(error(&put(file(), E_MACHINE, [62, 0])), Error::Unsupported { field: "e_machine", .. }));
+    }
+
+    /// a program runs without section headers, so bad ones are ignored
+    #[test]
+    fn bad_section_headers_are_ignored() {
+        for shoff in [u64::MAX, u64::MAX - 63, 1 << 32, 1] {
+            let bytes = put(put(file(), E_SHOFF, shoff.to_le_bytes()), E_SHNUM, [0xFF; 2]);
+            let elf = Elf::parse(&bytes).unwrap();
+            assert!(elf.sections.is_empty() && elf.xsecs.is_empty(), "{shoff:#x}");
+            assert_eq!(elf.text_range().unwrap(), (TEXT, TEXT + 8));
+        }
+    }
+
+    #[test]
+    fn a_file_without_code() {
+        let bytes = put(file(), E_PHNUM, [0, 0]);
+        assert!(matches!(Elf::parse(&bytes).unwrap().text_range(), Err(Error::NoExecutableSegment)));
+    }
 }

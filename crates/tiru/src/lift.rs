@@ -64,6 +64,13 @@ pub(crate) enum Ctl {
     Trap,
 }
 
+/// where a `local.set` instruction is in the code
+struct LocalSet {
+    local: u32,
+    start: usize,
+    end: usize,
+}
+
 /// code that belongs to no guest instruction (the numbers are part of the address map format)
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Glue {
@@ -80,17 +87,14 @@ pub(crate) struct Em {
     pub(crate) cond_uses: u16,
     pub(crate) raw_flags: bool,
     pub(crate) konst: Option<(u8, u64)>,
-    pub(crate) lmap: [u32; NREG],
+    pub(crate) lmap: [Option<u32>; NREG],
     pub(crate) ltypes: Vec<u8>,
     tmps: [Vec<u32>; 5],
     tcur: [usize; 5],
     pub(crate) fsrc: FSrc,
     pub(crate) mat: bool,
     pub(crate) future_conds: u16,
-    fa: u32,
-    fb: u32,
-    ffa: u32,
-    ffb: u32,
+    operands: [Option<u32>; 4],
     pub(crate) fuse: bool,
     pub(crate) regmem: bool,
     /// load the registers of an LD2 with one shuffle each, not lane by lane
@@ -98,8 +102,8 @@ pub(crate) struct Em {
     /// position-independent output: pc-relative values are link addresses plus the imported load base
     pub(crate) pic: bool,
     pub(crate) marks: Vec<(u64, u32)>,
-    /// the last `local.set`: (end offset, local, opcode offset), for the set+get -> tee peephole
-    last_set: (usize, u32, usize),
+    /// the last `local.set`, for the set+get -> tee peephole
+    last_set: Option<LocalSet>,
     /// final index of each local (creation order -> declaration order), and per local its number of accesses
     pub(crate) remap: Option<Vec<u32>>,
     pub(crate) lcount: Vec<u32>,
@@ -126,23 +130,20 @@ impl Em {
             cond_uses: 0,
             raw_flags: false,
             konst: None,
-            lmap: [u32::MAX; NREG],
+            lmap: [None; NREG],
             ltypes: Vec::new(),
             tmps: Default::default(),
             tcur: [0; 5],
             fsrc: FSrc::None,
             mat: true,
             future_conds: 0,
-            fa: u32::MAX,
-            fb: u32::MAX,
-            ffa: u32::MAX,
-            ffb: u32::MAX,
+            operands: [None; 4],
             fuse: true,
             regmem: false,
             ld2_shuffle: true,
             pic: false,
             marks: Vec::new(),
-            last_set: (usize::MAX, 0, 0),
+            last_set: None,
             remap: None,
             lcount: Vec::new(),
             spans: Vec::new(),
@@ -173,20 +174,18 @@ impl Em {
     }
     pub(crate) fn lget(&mut self, i: u32) {
         // `local.set i; local.get i` is `local.tee i`
-        if self.last_set.0 == self.c.len() && self.last_set.1 == i {
-            let o = self.last_set.2;
-            self.c[o] = op::LOCAL_TEE;
-            self.last_set.0 = usize::MAX;
+        if let Some(set) = self.last_set.take().filter(|set| set.end == self.c.len() && set.local == i) {
+            self.c[set.start] = op::LOCAL_TEE;
             return;
         }
         self.op(op::LOCAL_GET);
         self.lidx(i)
     }
     pub(crate) fn lset(&mut self, i: u32) {
-        let o = self.c.len();
+        let start = self.c.len();
         self.op(op::LOCAL_SET);
         self.lidx(i);
-        self.last_set = (self.c.len(), i, o)
+        self.last_set = Some(LocalSet { local: i, start, end: self.c.len() })
     }
     pub(crate) fn ltee(&mut self, i: u32) {
         self.op(op::LOCAL_TEE);
@@ -244,10 +243,12 @@ impl Em {
         (self.ltypes.len() - 1) as u32
     }
     pub(crate) fn local_of(&mut self, r: usize) -> u32 {
-        if self.lmap[r] == u32::MAX {
-            self.lmap[r] = self.new_local(regtype(r));
+        if let Some(l) = self.lmap[r] {
+            return l;
         }
-        self.lmap[r]
+        let l = self.new_local(regtype(r));
+        self.lmap[r] = Some(l);
+        l
     }
     pub(crate) fn rget(&mut self, r: usize) {
         if (self.defs >> r) & 1 == 0 {
@@ -270,29 +271,26 @@ impl Em {
         self.tcur[k] += 1;
         self.tmps[k][self.tcur[k] - 1]
     }
+    // the operands of the last flag setter, for conditions that are tested without materialising the flags
     fn fa(&mut self) -> u32 {
-        if self.fa == u32::MAX {
-            self.fa = self.new_local(I64)
-        }
-        self.fa
+        self.operand(0, I64)
     }
     fn fb(&mut self) -> u32 {
-        if self.fb == u32::MAX {
-            self.fb = self.new_local(I64)
-        }
-        self.fb
+        self.operand(1, I64)
     }
     fn ffa(&mut self) -> u32 {
-        if self.ffa == u32::MAX {
-            self.ffa = self.new_local(F64)
-        }
-        self.ffa
+        self.operand(2, F64)
     }
     fn ffb(&mut self) -> u32 {
-        if self.ffb == u32::MAX {
-            self.ffb = self.new_local(F64)
+        self.operand(3, F64)
+    }
+    fn operand(&mut self, k: usize, t: u8) -> u32 {
+        if let Some(l) = self.operands[k] {
+            return l;
         }
-        self.ffb
+        let l = self.new_local(t);
+        self.operands[k] = Some(l);
+        l
     }
 
     // ---- integer register access ----
@@ -730,10 +728,10 @@ impl Em {
         };
         self.uses |= need & !self.defs;
         let fs = if self.fuse { self.fsrc } else { FSrc::None };
-        let (fa, fb) = (self.fa, self.fb);
         match fs {
             FSrc::Sub64 | FSrc::Sub32 if c != 6 && c != 7 => {
                 let sf = fs == FSrc::Sub64;
+                let (fa, fb) = (self.fa(), self.fb());
                 if c == 4 || c == 5 {
                     self.lget(fa);
                     if !sf {
@@ -772,6 +770,7 @@ impl Em {
             }
             FSrc::Add64 | FSrc::Add32 if c <= 1 || c == 4 || c == 5 => {
                 let sf = fs == FSrc::Add64;
+                let fa = self.fa();
                 self.lget(fa);
                 if !sf {
                     self.op(op::I32_WRAP_I64)
@@ -792,41 +791,44 @@ impl Em {
                     }
                 }
             }
-            FSrc::And64 => match c {
-                0 => {
-                    self.lget(fa);
-                    self.op(op::I64_EQZ)
+            FSrc::And64 => {
+                let fa = self.fa();
+                match c {
+                    0 => {
+                        self.lget(fa);
+                        self.op(op::I64_EQZ)
+                    }
+                    1 => {
+                        self.lget(fa);
+                        self.op(op::I64_EQZ);
+                        self.op(op::I32_EQZ)
+                    }
+                    3 | 7 | 9 => self.i32c(1),
+                    2 | 6 | 8 => self.i32c(0),
+                    4 | 11 => {
+                        self.lget(fa);
+                        self.i64c(0);
+                        self.op(op::I64_LT_S)
+                    }
+                    5 | 10 => {
+                        self.lget(fa);
+                        self.i64c(0);
+                        self.op(op::I64_GE_S)
+                    }
+                    12 => {
+                        self.lget(fa);
+                        self.i64c(0);
+                        self.op(op::I64_GT_S)
+                    }
+                    _ => {
+                        self.lget(fa);
+                        self.i64c(0);
+                        self.op(op::I64_LE_S)
+                    }
                 }
-                1 => {
-                    self.lget(fa);
-                    self.op(op::I64_EQZ);
-                    self.op(op::I32_EQZ)
-                }
-                3 | 7 | 9 => self.i32c(1),
-                2 | 6 | 8 => self.i32c(0),
-                4 | 11 => {
-                    self.lget(fa);
-                    self.i64c(0);
-                    self.op(op::I64_LT_S)
-                }
-                5 | 10 => {
-                    self.lget(fa);
-                    self.i64c(0);
-                    self.op(op::I64_GE_S)
-                }
-                12 => {
-                    self.lget(fa);
-                    self.i64c(0);
-                    self.op(op::I64_GT_S)
-                }
-                _ => {
-                    self.lget(fa);
-                    self.i64c(0);
-                    self.op(op::I64_LE_S)
-                }
-            },
+            }
             FSrc::Fcmp => {
-                let (a, b) = (self.ffa, self.ffb);
+                let (a, b) = (self.ffa(), self.ffb());
                 // (op, negate)
                 let (o, neg): (u8, bool) = match c {
                     0 => (op::F64_EQ, false),

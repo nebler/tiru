@@ -63,21 +63,34 @@ impl<'a> AddrReader<'a> {
     }
 }
 
-/// the sorted function ranges of the binary search table in .eh_frame_hdr at `hdr`: (initial_loc, fde) pairs, both
-/// datarel sdata4. An end that the FDE does not give is the start of the next function.
-pub(crate) fn search_table(elf: &Elf, hdr: u64) -> Vec<(u64, u64)> {
-    let mut out: Vec<(u64, Option<u64>)> = Vec::new();
-    let Some(bytes) = elf.segment_from(hdr) else { return Vec::new() };
+/// what .eh_frame_hdr says
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Header {
+    /// address range of .eh_frame
+    pub(crate) eh_frame: Option<(u64, u64)>,
+    /// function ranges, sorted. An end that the FDE does not give is the start of the next function.
+    pub(crate) functions: Vec<(u64, u64)>,
+}
+
+/// read .eh_frame_hdr at address `hdr`
+pub(crate) fn header(elf: &Elf, hdr: u64) -> Header {
+    let mut functions: Vec<(u64, Option<u64>)> = Vec::new();
+    let mut last_fde = None;
+    let mut eh_frame = None;
     let mut read = || -> Result<(), Error> {
-        let mut r = BinaryReader::new(bytes);
-        r.skip(2)?; // version, eh_frame_ptr encoding
-        if (r.u8()?, r.u8()?) != (PE_UDATA4, PE_DATAREL_SDATA4) {
+        let mut r = AddrReader::new(elf.segment_from(hdr).unwrap_or_default(), hdr);
+        r.r.skip(1)?; // version
+        let (pointer, count, table) = (r.r.u8()?, r.r.u8()?, r.r.u8()?);
+        if pointer != PE_OMIT {
+            eh_frame = Some(r.encoded(pointer)?)
+        }
+        if (count, table) != (PE_UDATA4, PE_DATAREL_SDATA4) {
             return Ok(());
         }
-        r.skip(4)?; // eh_frame_ptr
-        for _ in 0..r.u32()? {
-            let start = hdr.wrapping_add(r.u32()? as i32 as u64);
-            let fde = hdr.wrapping_add(r.u32()? as i32 as u64);
+        // the binary search table: pairs of a function's start and its FDE, relative to `hdr`
+        for _ in 0..r.r.u32()? {
+            let start = hdr.wrapping_add(r.r.u32()? as i32 as u64);
+            let fde = hdr.wrapping_add(r.r.u32()? as i32 as u64);
             // the usual pcrel sdata4 encoding of pc_begin, confirmed by it naming the same address
             let field = |k: u64| fde.checked_add(k).and_then(|a| elf.u32at(a)).map(|v| v as u32);
             let end = match (field(8), field(12)) {
@@ -86,14 +99,22 @@ pub(crate) fn search_table(elf: &Elf, hdr: u64) -> Vec<(u64, u64)> {
                 }
                 _ => None,
             };
-            out.push((start, end));
+            functions.push((start, end));
+            last_fde = last_fde.max(Some(fde));
         }
         Ok(())
     };
     let _ = read(); // a cut-off table: keep the entries before the end
-    out.sort();
-    let next = out.iter().skip(1).map(|f| f.0).chain([u64::MAX]).collect::<Vec<_>>();
-    out.into_iter().zip(next).map(|((start, end), next)| (start, end.unwrap_or(next))).collect()
+    functions.sort();
+    let next = functions.iter().skip(1).map(|f| f.0).chain([u64::MAX]).collect::<Vec<_>>();
+    let functions = functions.into_iter().zip(next).map(|((start, end), next)| (start, end.unwrap_or(next))).collect();
+    // The table lists every FDE, so .eh_frame ends with the last one. Without a table it reaches to its terminator, or
+    // at most to the end of the segment.
+    let eh_frame = eh_frame.map(|start| {
+        let record_end = |fde: u64| fde.checked_add(4)?.checked_add(elf.u32at(fde)?);
+        (start, last_fde.and_then(record_end).unwrap_or(u64::MAX))
+    });
+    Header { eh_frame, functions }
 }
 
 /// the FDEs in the .eh_frame contents [start, end)
@@ -144,11 +165,10 @@ impl Cie {
         let augmentation = r.r.cstr()?;
         r.r.uleb128()?; // code alignment
         r.r.sleb128()?; // data alignment
-                        // return address register
-        if version == 1 {
-            r.r.skip(1)?;
-        } else {
-            r.r.uleb128()?;
+        match version {
+            // return address register
+            1 => r.r.skip(1)?,
+            _ => drop(r.r.uleb128()?),
         }
         let mut cie = Cie { pointer: 0, lsda: None };
         if let Some((b'z', rest)) = augmentation.split_first() {
@@ -218,4 +238,80 @@ fn read_call_sites(elf: &Elf, lsda: u64, func: u64, budget: &mut u64, out: &mut 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{unwind_tables, TestElf, DATA, TEXT, UNWIND};
+
+    /// a language-specific data area with these call sites (start, length, landing pad), all relative to the function
+    fn lsda(sites: &[(u8, u8, u8)], size: u8) -> Vec<u8> {
+        // landing pads relative to the function, no type table, uleb128 call sites
+        let mut out = vec![0xFF, 0xFF, 0x01, size];
+        for &(start, len, pad) in sites {
+            out.extend([start, len, pad, 0])
+        }
+        out
+    }
+    fn elf(data: &[u8], unwind: Vec<u8>) -> Vec<u8> {
+        TestElf::new(&[0xD65F_03C0; 32]).data(data).unwind(unwind).build()
+    }
+    const PADS: [LandingPad; 2] = [
+        LandingPad { start: TEXT + 4, end: TEXT + 12, pad: TEXT + 0x40 },
+        LandingPad { start: TEXT + 16, end: TEXT + 20, pad: TEXT + 0x44 },
+    ];
+    const FUNCTIONS: [(u64, u64, Option<u64>); 2] = [(TEXT, TEXT + 0x50, Some(DATA)), (TEXT + 0x50, TEXT + 0x80, None)];
+
+    /// the test files have no section headers, so everything comes from .eh_frame_hdr
+    #[test]
+    fn the_header_leads_to_functions_and_landing_pads() {
+        let sites = [(4, 8, 0x40), (12, 4, 0), (16, 4, 0x44)];
+        let file = elf(&lsda(&sites, 12), unwind_tables(&FUNCTIONS));
+        let elf = Elf::parse(&file).unwrap();
+        assert_eq!(elf.fdes, [(TEXT, TEXT + 0x50), (TEXT + 0x50, TEXT + 0x80)]);
+        assert_eq!(elf.landing_pads(), PADS);
+        let (start, end) = header(&elf, UNWIND).eh_frame.unwrap();
+        assert_eq!(start, UNWIND + 12 + 16);
+        assert_eq!(end, elf.segs[2].file_end(), "the last record, not a terminator, ends .eh_frame");
+    }
+
+    #[test]
+    fn a_header_without_a_table_still_leads_to_eh_frame() {
+        let mut unwind = unwind_tables(&FUNCTIONS);
+        unwind[2..4].fill(PE_OMIT);
+        let file = elf(&lsda(&[(4, 8, 0x40), (16, 4, 0x44)], 8), unwind);
+        let elf = Elf::parse(&file).unwrap();
+        assert_eq!(elf.fdes, [(TEXT, TEXT + 0x50), (TEXT + 0x50, TEXT + 0x80)]);
+        assert_eq!(elf.landing_pads(), PADS);
+    }
+
+    /// a call-site table that claims to be longer than the file: the pads before its end are kept
+    #[test]
+    fn corrupt_data_area_length() {
+        let mut data = lsda(&[(4, 8, 0x40), (16, 4, 0x44)], 0);
+        data.splice(3..4, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]);
+        let file = elf(&data, unwind_tables(&FUNCTIONS));
+        assert_eq!(Elf::parse(&file).unwrap().landing_pads(), PADS);
+    }
+
+    #[test]
+    fn corrupt_records_end_the_walk() {
+        let good = unwind_tables(&FUNCTIONS);
+        let data = lsda(&[(4, 8, 0x40)], 4);
+        for at in 0..good.len() {
+            for value in [0, 0x7F, 0x80, 0xFF] {
+                let mut unwind = good.clone();
+                unwind[at] = value;
+                let file = elf(&data, unwind);
+                let elf = Elf::parse(&file).unwrap();
+                assert!(elf.landing_pads().len() <= 4, "byte {at} = {value:#x}");
+            }
+        }
+        // cut off anywhere
+        for len in 1..good.len() {
+            let file = elf(&data, good[..len].to_vec());
+            Elf::parse(&file).unwrap().landing_pads();
+        }
+    }
 }

@@ -1,4 +1,5 @@
 //! What the translator prints about a file. The host needs some of it to run the program.
+use crate::discover::Discovery;
 use crate::emit::{Body, Counts, UnitPlan};
 use crate::json;
 use crate::lift::Ctl;
@@ -121,12 +122,6 @@ impl EmitStats {
     }
 }
 
-pub(crate) struct Discovered {
-    pub(crate) rounds: u32,
-    pub(crate) noreturn: u32,
-    pub(crate) noreturn_rounds: u32,
-}
-
 #[derive(Default)]
 pub(crate) struct Times {
     pub(crate) analysis: Duration,
@@ -135,7 +130,7 @@ pub(crate) struct Times {
 }
 
 pub(crate) struct Stats {
-    pub(crate) discovered: Discovered,
+    pub(crate) discovery: Discovery,
     pub(crate) code: CodeStats,
     pub(crate) plan: PlanStats,
     pub(crate) emit: EmitStats,
@@ -146,7 +141,7 @@ pub(crate) struct Stats {
 impl Stats {
     pub(crate) fn json(&self, prog: &Prog) -> String {
         let (cfg, elf, text, seeds, tables) = (prog.cfg, &prog.text.elf, &prog.text, &prog.seeds, &prog.tables);
-        let Stats { discovered, code, plan, emit, wasm_bytes, times } = self;
+        let Stats { discovery, code, plan, emit, wasm_bytes, times } = self;
         let counts = &emit.counts;
         let ms = |t: Duration| format!("{:.1}", t.as_secs_f64() * 1e3);
         let mut rows =
@@ -178,7 +173,7 @@ impl Stats {
                 ("funcs", code.funcs.to_string()),
                 ("blocks", code.blocks.to_string()),
                 ("max_blocks_in_func", code.max_blocks.to_string()),
-                ("discovery_rounds", discovered.rounds.to_string()),
+                ("discovery_rounds", discovery.rounds.to_string()),
                 ("seeds_code_taken", seeds.counts.code_taken.to_string()),
                 ("seeds_data_taken", seeds.counts.data_taken.to_string()),
                 ("direct_call_targets", text.calls.len().to_string()),
@@ -192,7 +187,7 @@ impl Stats {
                 ("landing_pads", seeds.counts.landing_pads.to_string()),
                 ("halt_after_calls", seeds.halt_after.len().to_string()),
                 ("br_plt", code.br_plt.to_string()),
-                ("noreturn_funcs", discovered.noreturn.to_string()),
+                ("noreturn_funcs", discovery.noreturn.to_string()),
                 ("br_tail_or_unknown", code.br_tail.to_string()),
                 ("br_tablelike_unresolved", code.br_unresolved_table.to_string()),
                 ("tables_bounded", code.tables_bounded.to_string()),
@@ -215,7 +210,7 @@ impl Stats {
                 ("temp_livein_funcs", emit.temp_livein.to_string()),
                 ("temp_livein_true_entries", emit.temp_livein_true_entries.to_string()),
                 ("plt_stubs", seeds.plt.len().to_string()),
-                ("noret_rounds", discovered.noreturn_rounds.to_string()),
+                ("noret_rounds", discovery.noreturn_rounds.to_string()),
                 ("shared_table_funcs", plan.shared_tables.to_string()),
                 ("reentry_funcs", plan.reentry.to_string()),
                 ("max_table_slots", counts.max_table_slots.to_string()),

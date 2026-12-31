@@ -7,9 +7,8 @@ use crate::tables::{Table, Tables};
 use crate::types::{Block, Callee, Edge, Func, Index, TableSrc, Term};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// for the statistics
 pub(crate) struct Discovery {
-    /// in address order
-    pub(crate) funcs: Vec<Func>,
     /// functions that do not return
     pub(crate) noreturn: u32,
     /// how often new functions, and new functions that do not return, were found
@@ -17,9 +16,9 @@ pub(crate) struct Discovery {
     pub(crate) noreturn_rounds: u32,
 }
 
-/// Which functions do not return decides where code ends, and that in turn decides which functions return: repeat until
-/// no more are found.
-pub(crate) fn discover(text: &Text, tables: &Tables, seeds: &Seeds, cfg: &Config) -> Discovery {
+/// All functions, in address order. Which functions do not return decides where code ends, and that in turn decides which
+/// functions return: repeat until no more are found.
+pub(crate) fn discover(text: &Text, tables: &Tables, seeds: &Seeds, cfg: &Config) -> (Vec<Func>, Discovery) {
     let mut noreturn = seeds.noreturn.clone();
     let (mut rounds, mut noreturn_rounds) = (0, 0);
     loop {
@@ -30,7 +29,7 @@ pub(crate) fn discover(text: &Text, tables: &Tables, seeds: &Seeds, cfg: &Config
         let before = noreturn.len();
         noreturn.extend(funcs.iter().map(|f| f.entry).filter(|entry| !returns.contains(entry)));
         if noreturn.len() == before || !cfg.noreturn {
-            return Discovery { funcs, noreturn: noreturn.len() as u32, rounds, noreturn_rounds };
+            return (funcs, Discovery { noreturn: noreturn.len() as u32, rounds, noreturn_rounds });
         }
         noreturn_rounds += 1;
     }

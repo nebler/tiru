@@ -203,13 +203,16 @@ impl Flow {
         flow
     }
 
-    /// ablation: store and reload every register the function touches at every call
+    /// Ablation: store and reload every register the function touches at every call. The calls themselves set x30, so it
+    /// is reloaded only where it is live (a callee may have changed it).
     pub(crate) fn flush_everything(&mut self, prog: &Prog, f: &Func) {
         let infos = f.blocks.iter().flat_map(|b| b.insns()).map(|a| prog.text.info(a));
         let all = infos.fold(X30, |all, i| all | (i.uses | i.defs) & !FLAGS);
-        let sets = self.flush.values_mut().chain(self.reload.values_mut()).chain(&mut self.term_flush);
-        for set in sets.chain([&mut self.entry_load]) {
+        for set in self.flush.values_mut().chain(&mut self.term_flush).chain([&mut self.entry_load]) {
             *set = all | *set & FLAGS
+        }
+        for set in self.reload.values_mut() {
+            *set |= all & !X30
         }
         self.end_flush.fill(0);
     }
@@ -510,5 +513,106 @@ impl Summaries {
     pub(crate) fn describe(&self) -> String {
         let all = self.of.iter().filter(|s| **s == Summary::ALL).count();
         format!("SUMM units={} all={all}\n", self.of.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::lift::R_Z;
+    use crate::reentry;
+    use crate::testutil::{asm::*, with_prog, TestElf, TEXT};
+
+    fn at(k: u64) -> u64 {
+        TEXT + 4 * k
+    }
+    fn x(regs: &[u32]) -> u128 {
+        regs.iter().fold(0, |set, r| set | (1 << r))
+    }
+    /// the dataflow of the function at `entry`, with call summaries
+    fn flow(code: &[u32], entry: u64, cfg: &Config) -> (Func, Flow) {
+        with_prog(&TestElf::new(code).build(), cfg, |prog, funcs| {
+            let (units, _) = reentry::plan(prog, funcs, 5);
+            let summaries = Summaries::new(prog, &units);
+            let unit = units.iter().find(|u| u.f.entry == entry).unwrap();
+            (unit.f.clone(), Flow::analyze(prog, &unit.f, unit.header, Some(&summaries), 0))
+        })
+    }
+
+    #[test]
+    fn a_call_moves_only_what_the_callee_uses() {
+        // the callee reads x1 and writes x0
+        let code = [movz(1, 1), movz(2, 2), bl(3), add_lsl(0, 0, 2, 0), RET, add_imm(0, 1, 1), RET];
+        let (_, f) = flow(&code, at(0), &Config::default());
+        assert_eq!(f.flush[&at(2)], x(&[1, 30]), "x2 stays in its local");
+        assert_eq!(f.reload[&at(2)], x(&[0]));
+        // the return stores what was written since: x0 by the add, and x2, which the callee does not touch
+        assert_eq!(f.term_flush[0] | f.end_flush[0], x(&[0, 2]));
+    }
+
+    #[test]
+    fn an_indirect_call_moves_everything() {
+        let code = [movz(1, 1), movz(19, 2), 0xD63F_0000 | (3 << 5), mov(0, 19), RET];
+        let (_, f) = flow(&code, at(0), &Config::default());
+        assert_eq!(f.flush[&at(2)], x(&[1, 19, 30]));
+        assert_eq!(f.reload[&at(2)] & x(&[0, 1, 19]), x(&[19]), "x0 is overwritten, x1 is not read again");
+        assert_eq!(f.entry_load & x(&[1, 3, 19]), x(&[3]));
+    }
+
+    /// x1 is set on one of two paths: it cannot count as dirty after the join, so its path stores it
+    #[test]
+    fn a_register_set_on_one_path_is_stored_before_the_join() {
+        let code = [cbz(0, 2), movz(1, 1), movz(2, 2), RET];
+        let (f, eager) = flow(&code, at(0), &Config::default());
+        assert_eq!(f.blocks.iter().map(|b| b.start).collect::<Vec<_>>(), [at(0), at(1), at(2)]);
+        assert_eq!(eager.end_flush, [0, x(&[1]), 0]);
+        assert_eq!(eager.term_flush, [0, 0, x(&[2])]);
+        assert_eq!(eager.entry_load, x(&[0, 30]));
+        // lazily, the return stores it on both paths, so the function has to load it
+        let (_, lazy) = flow(&code, at(0), &Config { lazy_flush: true, ..Config::default() });
+        assert_eq!(lazy.end_flush, [0, 0, 0]);
+        assert_eq!(lazy.term_flush[2], x(&[1, 2]));
+        assert_eq!(lazy.entry_load, x(&[0, 1, 30]));
+    }
+
+    #[test]
+    fn liveness_goes_around_loops() {
+        // loop { x3 += x4; if x0 == 0 continue } return
+        let code = [add_lsl(3, 3, 4, 0), cbz(0, -1), RET];
+        let (_, f) = flow(&code, at(0), &Config::default());
+        assert_eq!(f.entry_load, x(&[0, 3, 4, 30]));
+    }
+
+    #[test]
+    fn summaries_include_what_callees_do() {
+        // 0 calls 3, which tail-calls 5; that writes x7
+        let code = [mov(8, 7), bl(2), RET, movz(6, 1), b(1), movz(7, 1), RET];
+        with_prog(&TestElf::new(&code).build(), &Config::default(), |prog, funcs| {
+            let (units, _) = reentry::plan(prog, funcs, 5);
+            let s = Summaries::new(prog, &units);
+            let of = |entry: u64| s.of[units.iter().position(|u| u.f.entry == entry).unwrap()];
+            assert_eq!(of(at(3)).writes, x(&[6, 7]));
+            assert_eq!(of(at(3)).reads, x(&[30]));
+            assert_eq!(of(at(0)).writes, x(&[6, 7, 8, 30]));
+            assert_eq!(of(at(0)).reads, x(&[7]) | of(at(0)).reads & x(&[30]));
+        });
+    }
+
+    /// ablation: flags still pass through calls that need them, and x30 is not loaded just because it was stored
+    #[test]
+    fn flushing_everything_keeps_the_flags() {
+        const CSET: u32 = 0x9A9F_17E0; // cset x0, eq
+        let code = [mov(19, 30), bl(4), CSET, mov(30, 19), RET, cmp_imm(0, 1), RET];
+        let cfg = Config { eager_flush: true, ..Config::default() };
+        with_prog(&TestElf::new(&code).build(), &cfg, |prog, funcs| {
+            let mut f = Flow::analyze(prog, &funcs[0], None, None, 0);
+            f.flush_everything(prog, &funcs[0]);
+            assert_eq!(f.flush[&at(1)], x(&[0, 19, 30]));
+            assert_eq!(f.reload[&at(1)], x(&[0, 19]) | (1 << R_Z));
+            let mut callee = Flow::analyze(prog, &funcs[1], None, None, 0);
+            callee.flush_everything(prog, &funcs[1]);
+            assert_eq!(callee.term_flush[0], x(&[0, 30]) | (1 << R_Z));
+        });
     }
 }

@@ -224,3 +224,83 @@ pub(crate) fn cut_loop(f: &Func, header: usize) -> Option<Func> {
     g.link();
     Some(restrict(&g, 0, Vec::new()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{block_addr, cond, func, jump, table, trace};
+    use crate::types::TableSrc;
+
+    /// an interpreter: entry 0, call/return loop 1..n-1 around the dispatch loop 2..n-2, whose block 2 is a table
+    fn interpreter(n: usize) -> Func {
+        let handlers: Vec<usize> = (3..n - 2).collect();
+        let mut terms = vec![jump(1), jump(2), table(&handlers)];
+        terms.extend(handlers.iter().map(|_| jump(2)));
+        terms[n - 3] = jump(n - 2);
+        terms.push(cond(1, n - 1));
+        terms.push(Term::Ret(30));
+        assert_eq!(terms.len(), n);
+        func(terms)
+    }
+
+    #[test]
+    fn the_header_is_the_loop_around_the_widest_table() {
+        let f = interpreter(50);
+        assert_eq!(big_loop_header(&f, 40), Some(2));
+        assert_eq!(big_loop_header(&f, 60), None, "the function is too small");
+        assert_eq!(big_loop_header(&func(vec![cond(0, 1), Term::Ret(30)]), 1), Some(0));
+    }
+
+    #[test]
+    fn without_a_wide_table_the_largest_innermost_loop_counts() {
+        // 1 { 2 { 3 } 4 { 5 6 } } 7
+        let f =
+            func(vec![jump(1), jump(2), jump(3), cond(2, 4), jump(5), jump(6), cond(4, 7), cond(1, 8), Term::Ret(30)]);
+        assert_eq!(big_loop_header(&f, 2), Some(4));
+        assert_eq!(big_loop_header(&f, 4), Some(1), "only the outer loop is big enough");
+    }
+
+    #[test]
+    fn outlining_a_loop_keeps_the_behaviour() {
+        let f = interpreter(50);
+        let outer = cut_loop(&f, 2).unwrap();
+        let body = loop_body(&f, 2);
+        // the entry and block 1, whose edge to the loop is a tail call now
+        assert_eq!(outer.blocks.len(), 2);
+        assert!(matches!(outer.blocks[1].term, Term::Jump(Edge::Tail(Callee::LoopFn))));
+        assert!(body.blocks[0].is_synthetic() && matches!(body.blocks[0].term, Term::Resume(Edge::Blk(1))));
+        assert_eq!(body.blocks[1].start, block_addr(2));
+        assert!(Structure::new(&body).unwrap().is_loop[1]);
+        for seed in 1..=20 {
+            assert_eq!(trace(&f, &f, None, seed), trace(&f, &outer, Some(&body), seed));
+        }
+    }
+
+    #[test]
+    fn a_loop_that_a_table_enters_is_not_cut() {
+        let mut f = interpreter(50);
+        f.blocks[0].term = table(&[1, 2]);
+        f.link();
+        assert!(cut_loop(&f, 2).is_none());
+        assert!(cut_loop(&f, 1).is_none());
+        assert!(cut_loop(&f, 3).is_none(), "a handler");
+    }
+
+    #[test]
+    fn a_loop_at_the_entry_leaves_only_the_call() {
+        let f = func(vec![cond(0, 1), Term::Ret(30)]);
+        let outer = cut_loop(&f, 0).unwrap();
+        assert_eq!(outer.blocks.len(), 1);
+        assert!(matches!(outer.blocks[0].term, Term::Jump(Edge::Tail(Callee::LoopFn))));
+    }
+
+    #[test]
+    fn numbering_follows_the_kept_blocks() {
+        let f = func(vec![jump(3), Term::Ret(30), Term::Ret(29), table(&[4, 2]), jump(3)]);
+        let g = loop_body(&f, 3);
+        let starts: Vec<u64> = g.blocks.iter().map(|b| b.start).collect();
+        assert_eq!(starts, [0, block_addr(3), block_addr(2), block_addr(4)]);
+        let Term::Table { src: TableSrc::Reg(9), slots, .. } = &g.blocks[1].term else { panic!() };
+        assert_eq!(*slots, [(block_addr(2), 2), (block_addr(4), 3)].into());
+    }
+}

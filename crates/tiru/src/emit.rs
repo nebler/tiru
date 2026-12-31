@@ -279,7 +279,7 @@ impl<'a> Emitter<'a> {
         e.op(op::I32_SHL);
         e.i32c(0x1000);
         e.op(op::I32_ADD);
-        e.i64c(entry as i64);
+        e.addr64(entry as i64);
         e.mem_aligned(op::I64_STORE, 3);
         e.lget(cursor);
         e.i32c(4);
@@ -492,26 +492,28 @@ impl<'a> Emitter<'a> {
         self.set_pc(entry)
     }
 
+    /// After a call: if an unwinder returned to the landing pad of the call that ends at `ret`, continue there. (Some
+    /// restore the context with RET instead of BR. This consumes that return at the protected call, including a pad at
+    /// `ret` itself.)
+    fn catch_unwinder(&mut self, ret: u64) {
+        let prog = self.plan.prog;
+        let Some(&pad) = prog.seeds.pads.get(&ret) else { return };
+        let Some(&f) = prog.index.get(&pad) else { return };
+        let e = &mut self.em;
+        e.sget(G_PC);
+        e.addr64(pad as i64);
+        e.op(op::I64_EQ);
+        e.if_();
+        e.call(f);
+        e.return_();
+        e.end()
+    }
+
     /// After a call: if the callee did not return to `ret` (a longjmp unwinds), return too. At a call the x30 local still
     /// holds the return address (base + ret in PIC mode), which is shorter to compare against than the constant.
     fn check_return(&mut self, ret: u64, x30_is_ret: bool) {
-        let prog = self.plan.prog;
         let x30 = self.em.local_of(30);
-        let start = self.em.c.len();
         let e = &mut self.em;
-        // Some unwinders restore the context with RET instead of BR. Consume that return at the protected call, including
-        // a pad at ret itself.
-        if let Some(pad) = prog.seeds.pads.get(&ret) {
-            if let Some(&f) = prog.index.get(pad) {
-                e.sget(G_PC);
-                e.addr64(*pad as i64);
-                e.op(op::I64_EQ);
-                e.if_();
-                e.call(f);
-                e.return_();
-                e.end();
-            }
-        }
         e.sget(G_PC);
         if x30_is_ret {
             e.lget(x30)
@@ -521,8 +523,7 @@ impl<'a> Emitter<'a> {
         e.op(op::I64_NE);
         e.if_();
         e.return_();
-        e.end();
-        self.em.span(start, Glue::ReturnCheck)
+        e.end()
     }
 
     /// the indirect-call table slot of the guest address in local `l`
@@ -594,7 +595,7 @@ impl<'a> Emitter<'a> {
                             self.em.call(F_TRAP)
                         }
                     }
-                    self.after_call(a, true)
+                    self.after_call(b, a, true)
                 }
                 Ctl::CallReg(r) => {
                     self.counts.callregs += 1;
@@ -607,7 +608,7 @@ impl<'a> Emitter<'a> {
                     self.flush(flow.flush[&a]);
                     self.table_index(t);
                     self.em.call_indirect();
-                    self.after_call(a, true)
+                    self.after_call(b, a, true)
                 }
                 Ctl::Svc => {
                     self.flush(flow.flush[&a]);
@@ -619,11 +620,11 @@ impl<'a> Emitter<'a> {
                     }
                     self.em.call(F_SYS);
                     self.em.sset_post(0);
-                    self.after_call(a, false)
+                    self.after_call(b, a, false)
                 }
                 _ => {
                     if prog.cfg.coverage.contains(&inf.word) {
-                        self.em.i64c((a | (1 << 62)) as i64);
+                        self.em.addr64((a | (1 << 62)) as i64);
                         self.em.call(F_TRAP)
                     }
                     lift(&mut self.em, a, inf.word).expect("the scan lifted this word");
@@ -631,9 +632,15 @@ impl<'a> Emitter<'a> {
             }
         }
     }
-    /// after the call or system call at `a`
-    fn after_call(&mut self, a: u64, x30_is_ret: bool) {
-        self.check_return(a + 4, x30_is_ret);
+    /// after the call or system call at `a` in `b`
+    fn after_call(&mut self, b: &Block, a: u64, x30_is_ret: bool) {
+        let start = self.em.c.len();
+        self.catch_unwinder(a + 4);
+        let leaves = a == b.last() && self.continues_elsewhere(b);
+        if !leaves {
+            self.check_return(a + 4, x30_is_ret)
+        }
+        self.em.span(start, Glue::ReturnCheck);
         self.reload(self.plan.flow.reload[&a]);
         self.em.fsrc = FSrc::None
     }
@@ -726,14 +733,25 @@ impl<'a> Emitter<'a> {
                 }
                 self.indirect_tail(x, l)
             }
-            Term::Trap => {
-                self.em.addr64(b.last() as i64);
-                self.em.call(F_TRAP);
-                self.em.unreachable()
-            }
-            Term::Halt => self.em.unreachable(),
+            Term::Trap => self.trap(b.last()),
+            // after a call that should not return; `body` left out the return check if other code follows it
+            Term::Halt if self.continues_elsewhere(b) => self.em.return_(),
+            Term::Halt => self.trap(b.last()),
             Term::Switch(targets) => self.switch(x, targets),
         }
+    }
+
+    /// Whether the code after the call that ends `b` (a `Term::Halt` block) is an entry point of its own, such as a landing
+    /// pad after `throw;` or the next function. Then the guest pc after the call always leads to other code, also when
+    /// it is the return address.
+    fn continues_elsewhere(&self, b: &Block) -> bool {
+        matches!(b.term, Term::Halt) && self.plan.prog.index.contains_key(&b.end)
+    }
+    /// stop the program with an error at the instruction at `a`
+    fn trap(&mut self, a: u64) {
+        self.em.addr64(a as i64);
+        self.em.call(F_TRAP);
+        self.em.unreachable()
     }
 
     /// control goes along `e` from block `x`; nothing may be emitted after it before its steps have run
@@ -1012,5 +1030,101 @@ impl<'a> Emitter<'a> {
             self.em.lget(l);
             self.em.gset(self.plan.globals.index)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::lift::G_BASE;
+    use crate::reentry;
+    use crate::testutil::{asm::*, with_prog, TestElf, TEXT};
+
+    /// the code of the function at instruction `k`
+    fn body(elf: &TestElf, cfg: &Config, k: u64) -> Vec<u8> {
+        let cfg = Config { pic: false, ..cfg.clone() };
+        body_as_given(elf, &cfg, k)
+    }
+    fn body_as_given(elf: &TestElf, cfg: &Config, k: u64) -> Vec<u8> {
+        with_prog(&elf.build(), cfg, |prog, funcs| {
+            let (units, _) = reentry::plan(prog, funcs, 5);
+            let unit = units.iter().find(|u| u.f.entry == TEXT + 4 * k).unwrap();
+            UnitPlan::new(prog, unit, None).emit().code
+        })
+    }
+    fn code(emit: impl FnOnce(&mut Code)) -> Vec<u8> {
+        let mut c = Code::default();
+        emit(&mut c);
+        c.0
+    }
+    fn contains(code: &[u8], part: &[u8]) -> bool {
+        code.windows(part.len()).any(|w| w == part)
+    }
+    fn trap_at(a: u64) -> Vec<u8> {
+        code(|c| {
+            c.i64c(a as i64);
+            c.call(F_TRAP);
+            c.unreachable()
+        })
+    }
+
+    #[test]
+    fn a_call_that_does_not_return_traps_with_its_address() {
+        // the callee is `b .`; the word after the call is not code
+        let elf = TestElf::new(&[bl(2), 0, b(0)]);
+        assert!(contains(&body(&elf, &Config::default(), 0), &trap_at(TEXT)));
+    }
+
+    /// The word after the call is a function's entry (it could be a landing pad): the return address is a valid place to
+    /// continue, and only the caller can go there.
+    #[test]
+    fn code_after_a_call_that_does_not_return_is_left_to_the_caller() {
+        let body = body(&TestElf::new(&[bl(1), b(0)]), &Config::default(), 0);
+        assert!(!contains(&body, &trap_at(TEXT)));
+        assert!(body.ends_with(&code(|c| {
+            c.return_();
+            c.op(op::END)
+        })));
+    }
+
+    #[test]
+    fn instrumentation_reports_run_time_addresses() {
+        let cfg = Config { fntrace: true, coverage: [movz(0, 1)].into(), ..Config::default() };
+        let elf = TestElf::new(&[movz(0, 1), RET]).shared_object();
+        let relocated = |a: u64| {
+            code(|c| {
+                c.i64c(a as i64);
+                c.gget(G_BASE);
+                c.op(op::I64_ADD)
+            })
+        };
+        let pic = body_as_given(&elf, &cfg, 0);
+        assert!(contains(&pic, &[relocated(TEXT), vec![op::I64_STORE]].concat()), "--fntrace");
+        assert!(contains(&pic, &relocated(TEXT | (1 << 62))), "--coverage");
+        let fixed = body(&elf, &cfg, 0);
+        assert!(!contains(&fixed, &relocated(TEXT)) && !contains(&fixed, &relocated(TEXT | (1 << 62))));
+    }
+
+    /// every block is nested in the one before it
+    #[test]
+    fn deep_nesting_needs_no_deep_stack() {
+        let skips = |n: usize| TestElf::new(&[vec![cbz(0, 2); n], vec![RET, RET]].concat());
+        let elf = skips(3000);
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        let nested = small.spawn(move || body(&elf, &Config::default(), 0)).unwrap().join().unwrap();
+        assert!(nested.len() > 3000);
+        let dispatch = Config { dispatch: true, ..Config::default() };
+        assert!(body(&skips(100), &dispatch, 0).len() > 100);
+    }
+
+    #[test]
+    fn hot_locals_come_first_and_types_are_grouped() {
+        assert_eq!(number_locals(&[I64, I32, I64, I32], &[1, 9, 5, 0]), [0, 2, 1, 3]);
+        let types: Vec<u8> = (0..130).map(|k| if k % 2 == 0 { I64 } else { I32 }).collect();
+        let uses: Vec<u32> = (0..130).collect();
+        let numbers = number_locals(&types, &uses);
+        assert!(numbers[..3].iter().all(|&n| n >= 127), "the least used ones");
+        assert!(numbers[3..].iter().all(|&n| n < 127));
     }
 }

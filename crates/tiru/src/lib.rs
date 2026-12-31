@@ -33,6 +33,8 @@ mod stats;
 mod tables;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod testutil;
 mod types;
 mod wasm;
 
@@ -48,10 +50,11 @@ use elf::Elf;
 use emit::{Body, UnitPlan};
 use reentry::Unit;
 use scan::{Seeds, Text};
-use stats::{CodeStats, Discovered, EmitStats, Stats, Times};
+use stats::{CodeStats, EmitStats, Stats, Times};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use tables::Tables;
+use types::Func;
 
 /// the results of a translation
 #[derive(Debug)]
@@ -107,19 +110,7 @@ pub fn translate(elf_bytes: &[u8], cfg: &Config) -> Result<Artifacts, Error> {
     let cfg = &Config { pic: cfg.pic && elf.is_relocatable(), ..cfg.clone() };
     let mut debug = String::new();
 
-    let text = Text::scan(elf)?;
-    let data_pointers = text.data_pointers();
-    let tables = Tables::resolve(&text, &data_pointers, cfg);
-    if cfg.debug.tables {
-        tables.describe(&mut debug)
-    }
-    let seeds = Seeds::collect(&text, &tables, &data_pointers, cfg);
-    let Discovery { funcs, noreturn, rounds, noreturn_rounds } = discover(&text, &tables, &seeds, cfg);
-    let mut taken: HashSet<u64> = seeds.taken.clone();
-    taken.extend(tables.sites.values().flat_map(|t| &t.targets));
-    let flags = FlagFlow::analyze(&funcs, &taken, |a| text.info(a));
-    let index = funcs.iter().zip(module::FIRST_FUNC..).map(|(f, i)| (f.entry, i)).collect();
-    let mut prog = Prog { cfg, text, tables, seeds, flags, index };
+    let (mut prog, funcs, discovery) = analyze(elf, cfg)?;
     let code = CodeStats::new(&prog, &funcs);
     describe_funcs(&prog, &funcs, &code, &mut debug);
     let analysis_done = elapsed();
@@ -152,13 +143,29 @@ pub fn translate(elf_bytes: &[u8], cfg: &Config) -> Result<Artifacts, Error> {
         (wasm, cfg.map.then(|| map::render(&prog, &units, &bodies, &offsets)))
     };
     let times = Times { analysis: analysis_done, emit: emit_done.saturating_sub(analysis_done), total: elapsed() };
-    let discovered = Discovered { rounds, noreturn, noreturn_rounds };
-    let stats = Stats { discovered, code, plan, emit, wasm_bytes: wasm.len(), times }.json(&prog);
+    let stats = Stats { discovery, code, plan, emit, wasm_bytes: wasm.len(), times }.json(&prog);
     Ok(Artifacts { wasm, map, stats, debug })
 }
 
-fn describe_funcs(prog: &Prog, funcs: &[types::Func], code: &CodeStats, out: &mut String) {
+/// find the functions of a program, and what holds for all of them
+fn analyze<'a>(elf: Elf<'a>, cfg: &'a Config) -> Result<(Prog<'a>, Vec<Func>, Discovery), Error> {
+    let text = Text::scan(elf)?;
+    let data_pointers = text.data_pointers();
+    let tables = Tables::resolve(&text, &data_pointers, cfg);
+    let seeds = Seeds::collect(&text, &tables, &data_pointers, cfg);
+    let (funcs, discovery) = discover(&text, &tables, &seeds, cfg);
+    let mut taken: HashSet<u64> = seeds.taken.clone();
+    taken.extend(tables.sites.values().flat_map(|t| &t.targets));
+    let flags = FlagFlow::analyze(&funcs, &taken, |a| text.info(a));
+    let index = funcs.iter().zip(module::FIRST_FUNC..).map(|(f, i)| (f.entry, i)).collect();
+    Ok((Prog { cfg, text, tables, seeds, flags, index }, funcs, discovery))
+}
+
+fn describe_funcs(prog: &Prog, funcs: &[Func], code: &CodeStats, out: &mut String) {
     let debug = &prog.cfg.debug;
+    if debug.tables {
+        prog.tables.describe(out)
+    }
     if debug.unsupported {
         *out += &code.describe_unsupported()
     }

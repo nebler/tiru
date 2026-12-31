@@ -69,6 +69,8 @@ struct Load {
     signed: bool,
     hoisted: bool,
     index: Option<TableIndex>,
+    /// the number of entries, if a compare tested this load's index register (see `Bound::certain`)
+    limit: Option<u64>,
 }
 
 /// the symbolic value of a register
@@ -340,11 +342,13 @@ impl Table {
 fn read_table(text: &Text, sym: Sym, bound: Option<Bound>, starts: &BTreeSet<u64>) -> Option<Table> {
     let (load, anchor, shift, anchor_insn) = match sym {
         Sym::Load(load) if load.esize == 8 => (Load { signed: false, ..load }, None, 0, 0),
-        Sym::Slot { addr, hoisted } => (Load { tbl: addr, esize: 8, signed: false, hoisted, index: None }, None, 0, 0),
+        Sym::Slot { addr, hoisted } => {
+            (Load { tbl: addr, esize: 8, signed: false, hoisted, index: None, limit: None }, None, 0, 0)
+        }
         Sym::Target { load, anchor, shift, anchor_insn } => (load, Some(anchor), shift, anchor_insn),
         _ => return None,
     };
-    let Load { tbl, esize, signed, hoisted, index } = load;
+    let Load { tbl, esize, signed, hoisted, index, .. } = load;
     let next_table = starts.range(tbl.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
     let room = next_table.saturating_sub(tbl) / u64::from(esize);
     let bound = if matches!(sym, Sym::Slot { .. }) { Some(Bound { value: 1, certain: true }) } else { bound };
@@ -427,7 +431,7 @@ impl<'t, 'a> Search<'t, 'a> {
                 sym => {
                     // no range check in the window: look for one in a predecessor that branches to its start (GCC)
                     let early = || w.index_at_start.and_then(|reg| self.pred_bound(w.start, reg));
-                    found.push((a, sym, w.bound().or_else(early)))
+                    found.push((a, sym, w.bound(sym).or_else(early)))
                 }
             }
         }
@@ -455,7 +459,7 @@ impl<'t, 'a> Search<'t, 'a> {
                 Sym::Load(load) if load.esize == 8 => Sym::Load(Load { index: None, ..load }),
                 _ => return None,
             };
-            parts.push((sym, w.bound()))
+            parts.push((sym, w.bound(sym)))
         }
         Some(parts)
     }
@@ -473,7 +477,7 @@ impl<'t, 'a> Search<'t, 'a> {
             if !matches!(sym, Sym::Target { .. }) {
                 continue;
             }
-            for t in read_table(self.text, sym, window.bound(), starts).map_or(Vec::new(), |t| t.targets) {
+            for t in read_table(self.text, sym, window.bound(sym), starts).map_or(Vec::new(), |t| t.targets) {
                 if !out.contains(&t) {
                     out.push(t)
                 }
@@ -730,7 +734,6 @@ impl<'t, 'a> Search<'t, 'a> {
             constants: [None; 32],
             limit: None,
             compared: 0,
-            certain: false,
             last_cmp: None,
         };
         w.guard_of_start();
@@ -757,18 +760,23 @@ struct Window<'s, 't, 'a> {
     slots: HashMap<u64, Sym>,
     /// the results of `constant_at_start` so far
     constants: [Option<Option<u64>>; 32],
-    /// The number of table entries from a compare and branch. It is certain when the table load indexes with a register
-    /// in `compared`: the register the compare tested, or a copy of it.
+    /// The number of table entries from a compare and branch. It is certain for the next table load if that indexes with
+    /// a register in `compared`: the register the compare tested, or a copy of it.
     limit: Option<u64>,
     compared: u32,
-    certain: bool,
     /// the last compare: its index, immediate and register
     last_cmp: Option<(usize, u64, usize)>,
 }
 
 impl Window<'_, '_, '_> {
-    fn bound(&self) -> Option<Bound> {
-        self.limit.map(|value| Bound { value, certain: self.certain })
+    /// the size of the table that `sym` was loaded from
+    fn bound(&self, sym: Sym) -> Option<Bound> {
+        let tested = match sym {
+            Sym::Load(load) | Sym::Target { load, .. } => load.limit,
+            _ => None,
+        };
+        let certain = tested.map(|value| Bound { value, certain: true });
+        certain.or(self.limit.map(|value| Bound { value, certain: false }))
     }
     fn set_limit(&mut self, value: u64, reg: usize) {
         self.limit = Some(value);
@@ -943,10 +951,9 @@ impl Window<'_, '_, '_> {
         let scaled = (w >> 12) & 1 == 1 || size == 0;
         let base = self.constant(k, rn(w));
         let guarded = if base.is_none() && size < 3 && scaled { self.guarded_base(k) } else { None };
-        // the first table load decides (later redefinitions of the compared register do not matter)
-        if compared != 0 {
-            self.certain = (compared >> index) & 1 == 1
-        }
+        // the compare says nothing about later loads (their index may be what this one loads)
+        let tested = if compared == 0 { guarded.is_some() } else { (compared >> index) & 1 == 1 };
+        let limit = self.limit.filter(|_| tested);
         self.compared = 0;
         let ext = match (w >> 13) & 7 {
             2 => Some(IndexExt::U32),
@@ -963,7 +970,7 @@ impl Window<'_, '_, '_> {
             return;
         };
         self.regs[rd(w)] =
-            Sym::Load(Load { tbl, esize: 1 << size, signed: opc == 2, hoisted: at == 0, index: table_index });
+            Sym::Load(Load { tbl, esize: 1 << size, signed: opc == 2, hoisted: at == 0, index: table_index, limit });
         let from_start = !self.search.text.infos[self.start..k].iter().any(|i| i.sets(index));
         self.index_at_start = from_start.then_some(index)
     }
@@ -992,7 +999,6 @@ impl Window<'_, '_, '_> {
             return None;
         }
         self.limit = Some(count);
-        self.certain = true;
         Some((base, 0))
     }
 
@@ -1018,5 +1024,219 @@ impl Window<'_, '_, '_> {
             }
             _ => Sym::Unknown,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::Elf;
+    use crate::testutil::{asm::*, unwind_tables, TestElf, DATA, TEXT};
+
+    /// the tables of a program with `code` at TEXT and `data` at DATA
+    fn resolve(code: &[u32], data: &[u8]) -> Tables {
+        resolve_elf(&TestElf::new(code).data(data).build())
+    }
+    fn resolve_elf(elf: &[u8]) -> Tables {
+        let text = Text::scan(Elf::parse(elf).unwrap()).unwrap();
+        let pointers = text.data_pointers();
+        Tables::resolve(&text, &pointers, &Config::default())
+    }
+    /// addresses of instructions by index
+    fn at(k: u64) -> u64 {
+        TEXT + 4 * k
+    }
+    fn pointers(targets: &[u64]) -> Vec<u8> {
+        targets.iter().flat_map(|t| t.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn absolute_table_with_a_range_check() {
+        let code = [
+            cmp_imm(0, 2),
+            b_cond(HI, 7),
+            adrp(1, at(2), DATA),
+            add_imm(1, 1, 0),
+            ldr_uxtw(2, 1, 0),
+            br(2),
+            RET,
+            RET,
+            RET, // default
+        ];
+        let tables = resolve(&code, &pointers(&[at(6), at(7), at(6), at(8)]));
+        let t = &tables.sites[&at(5)];
+        assert_eq!(t.targets, [at(6), at(7), at(6)], "the entry after the bound is not read");
+        assert!(t.bounded && t.absolute && !t.hoisted && !t.labelset);
+        assert_eq!(t.index, Some(TableIndex { reg: 0, ext: IndexExt::U32, load: at(4) }));
+        assert_eq!((t.tbl, t.esize), (DATA, 8));
+    }
+
+    #[test]
+    fn a_bounded_table_with_a_bad_entry_is_not_resolved() {
+        let code = [cmp_imm(0, 1), b_cond(HI, 6), adrp(1, at(2), DATA), ldr_uxtw(2, 1, 0), br(2), RET, RET, RET];
+        let tables = resolve(&code, &pointers(&[at(5), 0x1234]));
+        assert!(tables.sites.is_empty());
+        assert!(tables.unresolved.contains(&at(4)));
+    }
+
+    #[test]
+    fn unbounded_tables_end_at_the_first_invalid_entry() {
+        let code = [adrp(1, at(0), DATA), ldr_uxtw(2, 1, 0), br(2), RET, RET];
+        let t = &resolve(&code, &pointers(&[at(3), at(4), 7, at(3)])).sites[&at(2)];
+        assert_eq!(t.targets, [at(3), at(4)]);
+        assert!(!t.bounded);
+    }
+
+    /// clang: byte offsets from an anchor in the code, in units of 4 bytes
+    #[test]
+    fn relative_byte_table() {
+        let code = [
+            cmp_imm(8, 3),
+            b_cond(HI, 9),
+            adrp(9, at(2), DATA),
+            add_imm(9, 9, 16),
+            adr(10, at(4), at(8)),
+            ldrb_reg(11, 9, 8),
+            add_lsl(10, 10, 11, 2),
+            br(10),
+            RET,
+            RET,
+            RET,
+        ];
+        let mut data = vec![0xFF; 16];
+        data.extend([0, 1, 2, 1]);
+        let t = &resolve(&code, &data).sites[&at(7)];
+        assert_eq!(t.targets, [at(8), at(9), at(10), at(9)]);
+        assert!(t.bounded && !t.absolute);
+        assert_eq!(t.anchor_insn, at(4));
+        assert_eq!(t.index, Some(TableIndex { reg: 8, ext: IndexExt::U64, load: at(5) }));
+    }
+
+    /// GCC: `ldrh w1, [x1, w0, uxtw #1]; adr x2, anchor; add x1, x2, w1, sxth #2`: the add extends the entries, which can be
+    /// negative
+    #[test]
+    fn relative_halfword_table_with_signed_entries() {
+        let code = [
+            RET,
+            cmp_imm(0, 1),
+            b_cond(HI, 7),
+            adrp(1, at(3), DATA),
+            ldrh_uxtw(1, 1, 0),
+            adr(2, at(5), at(8)),
+            add_sxth(1, 2, 1, 2),
+            br(1),
+            RET,
+            RET,
+        ];
+        let data = [1i16, -8].map(i16::to_le_bytes).concat();
+        assert_eq!(resolve(&code, &data).sites[&at(7)].targets, [at(9), at(0)]);
+    }
+
+    /// GCC places the range check away from the table code, which is entered by a branch
+    #[test]
+    fn range_check_that_branches_to_the_table_code() {
+        let code = |cc| [cmp_imm(0, 1), b_cond(cc, 2), RET, adrp(1, at(3), DATA), ldr_uxtw(2, 1, 0), br(2), RET, RET];
+        let data = pointers(&[at(6), at(7), at(6)]);
+        let targets = |cc| resolve(&code(cc), &data).sites[&at(5)].targets.len();
+        assert_eq!((targets(LS), targets(LO)), (2, 1));
+    }
+
+    /// the compare tests the index of the first of two loads: its bound is a hint for the second table
+    #[test]
+    fn bound_of_a_two_level_dispatch_is_uncertain() {
+        let code = [
+            cmp_imm(0, 0),
+            b_cond(HI, 8),
+            adrp(1, at(2), DATA),
+            add_imm(3, 1, 64),
+            ldrb_reg(0, 3, 0),
+            ldr_uxtw(2, 1, 0),
+            br(2),
+            RET,
+            RET,
+            RET,
+        ];
+        let mut data = pointers(&[at(7), at(8)]);
+        data.resize(72, 0);
+        let t = &resolve(&code, &data).sites[&at(6)];
+        assert!(!t.bounded);
+        assert_eq!(t.targets, [at(7), at(8)]);
+    }
+
+    #[test]
+    fn constant_slot_of_a_label_table() {
+        let code = [adrp(1, at(0), DATA), ldr_imm(2, 1, 8), br(2), RET, RET];
+        let t = &resolve(&code, &pointers(&[at(3), at(4)])).sites[&at(2)];
+        assert_eq!(t.targets, [at(4)]);
+        assert!(t.bounded);
+    }
+
+    /// a base that both paths into a join define alike is known after it; one that they define differently is not
+    #[test]
+    fn hoisted_bases_need_agreement_on_all_paths() {
+        let code = |other: u64| {
+            [
+                adrp(1, at(0), DATA),
+                b_cond(LS, 2),
+                add_imm(1, 1, other as u32),
+                ldrh_uxtw(4, 1, 0), // join
+                adr(2, at(4), at(7)),
+                add_sxth(3, 2, 4, 2),
+                br(3),
+                RET,
+                RET,
+            ]
+        };
+        let data = [0i16, 1, 1000].map(i16::to_le_bytes).concat();
+        let same = resolve(&code(0), &data);
+        assert_eq!(same.sites[&at(6)].targets, [at(7), at(8)]);
+        assert!(same.sites[&at(6)].hoisted);
+        assert!(resolve(&code(2), &data).sites.is_empty());
+    }
+
+    /// the target is computed in one block, spilled, and reloaded by the `br`'s block
+    #[test]
+    fn spilled_target() {
+        let code = [
+            cmp_imm(0, 1),
+            b_cond(HI, 8),
+            adrp(1, at(2), DATA),
+            ldr_uxtw(2, 1, 0),
+            str_sp(2, 8),
+            b(1),
+            ldr_sp(3, 8), // a join point
+            br(3),
+            RET,
+            RET,
+        ];
+        let data = pointers(&[at(8), at(9)]);
+        let unwind = unwind_tables(&[(at(0), at(10), None)]);
+        let elf = |code: &[u32]| TestElf::new(code).data(&data).unwind(unwind.clone()).build();
+        let tables = resolve_elf(&elf(&code));
+        assert_eq!(tables.sites[&at(7)].targets, [at(8), at(9)]);
+        assert_eq!(tables.sites[&at(7)].index, None, "the index is not in the block of the br");
+        // another store to the slot could hold anything
+        let mut unknown = code;
+        unknown[5] = str_sp(7, 8);
+        assert_ne!(resolve_elf(&elf(&unknown)).sites.get(&at(7)).map(|t| t.bounded), Some(true));
+    }
+
+    /// an unresolved `br` can reach the labels of its function that are in data, but not other functions
+    #[test]
+    fn label_sets() {
+        let code = [ldr_imm(2, 5, 0), br(2), RET, RET, RET];
+        let data = pointers(&[at(2), at(3), at(4)]);
+        let unwind = unwind_tables(&[(at(0), at(4), None), (at(4), at(5), None)]);
+        let tables = resolve_elf(&TestElf::new(&code).data(&data).unwind(unwind).build());
+        let t = &tables.sites[&at(1)];
+        assert!(t.labelset && !t.bounded);
+        assert_eq!(t.targets, [at(2), at(3)]);
+        assert_eq!(tables.label_targets, [at(2), at(3)].into());
+    }
+
+    #[test]
+    fn a_plain_indirect_jump_is_not_a_table() {
+        let tables = resolve(&[ldr_imm(16, 0, 0), br(16), RET], &[]);
+        assert!(tables.sites.is_empty() && tables.unresolved.is_empty());
     }
 }
