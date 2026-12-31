@@ -1,7 +1,10 @@
 // Unit tests of the generators. The differential runs themselves need Docker and Node: `tiru-fuzz insn|cfg`, and
 // the fixed-seed group `fuzz` of tests/suite.ts.
 use crate::gen::{decode_bitmask, mem_ok, Fix, REGION};
-use crate::harness::{build, Case, REC};
+use crate::harness::{
+    build, build_marked, parse_marked, Case, RunState, END_MAGIC, REC, START_MAGIC,
+};
+use crate::insn::{fails, is_excl_status_only_diff, CaseResult};
 use std::collections::BTreeSet;
 
 #[test]
@@ -18,7 +21,11 @@ fn memory_accesses_stay_in_the_region() {
     for seed in 0..2000u64 {
         let c = Case::gen(seed, 40, &[]);
         assert!(mem_ok(&c.seq, &c.off0), "case {seed:#x} leaves its region");
-        for i in &c.seq { if let Some(m) = &i.mem { assert!(m.hi - m.lo <= 64 && m.hi <= REGION + 256) } }
+        for i in &c.seq {
+            if let Some(m) = &i.mem {
+                assert!(m.hi - m.lo <= 64 && m.hi <= REGION + 256)
+            }
+        }
     }
 }
 
@@ -44,8 +51,14 @@ fn only_restricts_classes() {
 
 #[test]
 fn bitmask_immediates() {
-    assert_eq!(decode_bitmask(0, 0b111100, 0, 64), Some(0x5555_5555_5555_5555));
-    assert_eq!(decode_bitmask(1, 0b000111, 4, 64), Some(0xF000_0000_0000_000F));
+    assert_eq!(
+        decode_bitmask(0, 0b111100, 0, 64),
+        Some(0x5555_5555_5555_5555)
+    );
+    assert_eq!(
+        decode_bitmask(1, 0b000111, 4, 64),
+        Some(0xF000_0000_0000_000F)
+    );
     assert_eq!(decode_bitmask(0, 0b111111, 0, 32), None); // all-ones element: reserved
     assert_eq!(decode_bitmask(1, 0, 0, 32), None); // 64-bit element in a 32-bit operation
 }
@@ -63,7 +76,9 @@ fn batch_elf_layout() {
 #[test]
 fn generated_encodings_match_the_llvm_assembler() {
     // needs zig (its LLVM assembler); skipped without it
-    if crate::suite::zig().is_none() { return }
+    if crate::suite::zig().is_none() {
+        return;
+    }
     assert_eq!(crate::suite::selfcheck(3000, 99), 0);
 }
 
@@ -77,5 +92,168 @@ fn c_programs_are_reproducible_and_reducible() {
         let (b, _) = crate::cgen::program_with(seed, &skip);
         assert_eq!(b.matches('{').count(), b.matches('}').count());
         assert!(b.len() < a.len());
+    }
+}
+
+#[test]
+fn marked_elf_layout_and_parser() {
+    let cases: Vec<Case> = (0..3).map(|s| Case::gen(s, 6, &[])).collect();
+    let e = build_marked(&cases);
+    assert_eq!(&e[0..4], b"\x7fELF");
+
+    // Simulate case 0 done, case 1 trapped mid-execution, case 2 never run.
+    let mut out = Vec::new();
+    out.extend_from_slice(&START_MAGIC.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&END_MAGIC.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&vec![0xAAu8; REC]);
+    // Case 1 starts but traps before writing END_MAGIC + record
+    out.extend_from_slice(&START_MAGIC.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+
+    let parsed = parse_marked(&out, 3);
+    assert_eq!(parsed[0], RunState::Done(vec![0xAAu8; REC]));
+    assert_eq!(parsed[1], RunState::Trapped);
+    assert_eq!(parsed[2], RunState::NotRun);
+
+    // Trapped fails; NotRun does not fail (prevents cascade into cases k+1..)
+    let trap_res = CaseResult {
+        native: RunState::Done(vec![0; REC]),
+        tiru: RunState::Trapped,
+        slot: 1,
+    };
+    let not_run_res = CaseResult {
+        native: RunState::Done(vec![0; REC]),
+        tiru: RunState::NotRun,
+        slot: 2,
+    };
+    assert!(fails(&trap_res));
+    assert!(!fails(&not_run_res));
+}
+
+#[test]
+fn flaky_classification_requires_excl_store_status_only() {
+    // Find a case containing an excl-store instruction
+    let c = (0..500u64)
+        .map(|s| Case::gen(s, 20, &["atomic".into()]))
+        .find(|c| c.seq.iter().any(|i| i.class == "excl-store"))
+        .expect("should generate an excl-store case");
+    let status_reg = c
+        .seq
+        .iter()
+        .find(|i| i.class == "excl-store")
+        .map(|i| ((i.word >> 16) & 31) as usize)
+        .unwrap();
+    let other_reg = (0..31)
+        .find(|&r| {
+            !c.seq
+                .iter()
+                .filter(|i| i.class == "excl-store")
+                .any(|i| ((i.word >> 16) & 31) as usize == r)
+        })
+        .unwrap();
+
+    let base = vec![0u8; REC];
+    // 1) Only status_reg differs -> flaky
+    let mut nat_status = base.clone();
+    nat_status[8 * status_reg] = 1;
+    let r_status = CaseResult {
+        native: RunState::Done(nat_status),
+        tiru: RunState::Done(base.clone()),
+        slot: 0,
+    };
+    assert!(is_excl_status_only_diff(&c, &r_status));
+
+    // 2) Another register also differs -> NOT flaky
+    let mut nat_other = base.clone();
+    nat_other[8 * status_reg] = 1;
+    nat_other[8 * other_reg] = 2;
+    let r_other = CaseResult {
+        native: RunState::Done(nat_other),
+        tiru: RunState::Done(base.clone()),
+        slot: 0,
+    };
+    assert!(!is_excl_status_only_diff(&c, &r_other));
+
+    // 3) Memory differs -> NOT flaky
+    let mut nat_mem = base.clone();
+    nat_mem[8 * status_reg] = 1;
+    nat_mem[768] ^= 0xFF;
+    let r_mem = CaseResult {
+        native: RunState::Done(nat_mem),
+        tiru: RunState::Done(base.clone()),
+        slot: 0,
+    };
+    assert!(!is_excl_status_only_diff(&c, &r_mem));
+
+    // 4) Non-excl-store case -> NEVER flaky even if one register differs
+    let non_excl = Case::gen(1, 20, &["int".into()]);
+    let mut nat_int = base.clone();
+    nat_int[0] = 1;
+    let r_int = CaseResult {
+        native: RunState::Done(nat_int),
+        tiru: RunState::Done(base),
+        slot: 0,
+    };
+    assert!(!is_excl_status_only_diff(&non_excl, &r_int));
+}
+
+#[test]
+fn simd_generator_covers_vector_fp_and_multi_reg_tbl() {
+    let mut seen = BTreeSet::new();
+    for seed in 0..400u64 {
+        let c = Case::gen(seed, 40, &["simd".into()]);
+        for ins in &c.seq {
+            let t = &ins.text;
+            for key in ["fcmeq ", "fcmge ", "fcmgt "] {
+                if t.starts_with(key) {
+                    seen.insert(key.trim().to_string());
+                }
+            }
+            for mn in ["fsqrt", "fcvtzs", "fcvtzu", "scvtf", "ucvtf"] {
+                if t.starts_with(&format!("{mn} ")) {
+                    if t.contains(".2d") {
+                        seen.insert(format!("{mn}.2d"));
+                    } else if t.contains(".4s") {
+                        seen.insert(format!("{mn}.4s"));
+                    }
+                }
+            }
+            if t.starts_with("tbl ") {
+                let nregs = t.matches(".16b").count();
+                // target/index may also be .16b; count registers inside `{ ... }`
+                if let (Some(a), Some(b)) = (t.find('{'), t.find('}')) {
+                    let count = t[a..b].matches(".16b").count();
+                    let _ = nregs;
+                    if (2..=4).contains(&count) {
+                        seen.insert(format!("tbl-{count}"));
+                    }
+                }
+            }
+        }
+    }
+    for req in [
+        "fcmeq",
+        "fcmge",
+        "fcmgt",
+        "fsqrt.4s",
+        "fsqrt.2d",
+        "fcvtzs.4s",
+        "fcvtzs.2d",
+        "fcvtzu.4s",
+        "fcvtzu.2d",
+        "scvtf.4s",
+        "scvtf.2d",
+        "ucvtf.4s",
+        "ucvtf.2d",
+        "tbl-2",
+        "tbl-3",
+        "tbl-4",
+    ] {
+        assert!(
+            seen.contains(req),
+            "generator did not cover {req}; seen: {seen:?}"
+        );
     }
 }
