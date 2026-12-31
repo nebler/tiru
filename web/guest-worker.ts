@@ -6,7 +6,7 @@
 // Atomics.wait on a SharedArrayBuffer until the page writes a line into it (needs a cross-origin isolated page).
 import { LinuxHost } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
-import { fetchOk } from "./net.ts";
+import { compileWasm, fetchOk } from "./net.ts";
 
 interface Local { t: "local"; cooperative: boolean; file: File | string; inputs: File[]; run: RunMsg }
 interface Load { t: "load"; base: string }
@@ -52,11 +52,16 @@ self.onmessage = async (ev: MessageEvent<Load | RunMsg | Local>) => {
   if (m.t === "load") {
     try {
       const t0 = performance.now();
-      const [w, e, j] = await Promise.all(["prog.wasm", "prog.elf", "meta.json"].map((f) => fetchOk(m.base + f).then((r) => r.arrayBuffer())));
-      const t1 = performance.now();
-      mod = await WebAssembly.compile(w);
-      elf = new Uint8Array(e); meta = JSON.parse(new TextDecoder().decode(j));
-      post({ t: "loaded", fetchMs: t1 - t0, compileMs: performance.now() - t1, wasmBytes: w.byteLength });
+      const [wasm, e, j] = await Promise.all([
+        compileWasm(m.base + "prog.wasm"),
+        fetchOk(m.base + "prog.elf").then((r) => r.arrayBuffer()),
+        fetchOk(m.base + "meta.json").then((r) => r.json()),
+      ]);
+      const elapsed = performance.now() - t0;
+      mod = wasm.mod;
+      elf = new Uint8Array(e);
+      meta = j;
+      post({ t: "loaded", fetchMs: elapsed, compileMs: 0, wasmBytes: meta.wasm_bytes ?? wasm.bytes });
     } catch (err) { post({ t: "error", msg: String(err) }); }
     return;
   }

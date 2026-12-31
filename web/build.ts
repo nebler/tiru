@@ -12,11 +12,11 @@
 //   index.html style.css *.js host/*.js       the page and its modules (types stripped, imports rewritten to .js)
 //   data/<prog>/prog.wasm prog.elf meta.json  translated module, stripped ELF image (the PT_LOAD bytes), tiru stats
 //   data/<prog>/map/index.json, map/<n>.json  function list, and per-function shards: address map, glue spans,
-//                                             CFG, jump tables, arm64 text, Wasm body bytes
+//                                             CFG, jump tables, arm64 text, Wasm [start, end) byte offsets
 //   data/tests/*.json                         inputs and recorded reference outputs for the in-browser checks
-//   data/sqlite3/sample.db                    the sample database (built by the translated sqlite3 itself)
+//   data/sqlite3/tiru.db                      the sample database (built by the translated sqlite3 itself)
 //   vendor/unkernel/                          unkernel's browser build (optional)
-//   _headers                                  COOP/COEP for static hosts that read it (Netlify, Cloudflare Pages)
+//   _headers                                  COOP/COEP/CORP/nosniff/Cache-Control for static hosts (Netlify, CF Pages)
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -44,22 +44,58 @@ function tool(name: string): string {
 const run = (cmd: string, args: string[]) => { const r = spawnSync(cmd, args, { maxBuffer: 1 << 30 }); if (r.status !== 0) throw new Error(`${cmd} ${args.join(" ")}: ${r.stderr}`); return r.stdout; };
 
 // ------------------------------------------------------------------ pages
-function buildPages() {
+function computeBuildHash(): string {
+  const h = crypto.createHash("sha256");
+  for (const dir of [path.join(root, "web"), path.join(root, "host")]) {
+    for (const f of fs.readdirSync(dir).sort()) {
+      if (!/\.(ts|html|css|svg)$/.test(f) || ["build.ts", "serve.ts", "check.ts"].includes(f)) continue;
+      const p = path.join(dir, f);
+      if (fs.statSync(p).isFile()) { h.update(f); h.update(fs.readFileSync(p)); }
+    }
+  }
+  for (const prog of Object.keys(PROGRAMS)) {
+    for (const rel of ["meta.json", "prog.wasm", "prog.elf", "map/index.json"]) {
+      const p = path.join(site, "data", prog, rel);
+      if (fs.existsSync(p)) { h.update(`${prog}/${rel}`); h.update(fs.readFileSync(p)); }
+    }
+  }
+  const tiruWasm = path.join(site, "tiru.wasm");
+  if (fs.existsSync(tiruWasm)) { h.update("tiru.wasm"); h.update(fs.readFileSync(tiruWasm)); }
+  return h.digest("hex").slice(0, 12);
+}
+
+function buildPages(buildHash: string) {
   fs.mkdirSync(path.join(site, "host"), { recursive: true });
   for (const f of fs.readdirSync(site)) if (/\.(js|html|css)$/.test(f)) fs.rmSync(path.join(site, f));
   const rewrite = (src: string) => src
-    .replace(/(["'])\.\.\/host\/([\w-]+)\.ts\1/g, '$1./host/$2.js$1')
-    .replace(/(["'])\.\/([\w-]+)\.ts\1/g, '$1./$2.js$1');
+    .replace(/(["'])\.\.\/host\/([\w-]+)\.ts\1/g, `$1./host/$2.js?v=${buildHash}$1`)
+    .replace(/(["'])\.\/([\w-]+)\.ts\1/g, `$1./$2.js?v=${buildHash}$1`);
   const strip = (from: string, to: string) => fs.writeFileSync(to, rewrite(stripTypeScriptTypes(fs.readFileSync(from, "utf8"), { mode: "strip" })));
   for (const f of fs.readdirSync(path.join(root, "web"))) {
     const p = path.join(root, "web", f);
     if (f.endsWith(".ts") && !["build.ts", "serve.ts", "check.ts"].includes(f)) strip(p, path.join(site, f.replace(/\.ts$/, ".js")));
-    else if (f.endsWith(".html")) fs.writeFileSync(path.join(site, f), fs.readFileSync(p, "utf8").replace(/src="([\w-]+)\.ts"/g, 'src="$1.js"'));
-    else if (/\.(css|svg)$/.test(f)) fs.copyFileSync(p, path.join(site, f));
+    else if (f.endsWith(".html")) {
+      const html = fs.readFileSync(p, "utf8")
+        .replace(/src="([\w-]+)\.ts"/g, `src="$1.js?v=${buildHash}"`)
+        .replace(/href="([\w-]+\.css)"/g, `href="$1?v=${buildHash}"`);
+      fs.writeFileSync(path.join(site, f), html);
+    } else if (/\.(css|svg)$/.test(f)) fs.copyFileSync(p, path.join(site, f));
   }
   for (const f of ["core.ts", "memfs.ts"]) strip(path.join(root, "host", f), path.join(site, "host", f.replace(/\.ts$/, ".js")));
-  fs.writeFileSync(path.join(site, "_headers"), "/*\n  Cross-Origin-Opener-Policy: same-origin\n  Cross-Origin-Embedder-Policy: require-corp\n");
-  log("pages → out/site/");
+  fs.writeFileSync(path.join(site, "version.js"), `export const BUILD_HASH = "${buildHash}";\n`);
+  fs.writeFileSync(
+    path.join(site, "_headers"),
+    "/*\n" +
+      "  Cross-Origin-Opener-Policy: same-origin\n" +
+      "  Cross-Origin-Embedder-Policy: require-corp\n" +
+      "  Cross-Origin-Resource-Policy: same-origin\n" +
+      "  X-Content-Type-Options: nosniff\n" +
+      "/\n" +
+      "  Cache-Control: no-cache\n" +
+      "/*.html\n" +
+      "  Cache-Control: no-cache\n",
+  );
+  log(`pages → out/site/ (build ${buildHash})`);
 }
 
 // ------------------------------------------------------------------ programs: translation, map shards
@@ -98,7 +134,7 @@ function buildProgram(name: string) {
     const ins = pcs.map((r) => [r, dis.get(f.entry + r) ?? "?"]);
     let glue = 0; for (let i = 0; i < f.spans.length; i += 3) glue += f.spans[i + 1] - f.spans[i];
     glueBytes += glue; codeBytes += f.end - f.start; tables += f.jt.length;
-    const rec = { idx: f.idx, entry: f.entry, name: f.name, start: f.start, end: f.end, pairs: f.pairs, spans: f.spans, bb: f.bb, jt: f.jt, irr: f.irr, dispatch: f.dispatch, ins, body: wasm.subarray(f.start, f.end).toString("base64") };
+    const rec = { idx: f.idx, entry: f.entry, name: f.name, start: f.start, end: f.end, pairs: f.pairs, spans: f.spans, bb: f.bb, jt: f.jt, irr: f.irr, dispatch: f.dispatch, ins };
     const s = JSON.stringify(rec).length;
     if (shardBytes + s > 400_000) flush();
     // [idx, name, entry, guest instructions, wasm bytes, blocks, jump tables, irreducible repaired, glue bytes, shard]
@@ -187,7 +223,6 @@ function copyUnkernel() {
 }
 
 fs.mkdirSync(site, { recursive: true });
-buildPages();
 if (!pagesOnly) {
   if (!fs.existsSync(tiru)) { console.error("target/release/tiru missing: cargo build --release"); process.exit(1); }
   run("cargo", ["rustc", "-j", "4", "-p", "tiru", "--release", "--target", "wasm32-unknown-unknown", "--",
@@ -198,3 +233,4 @@ if (!pagesOnly) {
   buildSampleDb();
   copyUnkernel();
 }
+buildPages(computeBuildHash());

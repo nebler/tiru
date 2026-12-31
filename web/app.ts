@@ -156,7 +156,11 @@ async function initRepl(prog: string) {
       sess = await startSession(prog, {
         argv: cfg.argv, cwd: cfg.cwd, winsize: term.size(), files: cfg.files ? await cfg.files() : undefined,
         onOut: (b) => term.write(b), onWait: idle,
-        onLoad: (i) => { st.load = `${fmtB(i.wasmBytes)} fetched in ${ms(i.fetchMs)}, compiled in ${ms(i.compileMs)} (lazily: functions compile on first call)`; st.loadMs = performance.now() - tl; },
+        onLoad: (i) => {
+          const timing = i.compileMs > 0 ? `fetched in ${ms(i.fetchMs)}, compiled in ${ms(i.compileMs)}` : `fetched & compiled in ${ms(i.fetchMs)}`;
+          st.load = `${fmtB(i.wasmBytes)} ${timing} (lazily: functions compile on first call)`;
+          st.loadMs = performance.now() - tl;
+        },
       });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -211,7 +215,7 @@ async function initJq() {
     metaEl.textContent = "loading jq…";
     try {
       const li = await jqGuest.load();
-      metaEl.textContent = `${fmtB(li.wasmBytes)} fetched in ${ms(li.fetchMs)}, compiled in ${ms(li.compileMs)}`;
+      metaEl.textContent = li.compileMs > 0 ? `${fmtB(li.wasmBytes)} fetched in ${ms(li.fetchMs)}, compiled in ${ms(li.compileMs)}` : `${fmtB(li.wasmBytes)} fetched & compiled in ${ms(li.fetchMs)}`;
       return true;
     } catch (e) {
       jqGuest.terminate();

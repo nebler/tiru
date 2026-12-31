@@ -23,20 +23,39 @@ let pw: any;
 try { pw = await import(spec); } catch { console.log("playwright-core not found: skipping (see the header of web/check.ts)"); process.exit(0); }
 if (!fs.existsSync(path.join(root, "out", "site", "data", "lua", "prog.wasm"))) { console.log("out/site not built: run node web/build.ts"); process.exit(1); }
 
-const port = 8700 + Math.floor(Math.random() * 30);
-const server = spawn(process.execPath, [path.join(import.meta.dirname, "serve.ts"), String(port)], { stdio: ["ignore", "pipe", "inherit"] });
-await new Promise((r) => server.stdout!.once("data", r));
-const base = `http://127.0.0.1:${port}/`;
+function startServer(extra: string[] = []): Promise<{ proc: ReturnType<typeof spawn>; base: string }> {
+  return new Promise((res, rej) => {
+    const proc = spawn(process.execPath, [path.join(import.meta.dirname, "serve.ts"), "0", ...extra], { stdio: ["ignore", "pipe", "inherit"] });
+    let buf = "";
+    proc.stdout!.on("data", (d) => {
+      buf += d.toString();
+      const m = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(buf);
+      if (m) res({ proc, base: `http://127.0.0.1:${m[1]}/` });
+    });
+    proc.on("exit", (code) => rej(new Error(`serve.ts exited early with ${code}`)));
+  });
+}
+
+const { proc: server, base } = await startServer();
 const browser = which === "chrome" ? await pw.chromium.launch({ channel: "chrome" }) : await pw[which].launch();
 const shotDir = path.join(import.meta.dirname, "screenshots"); if (shots) fs.mkdirSync(shotDir, { recursive: true });
 let failed = 0;
 const ok = (name: string, cond: boolean, detail = "") => { console.log(`${cond ? "PASS" : "FAIL"} [${which}] ${name}${detail ? "  " + detail : ""}`); if (!cond) failed++; };
 const T = 120_000;
 
-async function newPage(q = "", opts: any = {}) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, ...opts });
-  page.on("pageerror", (e: Error) => { console.log(`  page error: ${e.message}`); });
-  await page.goto(base + q);
+const hasUnkernel = fs.existsSync(path.join(root, "out", "site", "vendor", "unkernel", "web.mjs"));
+
+async function newPage(q = "", opts: any = {}, baseUrl = base) {
+  const { allowConsoleErrors = false, ...ctxOpts } = opts;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, ...ctxOpts });
+  page.on("pageerror", (e: Error) => { ok("pageerror", false, e.message); });
+  page.on("console", (msg: any) => {
+    if (msg.type() !== "error" || allowConsoleErrors) return;
+    const loc = msg.location()?.url ?? "";
+    if (!hasUnkernel && loc.includes("vendor/unkernel/")) return;
+    ok("console error", false, `${msg.text()}${loc ? ` (${loc})` : ""}`);
+  });
+  await page.goto(baseUrl + q);
   await page.waitForFunction(() => (globalThis as any).showcase?.ready, null, { timeout: T });
   return page;
 }
@@ -193,13 +212,50 @@ try {
   }
   if (shots) await page.locator("#check").screenshot({ path: path.join(shotDir, `checks-${which}.png`) });
 
-  // --- translation view: every shard of Lua decodes; the default function of each program renders
+  // --- translation view: default function of each program renders (slicing Wasm from prog.wasm)
   await page.locator("#xlate").scrollIntoViewIfNeeded();
   for (const prog of ["lua", "sqlite3", "qjs", "jq"]) {
     await page.selectOption("#x-prog", prog);
     await page.waitForFunction((p: string) => (globalThis as any).xlateReady?.prog === p, prog, { timeout: T });
     const x = await page.evaluate(() => (globalThis as any).xlateReady);
     ok(`translation view ${prog}`, x.unknown === 0 && x.depth === 0 && x.wasm > 10, JSON.stringify(x));
+  }
+  // Check deep function legibility + windowed virtualization on JS_CallInternal.loop (qjs)
+  await page.selectOption("#x-prog", "qjs");
+  await page.waitForFunction(() => (globalThis as any).xlateReady?.prog === "qjs", null, { timeout: T });
+  const bigBtn = page.locator('#xl .x-list button', { hasText: 'JS_CallInternal.loop' }).first();
+  if (await bigBtn.count()) {
+    await bigBtn.click();
+    await page.waitForFunction(() => (globalThis as any).xlateReady?.fn === "JS_CallInternal.loop", null, { timeout: T });
+    const checkDeep = await page.evaluate(() => {
+      const pane = document.querySelector("#xl .x-wasm") as HTMLElement;
+      pane.scrollTop = Math.floor(pane.scrollHeight / 2);
+      return new Promise<{ rendered: number; visibleText: number }>((res) => requestAnimationFrame(() => requestAnimationFrame(() => {
+        const rows = [...pane.querySelectorAll<HTMLElement>(".r.w")];
+        const pr = pane.getBoundingClientRect();
+        let visibleText = 0;
+        for (const r of rows) {
+          const ia = r.querySelector(".ia") as HTMLElement | null;
+          if (!ia) continue;
+          const t = ia.textContent ?? "";
+          const m = /\S/.exec(t);
+          if (!m) continue;
+          const range = document.createRange();
+          const walker = document.createTreeWalker(ia, NodeFilter.SHOW_TEXT);
+          let node: Node | null;
+          while ((node = walker.nextNode())) {
+            const idx = (node.textContent ?? "").search(/\S/);
+            if (idx >= 0) {
+              range.setStart(node, idx); range.setEnd(node, idx + 1);
+              if (range.getBoundingClientRect().left < pr.right - 8) visibleText++;
+              break;
+            }
+          }
+        }
+        res({ rendered: rows.length, visibleText });
+      })));
+    });
+    ok("deep function legible & virtualized", checkDeep.rendered > 10 && checkDeep.rendered < 200 && checkDeep.visibleText === checkDeep.rendered, JSON.stringify(checkDeep));
   }
   await page.selectOption("#x-prog", "lua");
   await page.waitForFunction(() => (globalThis as any).xlateReady?.prog === "lua", null, { timeout: T });
@@ -231,6 +287,30 @@ try {
   if (await p2.evaluate(() => !!(WebAssembly as any).Suspending)) await repl(p2, "lua", "print(('jspi'):upper(), 2^10)", "JSPI\t1024.0");
   else console.log(`SKIP [${which}] JSPI not available`);
   await p2.close();
+
+  // --- regression: ?prog="] does not inject into querySelector
+  const pBadProg = await newPage("?prog=%22%5D");
+  ok("invalid ?prog= falls back cleanly", await pBadProg.evaluate(() => (globalThis as any).showcase?.ready === true));
+  await pBadProg.close();
+
+  // --- regression: HTTP 500 on prog.wasm recovers cleanly in Race (no stuck button or pageerror)
+  const pErr = await newPage("", { allowConsoleErrors: true });
+  await pErr.route("**/data/jq/prog.wasm*", (route: any) => route.fulfill({ status: 500, body: "boom" }));
+  await pErr.selectOption("#race-w", "jq");
+  await pErr.click("#race-go");
+  await pErr.waitForFunction(() => !(document.querySelector("#race-go") as HTMLButtonElement).disabled, null, { timeout: 20_000 });
+  const raceNote = await pErr.textContent("#race-note");
+  ok("race recovers from HTTP 500", raceNote.includes("500") || raceNote.includes("failed"), raceNote);
+  await pErr.close();
+
+  // --- regression: --no-isolation does not link #mode-switch to ?stdin=worker
+  const noIso = await startServer(["--no-isolation"]);
+  try {
+    const pNoIso = await newPage("", {}, noIso.base);
+    const hasHref = await pNoIso.evaluate(() => document.querySelector("#mode-switch")!.hasAttribute("href"));
+    ok("non-isolated mode-switch has no worker href", !hasHref);
+    await pNoIso.close();
+  } finally { noIso.proc.kill(); }
 
   if (shots) {
     // phone width, dark

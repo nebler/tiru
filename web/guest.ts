@@ -7,7 +7,7 @@
 //             Promise and the whole Wasm stack suspends (no headers needed; the tab is busy while the guest computes).
 import { LinuxHost } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
-import { fetchOk } from "./net.ts";
+import { compileWasm, fetchOk } from "./net.ts";
 import type { RunMsg } from "./guest-worker.ts";
 
 export type StdinMode = "worker" | "jspi";
@@ -128,14 +128,17 @@ function loadMainBundle(prog: string): Promise<MainBundle> {
     const p = (async () => {
       const base = dataBase(prog);
       const t0 = performance.now();
-      const [w, e, j] = await Promise.all(["prog.wasm", "prog.elf", "meta.json"].map((f) => fetchOk(base + f).then((r) => r.arrayBuffer())));
-      const t1 = performance.now();
-      const mod = await WebAssembly.compile(w);
+      const [wasm, e, j] = await Promise.all([
+        compileWasm(base + "prog.wasm"),
+        fetchOk(base + "prog.elf").then((r) => r.arrayBuffer()),
+        fetchOk(base + "meta.json").then((r) => r.json()),
+      ]);
+      const elapsed = performance.now() - t0;
       return {
-        mod,
+        mod: wasm.mod,
         elf: new Uint8Array(e),
-        meta: JSON.parse(new TextDecoder().decode(j)),
-        info: { fetchMs: t1 - t0, compileMs: performance.now() - t1, wasmBytes: w.byteLength },
+        meta: j,
+        info: { fetchMs: elapsed, compileMs: 0, wasmBytes: j.wasm_bytes ?? wasm.bytes },
       };
     })().catch((err) => {
       mainBundles.delete(prog);

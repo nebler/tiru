@@ -1,5 +1,6 @@
 // Runs only in the disposable guest worker. Reject invalid ranges before they
 // reach the Rust parser. Its linear memory and the worker lifetime are bounded too.
+import { compileWasm, versioned } from "./net.ts";
 const MiB = 1 << 20;
 function validate(bytes: Uint8Array) {
   const malformed = new Error("This ELF is truncated or malformed. Try a complete Linux executable.");
@@ -42,7 +43,7 @@ function validate(bytes: Uint8Array) {
 }
 
 export async function translate(file: File | string, progress: (stage: string, size?: number) => void, cooperative = false) {
-  const blob = typeof file === "string" ? await fetch(`data/${file}/prog.elf`).then(r => {
+  const blob = typeof file === "string" ? await fetch(versioned(`data/${file}/prog.elf`)).then(r => {
     if (!r.ok) throw new Error("Couldn’t load the example. Try again.");
     return r.blob();
   }) : file;
@@ -52,7 +53,8 @@ export async function translate(file: File | string, progress: (stage: string, s
   validate(elf);
   progress("Loading translator");
   let wasm!: Uint8Array, meta: any;
-  const { instance } = await WebAssembly.instantiateStreaming(fetch("tiru.wasm"), { env: {
+  const { mod } = await compileWasm("tiru.wasm");
+  const instance = await WebAssembly.instantiate(mod, { env: {
     result(p: number, n: number, j: number, len: number) {
       const buf = e.memory.buffer;
       wasm = new Uint8Array(buf, p, n).slice();
