@@ -18,6 +18,10 @@ pub fn input(len: usize) -> *mut u8 {
 #[no_mangle]
 pub fn compile(cooperative: u32) {
     let opts = super::Opts { cooperative: cooperative != 0, ..super::defaults() };
-    let (wasm, stats) = super::translate(INPUT.take(), opts, true, false, None, "");
-    unsafe { result(wasm.as_ptr(), wasm.len(), stats.as_ptr(), stats.len()) }
+    // the page checks the file before it calls; an error it did not foresee traps, which it reports as a failure
+    let out = match super::translate(&INPUT.take(), opts, true, false, false, "") {
+        Ok(out) => out,
+        Err(e) => panic!("{e}"),
+    };
+    unsafe { result(out.wasm.as_ptr(), out.wasm.len(), out.stats.as_ptr(), out.stats.len()) }
 }

@@ -1,0 +1,480 @@
+//! ELF loading: segments, dynamic relocations, symbols and unwind ranges.
+//!
+//! The kernel needs only the ELF header and the program headers to run a file, so only those can make parsing fail.
+//! Section headers, symbols, dynamic tables and unwind tables are hints for the translator: a part of them that is
+//! missing or malformed is ignored.
+use crate::eh_frame;
+use crate::error::Error;
+use crate::reader::BinaryReader;
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+pub(crate) const ET_EXEC: u16 = 2;
+pub(crate) const ET_DYN: u16 = 3;
+const EM_AARCH64: u16 = 183;
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+pub(crate) const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PHDR_SIZE: u16 = 56;
+
+const SHT_PROGBITS: u32 = 1;
+const SHT_SYMTAB: u32 = 2;
+const SHT_RELA: u32 = 4;
+const SHT_DYNSYM: u32 = 11;
+const SHF_EXECINSTR: u64 = 4;
+const SHDR_SIZE: u16 = 64;
+
+const DT_PLTRELSZ: u64 = 2;
+const DT_STRTAB: u64 = 5;
+const DT_SYMTAB: u64 = 6;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_JMPREL: u64 = 23;
+const DT_RELRSZ: u64 = 35;
+const DT_RELR: u64 = 36;
+
+const R_AARCH64_JUMP_SLOT: u32 = 1026;
+const R_AARCH64_RELATIVE: u32 = 1027;
+const R_AARCH64_IRELATIVE: u32 = 1032;
+
+const STT_FUNC: u8 = 2;
+const STT_GNU_IFUNC: u8 = 10;
+const SYM_SIZE: usize = 24;
+const RELA_SIZE: usize = 24;
+/// longer symbol names are ignored, so that a string table without terminators cannot cost quadratic time
+const MAX_NAME: usize = 1 << 16;
+
+/// an executable PT_LOAD layout wider than this must be at least a quarter code (see `Error::SparseText`)
+const SPARSE_TEXT_MIN: u64 = 16 << 20;
+
+const SETJMP_NAMES: &[&str] = &["setjmp", "_setjmp", "__setjmp", "sigsetjmp", "__sigsetjmp"];
+pub(crate) fn is_setjmp(name: &str) -> bool {
+    SETJMP_NAMES.contains(&name)
+}
+
+/// a PT_LOAD segment; its file range lies inside the file and its address range does not wrap
+pub(crate) struct Seg {
+    pub(crate) vaddr: u64,
+    pub(crate) off: u64,
+    pub(crate) filesz: u64,
+    pub(crate) memsz: u64,
+    pub(crate) flags: u32,
+}
+
+impl Seg {
+    pub(crate) fn executable(&self) -> bool {
+        self.flags & PF_X != 0
+    }
+    /// end of the part backed by the file
+    pub(crate) fn file_end(&self) -> u64 {
+        self.vaddr + self.filesz
+    }
+}
+
+/// one entry of a table of address-sized relocations: where, and the link-time value stored there
+type Relative = (u64, u64);
+
+pub(crate) struct Elf<'a> {
+    bytes: &'a [u8],
+    pub(crate) segs: Vec<Seg>,
+    pub(crate) entry: u64,
+    pub(crate) etype: u16,
+    pub(crate) phoff: u64,
+    pub(crate) phnum: u16,
+    pub(crate) phent: u16,
+    /// has a PT_INTERP segment: a dynamic linker loads this program
+    pub(crate) interp: bool,
+    pub(crate) has_dynamic: bool,
+    /// R_AARCH64_RELATIVE and DT_RELR relocations, in file order and by address
+    pub(crate) relative: Vec<Relative>,
+    pub(crate) relmap: HashMap<u64, u64>,
+    /// GOT slots of lazily bound functions, with the function's name
+    pub(crate) jmpslots: HashMap<u64, Cow<'a, str>>,
+    /// address ranges of executable sections (empty without section headers)
+    pub(crate) xsecs: Vec<(u64, u64)>,
+    /// function address ranges from the unwind tables, sorted
+    pub(crate) fdes: Vec<(u64, u64)>,
+    /// functions defined in .symtab and in .dynsym
+    pub(crate) funcsyms: Vec<u64>,
+    pub(crate) dynfuncs: Vec<u64>,
+    pub(crate) symnames: HashMap<u64, Cow<'a, str>>,
+    pub(crate) setjmp_syms: Vec<u64>,
+    /// ifunc resolvers of a static binary
+    pub(crate) irel: Vec<u64>,
+    sections: Vec<Section<'a>>,
+}
+
+#[derive(Clone)]
+struct Section<'a> {
+    name: Cow<'a, str>,
+    ty: u32,
+    flags: u64,
+    addr: u64,
+    off: u64,
+    size: u64,
+    link: usize,
+}
+
+impl<'a> Elf<'a> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Elf<'a>, Error> {
+        if bytes.get(..4) != Some(b"\x7fELF") {
+            return Err(Error::NotElf);
+        }
+        let mut r = BinaryReader::at(bytes, 4);
+        expect("EI_CLASS", r.u8()?.into(), 2, "2 (64-bit)")?;
+        expect("EI_DATA", r.u8()?.into(), 1, "1 (little-endian)")?;
+        let mut r = BinaryReader::at(bytes, 16);
+        let etype = r.u16()?;
+        expect("e_machine", r.u16()?.into(), EM_AARCH64.into(), "183 (AArch64)")?;
+        if etype != ET_EXEC && etype != ET_DYN {
+            let expected = "2 (executable) or 3 (shared object)";
+            return Err(Error::Unsupported { field: "e_type", value: etype.into(), expected });
+        }
+        r.skip(4)?; // e_version
+        let entry = r.u64()?;
+        let phoff = r.u64()?;
+        let shoff = r.u64()?;
+        r.skip(6)?; // e_flags, e_ehsize
+        let phent = r.u16()?;
+        let phnum = r.u16()?;
+        let shent = r.u16()?;
+        let shnum = r.u16()?;
+        let shstrndx = r.u16()?;
+        if phnum != 0 {
+            expect("e_phentsize", phent.into(), PHDR_SIZE.into(), "56")?;
+        }
+
+        let mut segs = Vec::new();
+        let mut dynamic = None;
+        let mut eh_frame_hdr = None;
+        let mut interp = false;
+        let mut headers = BinaryReader::at(bytes, phoff);
+        for index in 0..usize::from(phnum) {
+            let ph = Phdr::read(&mut headers)?;
+            match ph.ty {
+                PT_LOAD => segs.push(ph.load_segment(index, bytes.len() as u64)?),
+                PT_DYNAMIC => dynamic = Some((ph.vaddr, ph.memsz)),
+                PT_GNU_EH_FRAME => eh_frame_hdr = Some(ph.vaddr),
+                PT_INTERP => interp = true,
+                _ => {}
+            }
+        }
+
+        let mut elf = Elf {
+            bytes,
+            segs,
+            entry,
+            etype,
+            phoff,
+            phnum,
+            phent,
+            interp,
+            has_dynamic: dynamic.is_some(),
+            relative: Vec::new(),
+            relmap: HashMap::new(),
+            jmpslots: HashMap::new(),
+            xsecs: Vec::new(),
+            fdes: Vec::new(),
+            funcsyms: Vec::new(),
+            dynfuncs: Vec::new(),
+            symnames: HashMap::new(),
+            setjmp_syms: Vec::new(),
+            irel: Vec::new(),
+            sections: read_sections(bytes, shoff, shent, shnum, shstrndx).unwrap_or_default(),
+        };
+        if let Some((addr, size)) = dynamic {
+            elf.read_dynamic(addr, size);
+        }
+        elf.relmap = elf.relative.iter().copied().collect();
+        elf.read_sections();
+        if let Some(hdr) = eh_frame_hdr {
+            elf.fdes = eh_frame::search_table(&elf, hdr);
+        }
+        // no .eh_frame_hdr (static glibc binaries): walk .eh_frame itself
+        if elf.fdes.is_empty() {
+            if let Some((start, end)) = elf.eh_frame_range() {
+                let fdes = eh_frame::fdes(&elf, start, end);
+                elf.fdes = fdes
+                    .iter()
+                    .filter(|f| f.len > 0)
+                    .filter_map(|f| Some((f.start, f.start.checked_add(f.len)?)))
+                    .collect();
+                elf.fdes.sort();
+            }
+        }
+        Ok(elf)
+    }
+
+    /// the address range [lo, hi) of all executable segments' file contents, in whole instruction words
+    pub(crate) fn text_range(&self) -> Result<(u64, u64), Error> {
+        let code = || self.segs.iter().filter(|s| s.executable() && s.filesz > 0);
+        let lo = code().map(|s| s.vaddr).min().ok_or(Error::NoExecutableSegment)?;
+        let hi = code().map(|s| s.file_end()).max().ok_or(Error::NoExecutableSegment)?;
+        let (span, bytes) = (hi - lo, code().fold(0u64, |n, s| n.saturating_add(s.filesz)));
+        if span > SPARSE_TEXT_MIN && span / 4 > bytes {
+            return Err(Error::SparseText { span, code: bytes });
+        }
+        Ok((lo & !3, hi.saturating_add(3) & !3))
+    }
+
+    /// the end of the highest segment, where the heap starts
+    pub(crate) fn brk(&self) -> u64 {
+        self.segs.iter().map(|s| s.vaddr + s.memsz).max().unwrap_or(0)
+    }
+
+    /// relocations, not pointers found in the data, say where addresses are stored
+    pub(crate) fn has_relocations(&self) -> bool {
+        self.etype == ET_DYN || self.has_dynamic
+    }
+
+    fn read_dynamic(&mut self, addr: u64, size: u64) {
+        let mut tags: HashMap<u64, u64> = HashMap::new();
+        for a in entries(addr, size, 16) {
+            let (Some(tag), Some(value)) = (self.u64at(a), self.u64at(a + 8)) else { break };
+            if tag == 0 {
+                break;
+            }
+            tags.insert(tag, value);
+        }
+        let table = |start: u64, size: u64| Some((*tags.get(&start)?, *tags.get(&size)?));
+        if let (Some((rela, size)), Some(&symtab), Some(&strtab)) =
+            (table(DT_JMPREL, DT_PLTRELSZ), tags.get(&DT_SYMTAB), tags.get(&DT_STRTAB))
+        {
+            for r in self.rela_at(rela, size) {
+                if r.ty != R_AARCH64_JUMP_SLOT {
+                    continue;
+                }
+                let sym = symtab.wrapping_add(SYM_SIZE as u64 * u64::from(r.sym));
+                if let Some(name) = self.u32at(sym).and_then(|n| self.name_at(strtab.wrapping_add(n))) {
+                    self.jmpslots.insert(r.offset, name);
+                }
+            }
+        }
+        for (rela, size) in [table(DT_RELA, DT_RELASZ), table(DT_JMPREL, DT_PLTRELSZ)].into_iter().flatten() {
+            let relative = self.rela_at(rela, size).into_iter().filter(|r| r.ty == R_AARCH64_RELATIVE);
+            self.relative.extend(relative.map(|r| (r.offset, r.addend)));
+        }
+        if let Some((relr, size)) = table(DT_RELR, DT_RELRSZ) {
+            self.read_relr(relr, size);
+        }
+    }
+
+    fn rela_at(&self, addr: u64, size: u64) -> Vec<Rela> {
+        entries(addr, size, RELA_SIZE as u64)
+            .map_while(|a| Rela::read(&mut BinaryReader::new(self.bytes_at(a, RELA_SIZE as u64)?)).ok())
+            .collect()
+    }
+
+    /// DT_RELR: an even entry is an address; an odd one is a bitmap of which of the 63 words after the last
+    /// covered address are relocated. The value is stored in place.
+    fn read_relr(&mut self, addr: u64, size: u64) {
+        let mut next = 0u64;
+        for a in entries(addr, size, 8) {
+            let Some(entry) = self.u64at(a) else { break };
+            if entry & 1 == 0 {
+                self.relative.extend(self.u64at(entry).map(|v| (entry, v)));
+                next = entry.wrapping_add(8);
+            } else {
+                for bit in (0..63).filter(|bit| (entry >> (bit + 1)) & 1 == 1) {
+                    let word = next.wrapping_add(8 * bit);
+                    self.relative.extend(self.u64at(word).map(|v| (word, v)));
+                }
+                next = next.wrapping_add(63 * 8);
+            }
+        }
+    }
+
+    fn read_sections(&mut self) {
+        for s in self.sections.clone() {
+            match s.ty {
+                SHT_PROGBITS if s.flags & SHF_EXECINSTR != 0 => {
+                    self.xsecs.push((s.addr, s.addr.saturating_add(s.size)));
+                }
+                // in a static binary: IRELATIVE (ifunc resolvers, called from apply_irel through blr)
+                SHT_RELA => {
+                    let rela = self.file_range(s.off, s.size).chunks_exact(RELA_SIZE);
+                    let rela = rela.filter_map(|c| Rela::read(&mut BinaryReader::new(c)).ok());
+                    self.irel.extend(rela.filter(|r| r.ty == R_AARCH64_IRELATIVE).map(|r| r.addend));
+                }
+                SHT_SYMTAB | SHT_DYNSYM => {
+                    let strings = self.sections.get(s.link).map_or(&[][..], |t| self.file_range(t.off, u64::MAX));
+                    for c in self.file_range(s.off, s.size).chunks_exact(SYM_SIZE) {
+                        self.read_symbol(c, s.ty, strings);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn read_symbol(&mut self, sym: &'a [u8], table: u32, strings: &'a [u8]) {
+        let mut r = BinaryReader::new(sym);
+        let (Ok(name), Ok(info), Ok(_other), Ok(shndx), Ok(value)) = (r.u32(), r.u8(), r.u8(), r.u16(), r.u64()) else {
+            return;
+        };
+        if !matches!(info & 0xF, STT_FUNC | STT_GNU_IFUNC) || shndx == 0 {
+            return;
+        }
+        if table == SHT_SYMTAB { &mut self.funcsyms } else { &mut self.dynfuncs }.push(value);
+        let name = strings.get(name as usize..).and_then(name_in).unwrap_or_default();
+        if is_setjmp(&name) {
+            self.setjmp_syms.push(value);
+        }
+        if !name.is_empty() {
+            self.symnames.entry(value).or_insert(name);
+        }
+    }
+
+    /// C++ landing pads (see `eh_frame::landing_pads`)
+    pub(crate) fn landing_pads(&self) -> Vec<eh_frame::LandingPad> {
+        self.eh_frame_range().map_or_else(Vec::new, |(start, end)| eh_frame::landing_pads(self, start, end))
+    }
+
+    /// the address range of .eh_frame, from its section header
+    fn eh_frame_range(&self) -> Option<(u64, u64)> {
+        let s = self.sections.iter().find(|s| s.name == ".eh_frame")?;
+        Some((s.addr, s.addr.saturating_add(s.size)))
+    }
+
+    /// whether [a, a + n) is file contents of a segment that is not writable
+    pub(crate) fn readonly(&self, a: u64, n: u64) -> bool {
+        let Some(end) = a.checked_add(n) else { return false };
+        self.segs.iter().any(|s| a >= s.vaddr && end <= s.file_end() && s.flags & PF_W == 0)
+    }
+
+    /// the function range of the unwind tables that contains `a`
+    pub(crate) fn fde_of(&self, a: u64) -> Option<(u64, u64)> {
+        let i = self.fdes.partition_point(|f| f.0 <= a).checked_sub(1)?;
+        Some(self.fdes[i]).filter(|f| a < f.1)
+    }
+
+    /// the file contents from address `a` to the end of its segment
+    pub(crate) fn segment_from(&self, a: u64) -> Option<&'a [u8]> {
+        let s = self.segs.iter().find(|s| a >= s.vaddr && a < s.file_end())?;
+        self.bytes.get((s.off + (a - s.vaddr)) as usize..(s.off + s.filesz) as usize)
+    }
+
+    /// `n` bytes of file contents at address `a`
+    fn bytes_at(&self, a: u64, n: u64) -> Option<&'a [u8]> {
+        let end = a.checked_add(n)?;
+        let s = self.segs.iter().find(|s| a >= s.vaddr && end <= s.file_end())?;
+        let off = (s.off + (a - s.vaddr)) as usize;
+        self.bytes.get(off..off + n as usize)
+    }
+
+    pub(crate) fn u8at(&self, a: u64) -> Option<u64> {
+        BinaryReader::new(self.bytes_at(a, 1)?).u8().ok().map(u64::from)
+    }
+    pub(crate) fn u16at(&self, a: u64) -> Option<u64> {
+        BinaryReader::new(self.bytes_at(a, 2)?).u16().ok().map(u64::from)
+    }
+    pub(crate) fn u32at(&self, a: u64) -> Option<u64> {
+        BinaryReader::new(self.bytes_at(a, 4)?).u32().ok().map(u64::from)
+    }
+    pub(crate) fn u64at(&self, a: u64) -> Option<u64> {
+        BinaryReader::new(self.bytes_at(a, 8)?).u64().ok()
+    }
+    fn name_at(&self, a: u64) -> Option<Cow<'a, str>> {
+        name_in(self.segment_from(a)?)
+    }
+
+    /// `size` bytes at file offset `off`, clamped to the end of the file
+    fn file_range(&self, off: u64, size: u64) -> &'a [u8] {
+        let len = self.bytes.len() as u64;
+        let (start, end) = (off.min(len), off.saturating_add(size).min(len));
+        &self.bytes[start as usize..end as usize]
+    }
+}
+
+fn expect(field: &'static str, value: u64, want: u64, expected: &'static str) -> Result<(), Error> {
+    if value == want {
+        Ok(())
+    } else {
+        Err(Error::Unsupported { field, value, expected })
+    }
+}
+
+/// start addresses of the whole `step`-sized entries of a table; stops before the address space ends
+fn entries(addr: u64, size: u64, step: u64) -> impl Iterator<Item = u64> {
+    (0..size / step).map_while(move |k| addr.checked_add(k * step).filter(|a| a.checked_add(step).is_some()))
+}
+
+/// a NUL-terminated name as UTF-8 (malformed sequences become U+FFFD)
+fn name_in(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    let bytes = &bytes[..bytes.len().min(MAX_NAME)];
+    BinaryReader::new(bytes).cstr().ok().map(String::from_utf8_lossy)
+}
+
+struct Phdr {
+    ty: u32,
+    flags: u32,
+    off: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+}
+
+impl Phdr {
+    fn read(r: &mut BinaryReader) -> Result<Phdr, Error> {
+        let (ty, flags, off, vaddr) = (r.u32()?, r.u32()?, r.u64()?, r.u64()?);
+        r.skip(8)?; // p_paddr
+        let (filesz, memsz) = (r.u64()?, r.u64()?);
+        r.skip(8)?; // p_align
+        Ok(Phdr { ty, flags, off, vaddr, filesz, memsz })
+    }
+
+    fn load_segment(&self, index: usize, file_len: u64) -> Result<Seg, Error> {
+        let bad = |reason| Err(Error::BadSegment { index, reason });
+        if self.off.checked_add(self.filesz).is_none_or(|end| end > file_len) {
+            return bad("its contents reach past the end of the file");
+        }
+        if self.filesz > self.memsz {
+            return bad("p_filesz is larger than p_memsz");
+        }
+        if self.vaddr.checked_add(self.memsz).is_none() {
+            return bad("its address range wraps around");
+        }
+        Ok(Seg { vaddr: self.vaddr, off: self.off, filesz: self.filesz, memsz: self.memsz, flags: self.flags })
+    }
+}
+
+struct Rela {
+    offset: u64,
+    ty: u32,
+    sym: u32,
+    addend: u64,
+}
+
+impl Rela {
+    fn read(r: &mut BinaryReader) -> Result<Rela, Error> {
+        Ok(Rela { offset: r.u64()?, ty: r.u32()?, sym: r.u32()?, addend: r.u64()? })
+    }
+}
+
+/// the section headers; an error if the table is missing, has an unknown entry size or leaves the file
+fn read_sections(bytes: &[u8], shoff: u64, shent: u16, shnum: u16, shstrndx: u16) -> Result<Vec<Section<'_>>, Error> {
+    if shoff == 0 {
+        return Ok(Vec::new());
+    }
+    expect("e_shentsize", shent.into(), SHDR_SIZE.into(), "64")?;
+    let mut r = BinaryReader::at(bytes, shoff);
+    let mut names = Vec::new();
+    let mut sections = Vec::new();
+    for _ in 0..shnum {
+        names.push(r.u32()?);
+        let (ty, flags, addr, off, size, link) = (r.u32()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u32()?);
+        r.skip(20)?; // sh_info, sh_addralign, sh_entsize
+        sections.push(Section { name: Cow::default(), ty, flags, addr, off, size, link: link as usize });
+    }
+    if let Some(strings) = sections.get(usize::from(shstrndx)).map(|s| s.off) {
+        for (s, name) in sections.iter_mut().zip(names) {
+            let start = strings.saturating_add(name.into()).min(bytes.len() as u64);
+            s.name = name_in(&bytes[start as usize..]).unwrap_or_default();
+        }
+    }
+    Ok(sections)
+}

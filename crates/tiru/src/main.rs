@@ -3,225 +3,18 @@
 // `if a { .. } if b { .. }` on one line is intended, not a missing `else`; and index loops walk several parallel
 // per-block arrays (blocks, live sets, flush masks) by block number.
 #![allow(clippy::suspicious_else_formatting, clippy::needless_range_loop)]
+#[cfg(not(target_arch = "wasm32"))]
+mod cli;
+mod eh_frame;
+mod elf;
+mod error;
+mod json;
 mod lift;
+mod reader;
+use elf::Elf;
+use error::Error;
 use lift::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
-// ------------------------------------------------------------------ ELF
-struct Seg { vaddr: u64, off: u64, filesz: u64, memsz: u64, flags: u32 }
-struct Elf { d: Vec<u8>, segs: Vec<Seg>, entry: u64, etype: u16, relative: Vec<(u64, u64)>, funcsyms: Vec<u64>, dynfuncs: Vec<u64>, jmpslots: HashMap<u64, String>, xsecs: Vec<(u64, u64)>, fdes: Vec<(u64, u64)>, relmap: HashMap<u64, u64>, setjmp_syms: Vec<u64>, symnames: HashMap<u64, String>, phoff: u64, phnum: u16, phent: u16, has_dynamic: bool, interp: bool, irel: Vec<u64> }
-fn r16(d: &[u8], o: usize) -> u16 { u16::from_le_bytes(d[o..o + 2].try_into().unwrap()) }
-fn r32(d: &[u8], o: usize) -> u32 { u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) }
-fn r64(d: &[u8], o: usize) -> u64 { u64::from_le_bytes(d[o..o + 8].try_into().unwrap()) }
-impl Elf {
-    fn parse(d: Vec<u8>) -> Result<Elf, String> {
-        if d.len() < 64 || &d[0..4] != b"\x7fELF" || d[4] != 2 || r16(&d, 18) != 183 { return Err("not an aarch64 ELF64".into()) }
-        let etype = r16(&d, 16); let entry = r64(&d, 24); let phoff = r64(&d, 32); let shoff = r64(&d, 40) as usize;
-        let phent = r16(&d, 54); let phnum = r16(&d, 56); let shent = r16(&d, 58) as usize; let shnum = r16(&d, 60) as usize;
-        let mut segs = Vec::new(); let mut dynamic = None; let mut ehhdr = None; let mut interp = false;
-        for k in 0..phnum as usize {
-            let o = phoff as usize + k * phent as usize;
-            let ty = r32(&d, o);
-            if ty == 1 { segs.push(Seg { flags: r32(&d, o + 4), off: r64(&d, o + 8), vaddr: r64(&d, o + 16), filesz: r64(&d, o + 32), memsz: r64(&d, o + 40) }) }
-            if ty == 2 { dynamic = Some((r64(&d, o + 16), r64(&d, o + 40))) }
-            if ty == 0x6474_e550 { ehhdr = Some(r64(&d, o + 16)) }
-            if ty == 3 { interp = true }
-        }
-        let mut e = Elf { d, segs, entry, etype, relative: Vec::new(), funcsyms: Vec::new(), dynfuncs: Vec::new(), jmpslots: HashMap::new(), xsecs: Vec::new(), fdes: Vec::new(), relmap: HashMap::new(), setjmp_syms: Vec::new(), symnames: HashMap::new(), phoff, phnum, phent, has_dynamic: dynamic.is_some(), interp, irel: Vec::new() };
-        if let Some((dv, dsz)) = dynamic {
-            let mut tags: HashMap<u64, u64> = HashMap::new();
-            let mut a = dv;
-            while a < dv + dsz { let (Some(t), Some(v)) = (e.u64at(a), e.u64at(a + 8)) else { break }; if t == 0 { break } tags.insert(t, v); a += 16; }
-            if let (Some(&jr), Some(&js), Some(&symtab), Some(&strtab)) = (tags.get(&23), tags.get(&2), tags.get(&6), tags.get(&5)) {
-                let mut a = jr;
-                while a < jr + js {
-                    let (Some(off), Some(info)) = (e.u64at(a), e.u64at(a + 8)) else { break };
-                    if info & 0xFFFF_FFFF == 1026 {
-                        if let Some(nm) = e.u32at(symtab + 24 * (info >> 32)) { let mut q = strtab + nm; let mut name = String::new(); while let Some(c) = e.u8at(q) { if c == 0 { break } name.push(c as u8 as char); q += 1 } e.jmpslots.insert(off, name); }
-                    }
-                    a += 24;
-                }
-            }
-            for (tab, sz) in [(7u64, 8u64), (23, 2)] {
-                if let (Some(&ra), Some(&rs)) = (tags.get(&tab), tags.get(&sz)) {
-                    let mut a = ra;
-                    while a < ra + rs {
-                        let (Some(off), Some(info), Some(add)) = (e.u64at(a), e.u64at(a + 8), e.u64at(a + 16)) else { break };
-                        if info & 0xFFFF_FFFF == 1027 { e.relative.push((off, add)) }
-                        a += 24;
-                    }
-                }
-            }
-            if let (Some(&ra), Some(&rs)) = (tags.get(&36), tags.get(&35)) {
-                // DT_RELR
-                let mut a = ra; let mut wher = 0u64;
-                while a < ra + rs {
-                    let Some(ent) = e.u64at(a) else { break }; a += 8;
-                    if ent & 1 == 0 { if let Some(v) = e.u64at(ent) { e.relative.push((ent, v)) } wher = ent + 8; }
-                    else { let mut bits = ent >> 1; let mut w = wher; while bits != 0 { if bits & 1 == 1 { if let Some(v) = e.u64at(w) { e.relative.push((w, v)) } } bits >>= 1; w += 8; } wher += 63 * 8; }
-                }
-            }
-        }
-        for &(w, a) in &e.relative { e.relmap.insert(w, a); }
-        if let Some(v) = ehhdr {
-            // .eh_frame_hdr binary search table: (initial_loc, fde) pairs, datarel sdata4
-            if e.u8at(v + 3) == Some(0x3b) && e.u8at(v + 2) == Some(0x03) {
-                let n = e.u32at(v + 8).unwrap_or(0);
-                for k in 0..n {
-                    let (Some(loc), Some(fde)) = (e.u32at(v + 12 + 8 * k), e.u32at(v + 16 + 8 * k)) else { break };
-                    let start = v.wrapping_add(loc as u32 as i32 as i64 as u64); let fa = v.wrapping_add(fde as u32 as i32 as i64 as u64);
-                    let mut end = 0;
-                    if let (Some(pb), Some(pr)) = (e.u32at(fa + 8), e.u32at(fa + 12)) { if (fa + 8).wrapping_add(pb as u32 as i32 as i64 as u64) == start { end = start + pr } }
-                    e.fdes.push((start, end));
-                }
-                e.fdes.sort();
-                for k in 0..e.fdes.len() { if e.fdes[k].1 == 0 { e.fdes[k].1 = if k + 1 < e.fdes.len() { e.fdes[k + 1].0 } else { u64::MAX } } }
-            }
-        }
-        // symbols from section headers (if any)
-        if shoff != 0 && shoff + shnum * shent <= e.d.len() {
-            for k in 0..shnum {
-                let o = shoff + k * shent; let ty = r32(&e.d, o + 4);
-                if ty == 1 && r64(&e.d, o + 8) & 4 != 0 { let a = r64(&e.d, o + 16); e.xsecs.push((a, a + r64(&e.d, o + 32))) }
-                if ty == 4 {
-                    // SHT_RELA in a static binary: IRELATIVE (ifunc resolvers, called from apply_irel through blr)
-                    let off = r64(&e.d, o + 24) as usize; let size = r64(&e.d, o + 32) as usize; let mut p = off;
-                    while p + 24 <= off + size && p + 24 <= e.d.len() { if r64(&e.d, p + 8) & 0xFFFF_FFFF == 1032 { e.irel.push(r64(&e.d, p + 16)) } p += 24; }
-                }
-                if ty == 2 || ty == 11 {
-                    let off = r64(&e.d, o + 24) as usize; let size = r64(&e.d, o + 32) as usize;
-                    let link = r32(&e.d, o + 40) as usize; let stroff = if link < shnum { r64(&e.d, shoff + link * shent + 24) as usize } else { 0 };
-                    let mut p = off;
-                    while p + 24 <= off + size && p + 24 <= e.d.len() {
-                        let info = e.d[p + 4]; let shndx = r16(&e.d, p + 6); let val = r64(&e.d, p + 8);
-                        if (info & 0xF == 2 || info & 0xF == 10) && shndx != 0 { if ty == 2 { e.funcsyms.push(val) } else { e.dynfuncs.push(val) }
-                            let mut q = stroff + r32(&e.d, p) as usize; let mut nm = String::new(); while q < e.d.len() && e.d[q] != 0 { nm.push(e.d[q] as char); q += 1 }
-                            if matches!(nm.as_str(), "setjmp" | "_setjmp" | "__setjmp" | "sigsetjmp" | "__sigsetjmp") { e.setjmp_syms.push(val) }
-                            if !nm.is_empty() { e.symnames.entry(val).or_insert(nm); } }
-                        p += 24;
-                    }
-                }
-            }
-        }
-        // no .eh_frame_hdr (static glibc binaries): walk .eh_frame itself
-        if e.fdes.is_empty() && shoff != 0 && shoff + shnum * shent <= e.d.len() {
-            let shstr = r16(&e.d, 62) as usize;
-            let stro = if shstr < shnum { r64(&e.d, shoff + shstr * shent + 24) as usize } else { 0 };
-            for k in 0..shnum {
-                let o = shoff + k * shent;
-                let mut q = stro + r32(&e.d, o) as usize; let mut nm = String::new(); while q < e.d.len() && e.d[q] != 0 { nm.push(e.d[q] as char); q += 1 }
-                if nm == ".eh_frame" { let a = r64(&e.d, o + 16); let sz = r64(&e.d, o + 32); e.parse_eh_frame(a, a + sz); }
-            }
-            e.fdes.sort();
-        }
-        Ok(e)
-    }
-    fn uleb(&self, a: &mut u64) -> u64 { let mut v = 0u64; let mut s = 0; loop { let b = self.u8at(*a).unwrap_or(0); *a += 1; v |= (b & 0x7F) << s; s += 7; if b & 0x80 == 0 || s > 63 { return v } } }
-    fn enc_ptr(&self, a: &mut u64, enc: u8, pcrel_ok: bool) -> Option<u64> {
-        let at = *a;
-        let raw = match enc & 0x0F { 0x1 => self.uleb(a), 0x9 => { let mut v = 0i64; let mut sh = 0; loop { let b = self.u8at(*a).unwrap_or(0); *a += 1; v |= ((b & 0x7F) as i64) << sh; sh += 7; if b & 0x80 == 0 { if sh < 64 && b & 0x40 != 0 { v |= -1i64 << sh } break } if sh > 63 { break } } v as u64 }
-            0x0 | 0x4 | 0xC => { *a += 8; self.u64at(at)? } 0x3 => { *a += 4; self.u32at(at)? } 0xB => { *a += 4; self.u32at(at)? as u32 as i32 as i64 as u64 } 0x2 => { *a += 2; self.u16at(at)? } 0xA => { *a += 2; self.u16at(at)? as u16 as i16 as i64 as u64 } _ => return None };
-        Some(if pcrel_ok && enc & 0x70 == 0x10 { at.wrapping_add(raw) } else { raw })
-    }
-    fn parse_eh_frame(&mut self, start: u64, end: u64) {
-        let mut cie_enc: HashMap<u64, u8> = HashMap::new();
-        let mut a = start;
-        while a + 8 <= end {
-            let Some(len) = self.u32at(a) else { break };
-            if len == 0 { break }
-            if len == 0xFFFF_FFFF { break }
-            let idpos = a + 4; let next = idpos + len;
-            let id = self.u32at(idpos).unwrap_or(0);
-            if id == 0 {
-                let mut q = idpos + 4; let ver = self.u8at(q).unwrap_or(1); q += 1;
-                let mut aug = String::new(); while let Some(c) = self.u8at(q) { q += 1; if c == 0 { break } aug.push(c as u8 as char) }
-                self.uleb(&mut q); self.uleb(&mut q); if ver == 1 { q += 1 } else { self.uleb(&mut q); }
-                let mut enc = 0u8;
-                if aug.starts_with('z') {
-                    self.uleb(&mut q);
-                    for ch in aug.chars().skip(1) { match ch { 'R' => { enc = self.u8at(q).unwrap_or(0) as u8; q += 1 } 'P' => { let pe = self.u8at(q).unwrap_or(0) as u8; q += 1; let _ = self.enc_ptr(&mut q, pe, false); } 'L' => q += 1, _ => {} } }
-                }
-                cie_enc.insert(a, enc);
-            } else {
-                let cie = idpos - id; let enc = *cie_enc.get(&cie).unwrap_or(&0);
-                let mut q = idpos + 4;
-                if let Some(b) = self.enc_ptr(&mut q, enc, true) { if let Some(r) = self.enc_ptr(&mut q, enc & 0x0F, false) { if r > 0 { self.fdes.push((b, b + r)) } } }
-            }
-            a = next;
-        }
-    }
-    fn readonly(&self, a: u64, n: u64) -> bool { self.segs.iter().any(|s| a >= s.vaddr && a + n <= s.vaddr + s.filesz && s.flags & 2 == 0) }
-    /// C++ landing pads: walk .eh_frame, and for every FDE with an LSDA (augmentation 'L') read its call-site table.
-    /// An unwinder enters a landing pad with an indirect branch, so each one must be an entry point.
-    fn landing_pads(&self) -> Vec<(u64, u64, u64)> {
-        let Some((start, end)) = self.eh_frame_range() else { return Vec::new() };
-        let mut out = Vec::new(); let mut cies: HashMap<u64, (u8, Option<u8>)> = HashMap::new();
-        let mut a = start;
-        while a + 8 <= end {
-            let Some(len) = self.u32at(a) else { break };
-            if len == 0 || len == 0xFFFF_FFFF { break }
-            let idpos = a + 4; let next = idpos + len; let id = self.u32at(idpos).unwrap_or(0);
-            if id == 0 {
-                let mut q = idpos + 4; let ver = self.u8at(q).unwrap_or(1); q += 1;
-                let mut aug = String::new(); while let Some(c) = self.u8at(q) { q += 1; if c == 0 { break } aug.push(c as u8 as char) }
-                self.uleb(&mut q); self.uleb(&mut q); if ver == 1 { q += 1 } else { self.uleb(&mut q); }
-                let (mut renc, mut lenc) = (0u8, None);
-                if aug.starts_with('z') {
-                    self.uleb(&mut q);
-                    for ch in aug.chars().skip(1) { match ch { 'R' => { renc = self.u8at(q).unwrap_or(0) as u8; q += 1 } 'L' => { lenc = Some(self.u8at(q).unwrap_or(0) as u8); q += 1 } 'P' => { let pe = self.u8at(q).unwrap_or(0) as u8; q += 1; let _ = self.enc_ptr(&mut q, pe & 0x7F, false); } _ => {} } }
-                }
-                cies.insert(a, (renc, lenc));
-            } else if let Some(&(renc, Some(lenc))) = cies.get(&(idpos - id)) {
-                let mut q = idpos + 4;
-                if let (Some(begin), Some(_)) = (self.enc_ptr(&mut q, renc, true), self.enc_ptr(&mut q, renc & 0x0F, false)) {
-                    self.uleb(&mut q);
-                    if let Some(lsda) = self.enc_ptr(&mut q, lenc & 0x7F, true).filter(|&l| l != 0) { self.lsda_pads(lsda, begin, &mut out) }
-                }
-            }
-            a = next;
-        }
-        out
-    }
-    fn lsda_pads(&self, lsda: u64, func: u64, out: &mut Vec<(u64, u64, u64)>) {
-        let mut q = lsda;
-        let lpenc = self.u8at(q).unwrap_or(0xFF) as u8; q += 1;
-        let lpstart = if lpenc != 0xFF { self.enc_ptr(&mut q, lpenc, true).unwrap_or(func) } else { func };
-        let tenc = self.u8at(q).unwrap_or(0xFF) as u8; q += 1; if tenc != 0xFF { self.uleb(&mut q); }
-        let csenc = self.u8at(q).unwrap_or(0xFF) as u8; q += 1; let cslen = self.uleb(&mut q); let csend = q + cslen;
-        while q < csend {
-            let (Some(start), Some(len), Some(lp)) = (self.enc_ptr(&mut q, csenc, false), self.enc_ptr(&mut q, csenc, false), self.enc_ptr(&mut q, csenc, false)) else { break };
-            self.uleb(&mut q);
-            if lp != 0 { let at = func.saturating_add(start); out.push((at, at.saturating_add(len), lpstart.wrapping_add(lp))) }
-        }
-    }
-    /// .eh_frame from its section header, or through .eh_frame_hdr's eh_frame_ptr (end: the segment's end)
-    fn eh_frame_range(&self) -> Option<(u64, u64)> {
-        let (shoff, shnum, shent) = (r64(&self.d, 40) as usize, r16(&self.d, 60) as usize, r16(&self.d, 58) as usize);
-        if shoff != 0 && shoff + shnum * shent <= self.d.len() {
-            let shstr = r16(&self.d, 62) as usize;
-            let stro = if shstr < shnum { r64(&self.d, shoff + shstr * shent + 24) as usize } else { 0 };
-            for k in 0..shnum {
-                let o = shoff + k * shent;
-                let mut q = stro + r32(&self.d, o) as usize; let mut nm = String::new(); while q < self.d.len() && self.d[q] != 0 { nm.push(self.d[q] as char); q += 1 }
-                if nm == ".eh_frame" { let a = r64(&self.d, o + 16); return Some((a, a + r64(&self.d, o + 32))) }
-            }
-        }
-        None
-    }
-    fn file_off(&self, a: u64, n: u64) -> Option<usize> {
-        for s in &self.segs { if a >= s.vaddr && a + n <= s.vaddr + s.filesz { return Some((s.off + a - s.vaddr) as usize) } }
-        None
-    }
-    fn fde_of(&self, a: u64) -> Option<(u64, u64)> {
-        let i = self.fdes.partition_point(|f| f.0 <= a);
-        if i == 0 { return None }
-        let f = self.fdes[i - 1]; if a < f.1 { Some(f) } else { None }
-    }
-    fn u8at(&self, a: u64) -> Option<u64> { self.file_off(a, 1).map(|o| self.d[o] as u64) }
-    fn u16at(&self, a: u64) -> Option<u64> { self.file_off(a, 2).map(|o| r16(&self.d, o) as u64) }
-    fn u32at(&self, a: u64) -> Option<u64> { self.file_off(a, 4).map(|o| r32(&self.d, o) as u64) }
-    fn u64at(&self, a: u64) -> Option<u64> { self.file_off(a, 8).map(|o| r64(&self.d, o)) }
-}
 
 // ------------------------------------------------------------------ whole-text instruction info
 #[derive(Clone)]
@@ -229,8 +22,8 @@ struct Info { ok: bool, ctl: Ctl, uses: u128, defs: u128, cond_uses: u16, raw: b
 
 struct Table { labelset: bool, targets: Vec<u64>, tbl: u64, esize: u8, absolute: bool, bounded: bool, hoisted: bool, anchor_insn: u64, index: Option<(u8, u8, u64)> }
 
-struct Prog {
-    elf: Elf,
+struct Prog<'a> {
+    elf: Elf<'a>,
     lo: u64, hi: u64,
     infos: Vec<Info>,
     tables: HashMap<u64, Table>,
@@ -240,7 +33,7 @@ struct Prog {
     halt_after: HashSet<u64>,
     pads: HashMap<u64, u64>, continuations: HashSet<u64>,
 }
-impl Prog {
+impl Prog<'_> {
     fn intext(&self, a: u64) -> bool { a >= self.lo && a < self.hi && a & 3 == 0 && (self.elf.xsecs.is_empty() || self.elf.xsecs.iter().any(|r| a >= r.0 && a < r.1)) }
     fn info(&self, a: u64) -> &Info { &self.infos[((a - self.lo) / 4) as usize] }
 }
@@ -1051,7 +844,7 @@ struct Stats {
 }
 
 struct FnCtx<'a> {
-    p: &'a Prog, f: &'a Func, fidx: &'a HashMap<u64, u32>, em: Em,
+    p: &'a Prog<'a>, f: &'a Func, fidx: &'a HashMap<u64, u32>, em: Em,
     flush: HashMap<u64, u128>, reload: HashMap<u64, u128>, term_flush: Vec<u128>, end_flush: Vec<u128>, live_out: Vec<u128>, entry_load: u128,
     rpo: Vec<usize>, idom: Vec<usize>, kids: Vec<Vec<usize>>, is_merge: Vec<bool>, is_loop: Vec<bool>,
     stack: Vec<Lab>, dispatch: bool, bb: u32, opts: &'a Opts, labs: HashMap<usize, u32>, jt: u32,
@@ -1155,7 +948,7 @@ const TEMPS: u128 = (0x1FF << 9) | (0xFFFF << (R_VLO + 16)) | (0xFFFF << (R_VHI 
 const RET_REGS: u128 = 0x1FF | (3 << 16) | (0xFF << R_VLO) | (0xFF << R_VHI);
 
 impl<'a> FnCtx<'a> {
-    fn new(p: &'a Prog, f: &'a Func, fidx: &'a HashMap<u64, u32>, opts: &'a Opts) -> FnCtx<'a> {
+    fn new(p: &'a Prog<'a>, f: &'a Func, fidx: &'a HashMap<u64, u32>, opts: &'a Opts) -> FnCtx<'a> {
         FnCtx { p, f, fidx, em: Em::new(), flush: HashMap::new(), reload: HashMap::new(), term_flush: Vec::new(), end_flush: Vec::new(), live_out: Vec::new(), entry_load: 0,
             rpo: Vec::new(), idom: Vec::new(), kids: Vec::new(), is_merge: Vec::new(), is_loop: Vec::new(), stack: Vec::new(), dispatch: false, bb: 0, opts, labs: HashMap::new(), jt: u32::MAX,
             reenter: None, loop_idx: 0, resume: false, fuel: u32::MAX, reentry_flush: Vec::new(), loop_fn: None, summ: None, jk: u32::MAX, stash: HashMap::new() }
@@ -1832,7 +1625,7 @@ fn plan_function(p: &Prog, mut f0: Func, fidx: &HashMap<u64, u32>, opts: &Opts, 
     (Unit { f: f0, idx, reenter: None, loop_fn: None, is_loop: false, irr }, None)
 }
 
-fn unit_ctx<'a>(p: &'a Prog, u: &'a Unit, fidx: &'a HashMap<u64, u32>, opts: &'a Opts, summ: Option<&'a [Summ]>) -> FnCtx<'a> {
+fn unit_ctx<'a>(p: &'a Prog<'a>, u: &'a Unit, fidx: &'a HashMap<u64, u32>, opts: &'a Opts, summ: Option<&'a [Summ]>) -> FnCtx<'a> {
     let mut c = FnCtx::new(p, &u.f, fidx, opts);
     c.dispatch = opts.dispatch; c.em.fuse = opts.fuse; c.em.regmem = opts.regmem; c.em.pic = opts.pic; c.loop_fn = u.loop_fn; c.summ = summ;
     if let Some((h, i)) = u.reenter { c.reenter = Some(h); c.loop_idx = i; c.resume = true }
@@ -2030,37 +1823,23 @@ mod browser;
 fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 { eprintln!("usage: tiru <elf> [-o out.wasm] [--map map.json] [--no-names] [--no-pic] [--cooperative] [--stats-only] [--syms] [--count-calls] [--fntrace]\n       ablations: [--trust-abi] [--lazy-flush] [--eager-flush] [--dispatch] [--no-irr-fix] [--no-share-tables] [--no-fuse] [--no-tailcalls] [--no-summaries] [--no-reentry] [--reentry-period N] [--regmem]\n       prints translation statistics as JSON on stdout (the host needs its entry and brk)"); std::process::exit(2) }
-    let mut opts = defaults();
-    let mut outp: Option<String> = None; let mut mapp: Option<String> = None; let mut names = true; let mut no_pic = false;
-    let mut k = 2;
-    while k < args.len() {
-        match args[k].as_str() { "--cooperative" => opts.cooperative = true, "-o" => { outp = Some(args[k + 1].clone()); k += 1 } "--map" => { mapp = Some(args[k + 1].clone()); k += 1 } "--names" => names = true, "--no-pic" => no_pic = true, "--no-names" => names = false, "--dispatch" => opts.dispatch = true, "--trust-abi" => opts.trust = true, "--lazy-flush" => opts.lazy = true, "--no-irr-fix" => opts.no_irr_fix = true, "--regmem" => opts.regmem = true, "--no-fuse" => opts.fuse = false, "--no-tailcalls" => opts.tailcalls = false, "--no-reentry" => opts.reentry = false, "--no-summaries" => opts.summaries = false, "--reentry-period" => { opts.reentry_period = args[k + 1].parse().expect("--reentry-period N"); k += 1 }
-            "--syms" => opts.syms = true, "--fntrace" => opts.fntrace = true, "--stats-only" => opts.stats_only = true, "--eager-flush" => opts.eager_flush = true, "--no-share-tables" => opts.no_share_tables = true, "--count-calls" => opts.count_calls = true, x => { eprintln!("unknown arg {}", x); std::process::exit(2) } }
-        k += 1;
-    }
-    let stats_only = opts.stats_only;
-    let (module, stats) = translate(std::fs::read(&args[1]).expect("read"), opts, names, no_pic, mapp, &args[1]);
-    if !stats_only { if let Some(o) = outp { std::fs::write(o, module).expect("write"); } }
-    print!("{stats}");
-}
+fn main() -> std::process::ExitCode { cli::main(std::env::args_os().skip(1)) }
 
-fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Option<String>, file: &str) -> (Vec<u8>, String) {
+/// what a translation produces: the module, the address map (if wanted) and the statistics, both as JSON
+struct Artifacts { wasm: Vec<u8>, map: Option<String>, stats: String }
+
+fn translate(bytes: &[u8], mut opts: Opts, names: bool, no_pic: bool, want_map: bool, file: &str) -> Result<Artifacts, Error> {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
     #[cfg(not(target_arch = "wasm32"))]
     let elapsed = || t0.elapsed();
     #[cfg(target_arch = "wasm32")]
     let elapsed = || std::time::Duration::ZERO; // browser measures the entire call
-    let elf = Elf::parse(bytes).expect("parse");
+    let elf = Elf::parse(bytes)?;
     // position-independent files (shared objects, PIEs) and dynamically linked executables are loaded by the guest's
     // own dynamic linker at a base chosen at run time: translate them in PIC mode
-    if !no_pic && (elf.etype == 3 || elf.interp) { opts.pic = true }
-    let lo = elf.segs.iter().filter(|s| s.flags & 1 != 0).map(|s| s.vaddr).min().expect("no exec segment");
-    let hi = elf.segs.iter().filter(|s| s.flags & 1 != 0).map(|s| s.vaddr + s.filesz).max().unwrap();
-    let lo = lo & !3; let hi = (hi + 3) & !3;
+    if !no_pic && (elf.etype == elf::ET_DYN || elf.interp) { opts.pic = true }
+    let (lo, hi) = elf.text_range()?;
     let mut p = Prog { elf, lo, hi, infos: Vec::new(), tables: HashMap::new(), unresolved_tablelike: Vec::new(), true_entries: HashSet::new(), flags: FlagFlow::default(), halt_after: HashSet::new(), pads: HashMap::new(), continuations: HashSet::new() };
     let mut stats = Stats::default();
     // analysis pass over all text words
@@ -2088,8 +1867,8 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
     }
     // candidate code addresses taken from data
     let mut data_taken: Vec<(u64, u64)> = Vec::new();
-    if p.elf.etype == 3 || p.elf.has_dynamic { for &(wher, add) in &p.elf.relative { if p.intext(add) && p.info(add).ok { data_taken.push((wher, add)) } } }
-    else { for s in &p.elf.segs { if s.flags & 1 != 0 { continue } let mut a = (s.vaddr + 7) & !7; while a + 8 <= s.vaddr + s.filesz { let v = p.elf.u64at(a).unwrap(); if p.intext(v) && p.info(v).ok { data_taken.push((a, v)) } a += 8; } } }
+    if p.elf.has_relocations() { for &(wher, add) in &p.elf.relative { if p.intext(add) && p.info(add).ok { data_taken.push((wher, add)) } } }
+    else { for s in &p.elf.segs { if s.executable() { continue } let mut a = s.vaddr.saturating_add(7) & !7; while let Some(v) = p.elf.u64at(a) { if p.intext(v) && p.info(v).ok { data_taken.push((a, v)) } a += 8; } } }
     // label-set fallback: an unresolved `br` may go to any address-taken label inside its own function. Typically fed by a
     // scaled 8-byte table load nearby, but the load of a computed-goto target can also be far from the `br` (hoisted, or
     // kept in a register across a long handler), so every unresolved `br` in a function with address-taken labels gets
@@ -2124,7 +1903,7 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
     }
     let in_abs_table = |loc: u64| p.tables.values().any(|t| t.absolute && loc >= t.tbl && loc < t.tbl + 8 * t.targets.len() as u64);
     for &(wher, add) in &data_taken { if !in_abs_table(wher) && !label_targets.contains(&add) && seeds.insert(add) { n_data_taken += 1 } }
-    if p.elf.etype == 3 || p.elf.has_dynamic { for &v in &p.elf.dynfuncs { if p.intext(v) && p.info(v).ok { seeds.insert(v); } } }
+    if p.elf.has_relocations() { for &v in &p.elf.dynfuncs { if p.intext(v) && p.info(v).ok { seeds.insert(v); } } }
     for &v in &p.elf.irel { if p.intext(v) && p.info(v).ok { seeds.insert(v); } }
     if opts.syms { for &v in &p.elf.funcsyms { if p.intext(v) && p.info(v).ok { seeds.insert(v); } } }
     // PLT stubs: adrp x16 ; ldr x17,[x16,#off] ; add x16,x16,#off ; br x17
@@ -2135,7 +1914,7 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
         let w0 = p.infos[k].word; let w1 = p.infos[k + 1].word; let w2 = p.infos[k + 2].word; let w3 = p.infos[k + 3].word;
         if w0 & 0x9F00_001F == 0x9000_0010 && w1 & 0xFFC0_03FF == 0xF940_0211 && w2 & 0xFFC0_03FF == 0x9100_0210 && w3 == 0xD61F_0220 {
             let a = lo + 4 * k as u64; plt.insert(a);
-            if let Some((_, page)) = p.infos[k].konst { let got = page + (((w1 >> 10) & 0xFFF) as u64) * 8; if let Some(nm) = p.elf.jmpslots.get(&got) { if NORET_NAMES.contains(&nm.as_str()) { noret_seed.insert(a); } if matches!(nm.as_str(), "setjmp" | "_setjmp" | "__setjmp" | "sigsetjmp" | "__sigsetjmp") { setjmp_fns.insert(a); } } }
+            if let Some((_, page)) = p.infos[k].konst { let got = page + (((w1 >> 10) & 0xFFF) as u64) * 8; if let Some(nm) = p.elf.jmpslots.get(&got) { if NORET_NAMES.contains(&nm.as_ref()) { noret_seed.insert(a); } if elf::is_setjmp(nm) { setjmp_fns.insert(a); } } }
         }
     }
     stats.plt_stubs = plt.len() as u32;
@@ -2162,7 +1941,7 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
     }
     // C++ landing pads (the unwinder branches to them)
     let pads = p.elf.landing_pads(); let mut n_pads = 0;
-    for &(start, end, a) in &pads { if p.intext(a) && p.info(a).ok && start & 3 == 0 {
+    for &eh_frame::LandingPad { start, end, pad: a } in &pads { if p.intext(a) && p.info(a).ok && start & 3 == 0 {
         if seeds.insert(a) { n_pads += 1 }
         p.continuations.insert(a);
         for pc in (start.max(lo)..end.min(hi)).step_by(4) {
@@ -2207,7 +1986,7 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
     let mut bodies: Vec<Vec<u8>> = Vec::new();
     // Assembly and address maps need only the original entry and block count.
     let entries: Vec<_> = funcs.iter().map(|f| (f.entry, f.blocks.len())).collect();
-    let pref = &p; let fref = funcs; let fidxr = &fidx; let optr = &opts; let wantmap = mapp.is_some();
+    let pref = &p; let fref = funcs; let fidxr = &fidx; let optr = &opts; let wantmap = want_map;
     let loop_base = fbase + entries.len() as u32;
     let emit = move || {
             let mut stats = stats; let mut nloops = 0u32;
@@ -2230,6 +2009,7 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
     bodies.extend(bodies2);
     drop(p.infos);
     let t_emit = elapsed();
+    let mut map = None;
     let mut module: Vec<u8> = b"\0asm\x01\0\0\0".to_vec();
     if !opts.stats_only {
         let ntab = (hi - lo) / 4;
@@ -2305,18 +2085,17 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
         let mut sz = Em::new(); sz.u(e.c.len() as u64);
         let payload0 = module.len() + 1 + sz.c.len(); // module-absolute offset of the code section payload
         section(&mut module, 10, &e.c);
-        let fname = |entry: u64| p.elf.symnames.get(&entry).cloned().unwrap_or_else(|| format!("sub_{entry:x}"));
+        let fname = |entry: u64| p.elf.symnames.get(&entry).map_or_else(|| format!("sub_{entry:x}"), |n| n.to_string());
         if names {
             // standard "name" custom section, subsection 1 (function names): devtools and stack traces show guest symbols
             let mut sub = Em::new(); sub.u(3 + (entries.len() + loops.len()) as u64);
             for (i, n) in [(2u64, "umulh"), (3, "smulh"), (4, "run")] { sub.u(i); name(&mut sub, n) }
             for (k, &(entry, _)) in entries.iter().enumerate() { sub.u(fbase as u64 + k as u64); name(&mut sub, &fname(entry)) }
-            let ename = |a: u64| p.elf.symnames.get(&a).cloned().unwrap_or_else(|| format!("sub_{:x}", a));
-            for (k, l) in loops.iter().enumerate() { sub.u((loop_base + k as u32) as u64); name(&mut sub, &format!("{}.loop", ename(l.entry))) }
+            for (k, l) in loops.iter().enumerate() { sub.u((loop_base + k as u32) as u64); name(&mut sub, &format!("{}.loop", fname(l.entry))) }
             let mut body = Em::new(); name(&mut body, "name"); body.op(1); body.u(sub.c.len() as u64); body.ops(&sub.c);
             section(&mut module, 0, &body.c);
         }
-        if let Some(mp) = &mapp {
+        if want_map {
             // JSON address map. Per function: wasm index, guest entry, symbol, module-absolute body start/end,
             // and pairs [guest pc - entry, wasm offset - body start] in emission order.
             let mut o = String::from("{\"version\":2,\"text_lo\":"); o.push_str(&format!("{},\"text_hi\":{},\"funcs\":[\n", lo, hi));
@@ -2330,32 +2109,32 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
             };
             for (k, &(entry, _)) in entries.iter().enumerate() {
                 let start = payload0 + body_at[k]; let end = start + bodies[k].len();
-                o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":\"{}\",\"start\":{},\"end\":{},\"blocks\":{},\"pairs\":[", fbase as usize + k, entry, fname(entry).replace('"', ""), start, end, entries[k].1));
+                o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":{},\"start\":{},\"end\":{},\"blocks\":{},\"pairs\":[", fbase as usize + k, entry, json::string(&fname(entry)), start, end, entries[k].1));
                 mapfrag(&mut o, &fmarks[k], entry);
                 o.push_str(if k + 1 < entries.len() + loops.len() { "},\n" } else { "}\n" });
             }
             // loop functions (split off a guest function, see REENTRY_PERIOD): same entry, name with ".loop"
             for (j, l) in loops.iter().enumerate() {
                 let k = entries.len() + j; let start = payload0 + body_at[k]; let end = start + l.body.len();
-                let nm = p.elf.symnames.get(&l.entry).cloned().unwrap_or_else(|| format!("sub_{:x}", l.entry)).replace('"', "");
-                o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":\"{}.loop\",\"start\":{},\"end\":{},\"blocks\":{},\"loop\":1,\"pairs\":[", loop_base as usize + j, l.entry, nm, start, end, l.blocks));
+                let nm = json::string(&format!("{}.loop", fname(l.entry)));
+                o.push_str(&format!("{{\"idx\":{},\"entry\":{},\"name\":{},\"start\":{},\"end\":{},\"blocks\":{},\"loop\":1,\"pairs\":[", loop_base as usize + j, l.entry, nm, start, end, l.blocks));
                 mapfrag(&mut o, &l.fm, l.entry);
                 o.push_str(if j + 1 < loops.len() { "},\n" } else { "}\n" });
             }
             o.push_str("]}\n");
-            std::fs::write(mp, o).expect("write map");
+            map = Some(o);
         }
     }
     let t_total = elapsed();
     stats.bad_insns = bad_words.values().sum();
     stats.bad_words = bad_words;
-    let brk = p.elf.segs.iter().map(|s| s.vaddr + s.memsz).max().unwrap();
+    let brk = p.elf.brk();
     let mut json = String::new();
     macro_rules! println { ($($arg:tt)*) => {{ use std::fmt::Write; writeln!(json, $($arg)*).unwrap() }} }
     println!("{{");
     println!("  \"pic\": {}, \"tbase\": {}, \"interp\": {},", opts.pic, TBASE, p.elf.interp);
     if opts.cooperative { println!("  \"cooperative\": true,"); }
-    println!("  \"regmem\": {}, \"file\": \"{}\", \"etype\": {}, \"text_lo\": {}, \"text_hi\": {}, \"entry\": {}, \"brk\": {}, \"phoff\": {}, \"phnum\": {}, \"phent\": {},", opts.regmem, file, p.elf.etype, lo, hi, p.elf.entry, brk, p.elf.phoff, p.elf.phnum, p.elf.phent);
+    println!("  \"regmem\": {}, \"file\": {}, \"etype\": {}, \"text_lo\": {}, \"text_hi\": {}, \"entry\": {}, \"brk\": {}, \"phoff\": {}, \"phnum\": {}, \"phent\": {},", opts.regmem, json::string(file), p.elf.etype, lo, hi, p.elf.entry, brk, p.elf.phoff, p.elf.phnum, p.elf.phent);
     println!("  \"text_words\": {}, \"undecodable_words_linear\": {}, \"reachable_insns\": {}, \"reachable_unsupported\": {}, \"reachable_unsupported_distinct\": {},", total_words, stats.bad_insns, reach_insns, reach_bad.values().sum::<u32>(), reach_bad.len());
     println!("  \"funcs\": {}, \"blocks\": {}, \"max_blocks_in_func\": {}, \"discovery_rounds\": {}, \"seeds_code_taken\": {}, \"seeds_data_taken\": {}, \"direct_call_targets\": {},", stats.funcs, stats.blocks, stats.max_blocks, stats.discovery_rounds, n_code_taken, n_data_taken, calls.len());
     println!("  \"br_total\": {}, \"br_jump_table\": {}, \"tables_labelset\": {}, \"fdes\": {}, \"fde_unreferenced\": {}, \"landing_pads\": {}, \"halt_after_calls\": {}, \"br_plt\": {}, \"noreturn_funcs\": {}, \"br_tail_or_unknown\": {}, \"br_tablelike_unresolved\": {}, \"tables_bounded\": {}, \"tables_hoisted_base\": {}, \"tables_absolute\": {}, \"funcs_with_br\": {}, \"funcs_with_table\": {}, \"blr_total\": {}, \"funcs_with_blr\": {},", br_total, br_table, n_labelset, p.elf.fdes.len(), fde_unreferenced, n_pads, p.halt_after.len(), br_plt, stats.noreturn_funcs, br_tail, br_tablelike_unres, tbl_bounded, tbl_hoisted, tbl_abs, stats.funcs_with_br, fn_with_table, blr_total, fn_with_blr);
@@ -2366,7 +2145,7 @@ fn translate(bytes: Vec<u8>, mut opts: Opts, names: bool, no_pic: bool, mapp: Op
         let mut v: Vec<(u32, u32)> = reach_bad.into_iter().collect(); v.sort_by(|a, b| b.1.cmp(&a.1));
         for (w, c) in v.iter().take(400) { eprintln!("BAD {:08x} x{}", w, c) }
     }
-    (module, json)
+    Ok(Artifacts { wasm: module, map, stats: json })
 }
 
 // round 6: instruction words to instrument with a coverage probe (TIRU_COV names a file of hex words, one per line)
