@@ -53,13 +53,7 @@ pub struct Insn {
 
 impl Insn {
     fn new(class: &'static str, word: u32, text: String) -> Insn {
-        Insn {
-            word,
-            text,
-            fix: Fix::None,
-            mem: None,
-            class,
-        }
+        Insn { word, text, fix: Fix::None, mem: None, class }
     }
     /// the final word and text, given the byte offset from this instruction to its branch target / literal
     pub fn render(&self, off: i64) -> (u32, String) {
@@ -78,9 +72,7 @@ impl Insn {
     }
 }
 
-pub const CLASSES: &[&str] = &[
-    "int", "flags", "branch", "ldst", "atomic", "fp", "fpconv", "simd", "simdldst",
-];
+pub const CLASSES: &[&str] = &["int", "flags", "branch", "ldst", "atomic", "fp", "fpconv", "simd", "simdldst"];
 const WEIGHTS: &[u32] = &[30, 18, 8, 18, 6, 18, 10, 26, 8];
 
 #[derive(Clone, Copy, Debug)]
@@ -92,9 +84,7 @@ pub struct GenOpts {
 
 impl Default for GenOpts {
     fn default() -> Self {
-        Self {
-            extended_simd: true,
-        }
+        Self { extended_simd: true }
     }
 }
 
@@ -110,9 +100,8 @@ pub struct Ctx<'a> {
     pub opts: GenOpts,
 }
 
-const COND: [&str; 16] = [
-    "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv",
-];
+const COND: [&str; 16] =
+    ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"];
 const ARR: [&str; 8] = ["8b", "16b", "4h", "8h", "2s", "4s", "1d", "2d"];
 const ELT: [&str; 4] = ["b", "h", "s", "d"];
 
@@ -171,11 +160,7 @@ pub fn decode_bitmask(n: u32, imms: u32, immr: u32, size: u32) -> Option<u64> {
         return None;
     }
     let welem = ones(s + 1);
-    let rot = if r == 0 {
-        welem
-    } else {
-        ((welem >> r) | (welem << (esize - r))) & ones(esize)
-    };
+    let rot = if r == 0 { welem } else { ((welem >> r) | (welem << (esize - r))) & ones(esize) };
     let mut out = 0u64;
     let mut i = 0;
     while i < size {
@@ -232,13 +217,7 @@ impl Ctx<'_> {
     }
     fn mem(&mut self, base: u8, lo: i64, hi: i64, wb: i64, align: i64) -> Option<Mem> {
         self.off[base as usize] += wb;
-        Some(Mem {
-            base,
-            lo,
-            hi,
-            wb,
-            align,
-        })
+        Some(Mem { base, lo, hi, wb, align })
     }
     fn ptr(&mut self) -> u8 {
         let k = self.r.below(self.ptrs.len() as u64) as usize;
@@ -251,9 +230,7 @@ impl Ctx<'_> {
             .iter()
             .copied()
             .filter(|&p| {
-                self.off[p as usize] % align == 0
-                    && self.off[p as usize] + n <= REGION
-                    && self.off[p as usize] >= 0
+                self.off[p as usize] % align == 0 && self.off[p as usize] + n <= REGION && self.off[p as usize] >= 0
             })
             .collect();
         if c.is_empty() {
@@ -313,20 +290,11 @@ impl Ctx<'_> {
                 // add/sub immediate, no flags (rd may not be SP)
                 let op = self.r.u32(2);
                 let sh = self.r.u32(2);
-                let imm = if self.r.bool() {
-                    self.r.u32(16)
-                } else {
-                    self.r.u32(4096)
-                };
+                let imm = if self.r.bool() { self.r.u32(16) } else { self.r.u32(4096) };
                 let rd = self.g();
                 let rn = self.r.u32(32) as u8;
                 i(
-                    sfw | op << 30
-                        | 0x1100_0000
-                        | sh << 22
-                        | imm << 10
-                        | (rn as u32) << 5
-                        | rd as u32,
+                    sfw | op << 30 | 0x1100_0000 | sh << 22 | imm << 10 | (rn as u32) << 5 | rd as u32,
                     format!(
                         "{} {}, {}, #{}, lsl #{}",
                         ["add", "sub"][op as usize],
@@ -347,13 +315,7 @@ impl Ctx<'_> {
                 let rd = self.g();
                 let rn = self.s();
                 i(
-                    sfw | opc << 29
-                        | 0x1200_0000
-                        | n << 22
-                        | immr << 16
-                        | imms << 10
-                        | (rn as u32) << 5
-                        | rd as u32,
+                    sfw | opc << 29 | 0x1200_0000 | n << 22 | immr << 16 | imms << 10 | (rn as u32) << 5 | rd as u32,
                     format!(
                         "{} {}, {}, #0x{:x}",
                         ["and", "orr", "eor"][opc as usize],
@@ -367,11 +329,7 @@ impl Ctx<'_> {
                 // movn / movz / movk
                 let opc = self.r.pick(&[0u32, 2, 3]);
                 let hw = self.r.u32(if sf { 4 } else { 2 });
-                let imm = if self.r.bool() {
-                    self.r.u32(65536)
-                } else {
-                    self.r.pick(&[0, 1, 0xFFFF, 0x8000, 0x7FFF])
-                };
+                let imm = if self.r.bool() { self.r.u32(65536) } else { self.r.pick(&[0, 1, 0xFFFF, 0x8000, 0x7FFF]) };
                 let rd = self.g();
                 i(
                     sfw | opc << 29 | 0x1280_0000 | hw << 21 | imm << 5 | rd as u32,
@@ -421,13 +379,7 @@ impl Ctx<'_> {
                         | lsb << 10
                         | (rn as u32) << 5
                         | rd as u32,
-                    format!(
-                        "extr {}, {}, {}, #{}",
-                        rx(rd, sf, false),
-                        rx(rn, sf, false),
-                        rx(rm, sf, false),
-                        lsb
-                    ),
+                    format!("extr {}, {}, {}, #{}", rx(rd, sf, false), rx(rn, sf, false), rx(rm, sf, false), lsb),
                 )
             }
             5 => {
@@ -460,11 +412,7 @@ impl Ctx<'_> {
                 let opc = self.r.u32(3);
                 let nb = self.r.u32(2);
                 let sh = self.r.u32(4);
-                let amt = if self.r.bool() {
-                    self.r.u32(4)
-                } else {
-                    self.r.u32(size)
-                };
+                let amt = if self.r.bool() { self.r.u32(4) } else { self.r.u32(size) };
                 let rd = self.gz();
                 let rn = self.s();
                 let rm = self.s();
@@ -493,11 +441,7 @@ impl Ctx<'_> {
                 // add/sub shifted register, no flags
                 let op = self.r.u32(2);
                 let sh = self.r.u32(3);
-                let amt = if self.r.bool() {
-                    self.r.u32(4)
-                } else {
-                    self.r.u32(size)
-                };
+                let amt = if self.r.bool() { self.r.u32(4) } else { self.r.u32(size) };
                 let rd = self.gz();
                 let rn = self.s();
                 let rm = self.s();
@@ -543,8 +487,7 @@ impl Ctx<'_> {
                         rx(rd, sf, true),
                         rx(rn, sf, true),
                         rx(rm, rmx, false),
-                        ["uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"]
-                            [opt as usize],
+                        ["uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"][opt as usize],
                         amt
                     ),
                 )
@@ -564,27 +507,13 @@ impl Ctx<'_> {
                     _ => "ror",
                 };
                 i(
-                    sfw | 0x1AC0_0000
-                        | (rm as u32) << 16
-                        | opc << 10
-                        | (rn as u32) << 5
-                        | rd as u32,
-                    format!(
-                        "{} {}, {}, {}",
-                        m,
-                        rx(rd, sf, false),
-                        rx(rn, sf, false),
-                        rx(rm, sf, false)
-                    ),
+                    sfw | 0x1AC0_0000 | (rm as u32) << 16 | opc << 10 | (rn as u32) << 5 | rd as u32,
+                    format!("{} {}, {}, {}", m, rx(rd, sf, false), rx(rn, sf, false), rx(rm, sf, false)),
                 )
             }
             10 => {
                 // rbit rev16 rev32/rev rev clz cls
-                let opc = if sf {
-                    self.r.u32(6)
-                } else {
-                    self.r.pick(&[0u32, 1, 2, 4, 5])
-                };
+                let opc = if sf { self.r.u32(6) } else { self.r.pick(&[0u32, 1, 2, 4, 5]) };
                 let rd = self.gz();
                 let rn = self.s();
                 let m = match (opc, sf) {
@@ -671,16 +600,10 @@ impl Ctx<'_> {
                 // msr/mrs tpidr_el0
                 if self.r.bool() {
                     let rt = self.s();
-                    i(
-                        0xD51B_D040 | rt as u32,
-                        format!("msr tpidr_el0, {}", rx(rt, true, false)),
-                    )
+                    i(0xD51B_D040 | rt as u32, format!("msr tpidr_el0, {}", rx(rt, true, false)))
                 } else {
                     let rt = self.g();
-                    i(
-                        0xD53B_D040 | rt as u32,
-                        format!("mrs {}, tpidr_el0", rx(rt, true, false)),
-                    )
+                    i(0xD53B_D040 | rt as u32, format!("mrs {}, tpidr_el0", rx(rt, true, false)))
                 }
             }
             _ => i(0xD503_201F, "nop".into()),
@@ -698,21 +621,11 @@ impl Ctx<'_> {
                 // adds/subs immediate (cmp/cmn when rd = zr)
                 let op = self.r.u32(2);
                 let sh = self.r.u32(2);
-                let imm = if self.r.bool() {
-                    self.r.u32(8)
-                } else {
-                    self.r.u32(4096)
-                };
+                let imm = if self.r.bool() { self.r.u32(8) } else { self.r.u32(4096) };
                 let rd = self.gz();
                 let rn = self.r.u32(32) as u8;
                 i(
-                    sfw | op << 30
-                        | 1 << 29
-                        | 0x1100_0000
-                        | sh << 22
-                        | imm << 10
-                        | (rn as u32) << 5
-                        | rd as u32,
+                    sfw | op << 30 | 1 << 29 | 0x1100_0000 | sh << 22 | imm << 10 | (rn as u32) << 5 | rd as u32,
                     format!(
                         "{} {}, {}, #{}, lsl #{}",
                         ["adds", "subs"][op as usize],
@@ -727,11 +640,7 @@ impl Ctx<'_> {
                 // adds/subs shifted register
                 let op = self.r.u32(2);
                 let sh = self.r.u32(3);
-                let amt = if self.r.chance(2, 3) {
-                    0
-                } else {
-                    self.r.u32(size)
-                };
+                let amt = if self.r.chance(2, 3) { 0 } else { self.r.u32(size) };
                 let rd = self.gz();
                 let rn = self.s();
                 let rm = self.s();
@@ -778,8 +687,7 @@ impl Ctx<'_> {
                         rx(rd, sf, false),
                         rx(rn, sf, true),
                         rx(rm, sf && (opt & 3) == 3, false),
-                        ["uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"]
-                            [opt as usize],
+                        ["uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"][opt as usize],
                         amt
                     ),
                 )
@@ -794,28 +702,13 @@ impl Ctx<'_> {
                     let v = decode_bitmask(n, imms, immr, size)?;
                     let immr = immr & canon(n, imms);
                     i(
-                        sfw | 3 << 29
-                            | 0x1200_0000
-                            | n << 22
-                            | immr << 16
-                            | imms << 10
-                            | (rn as u32) << 5
-                            | rd as u32,
-                        format!(
-                            "ands {}, {}, #0x{:x}",
-                            rx(rd, sf, false),
-                            rx(rn, sf, false),
-                            v
-                        ),
+                        sfw | 3 << 29 | 0x1200_0000 | n << 22 | immr << 16 | imms << 10 | (rn as u32) << 5 | rd as u32,
+                        format!("ands {}, {}, #0x{:x}", rx(rd, sf, false), rx(rn, sf, false), v),
                     )
                 } else {
                     let nb = self.r.u32(2);
                     let sh = self.r.u32(4);
-                    let amt = if self.r.chance(2, 3) {
-                        0
-                    } else {
-                        self.r.u32(size)
-                    };
+                    let amt = if self.r.chance(2, 3) { 0 } else { self.r.u32(size) };
                     let rm = self.s();
                     i(
                         sfw | 3 << 29
@@ -846,12 +739,7 @@ impl Ctx<'_> {
                 let rn = self.s();
                 let rm = self.s();
                 i(
-                    sfw | op << 30
-                        | s << 29
-                        | 0x1A00_0000
-                        | (rm as u32) << 16
-                        | (rn as u32) << 5
-                        | rd as u32,
+                    sfw | op << 30 | s << 29 | 0x1A00_0000 | (rm as u32) << 16 | (rn as u32) << 5 | rd as u32,
                     format!(
                         "{}{} {}, {}, {}",
                         ["adc", "sbc"][op as usize],
@@ -871,12 +759,7 @@ impl Ctx<'_> {
                 if self.r.bool() {
                     let rm = self.s();
                     i(
-                        sfw | op << 30
-                            | 0x3A40_0000
-                            | (rm as u32) << 16
-                            | c << 12
-                            | (rn as u32) << 5
-                            | nzcv,
+                        sfw | op << 30 | 0x3A40_0000 | (rm as u32) << 16 | c << 12 | (rn as u32) << 5 | nzcv,
                         format!(
                             "{} {}, {}, #{}, {}",
                             ["ccmn", "ccmp"][op as usize],
@@ -889,12 +772,7 @@ impl Ctx<'_> {
                 } else {
                     let imm = self.r.u32(32);
                     i(
-                        sfw | op << 30
-                            | 0x3A40_0800
-                            | imm << 16
-                            | c << 12
-                            | (rn as u32) << 5
-                            | nzcv,
+                        sfw | op << 30 | 0x3A40_0800 | imm << 16 | c << 12 | (rn as u32) << 5 | nzcv,
                         format!(
                             "{} {}, #{}, #{}, {}",
                             ["ccmn", "ccmp"][op as usize],
@@ -912,11 +790,7 @@ impl Ctx<'_> {
                 let o2 = self.r.u32(2);
                 let c = self.cond();
                 let rd = self.gz();
-                let (rn, rm) = if self.r.chance(1, 3) {
-                    (31, 31)
-                } else {
-                    (self.s(), self.s())
-                };
+                let (rn, rm) = if self.r.chance(1, 3) { (31, 31) } else { (self.s(), self.s()) };
                 i(
                     sfw | op << 30
                         | 0x1A80_0000
@@ -937,10 +811,7 @@ impl Ctx<'_> {
             }
             8 => {
                 let rt = self.g();
-                i(
-                    0xD53B_4200 | rt as u32,
-                    format!("mrs {}, nzcv", rx(rt, true, false)),
-                )
+                i(0xD53B_4200 | rt as u32, format!("mrs {}, nzcv", rx(rt, true, false)))
             }
             _ => {
                 // flag users that read single flags through compare-and-branch-free paths: cset on all conditions after a compare
@@ -966,11 +837,7 @@ impl Ctx<'_> {
         let (w, t, field) = match self.r.u32(4) {
             0 => {
                 let c = self.r.u32(14);
-                (
-                    0x5400_0000 | c,
-                    format!("b.{} ", COND[c as usize]),
-                    Field::Imm19,
-                )
+                (0x5400_0000 | c, format!("b.{} ", COND[c as usize]), Field::Imm19)
             }
             1 => {
                 let sf = self.r.bool();
@@ -988,24 +855,13 @@ impl Ctx<'_> {
                 let rt = self.s();
                 (
                     (b >> 5) << 31 | 0x3600_0000 | op << 24 | (b & 31) << 19 | rt as u32,
-                    format!(
-                        "{} {}, #{}, ",
-                        ["tbz", "tbnz"][op as usize],
-                        rx(rt, b >= 32, false),
-                        b
-                    ),
+                    format!("{} {}, #{}, ", ["tbz", "tbnz"][op as usize], rx(rt, b >= 32, false), b),
                     Field::Imm14,
                 )
             }
             _ => (0x1400_0000, "b ".to_string(), Field::Imm26),
         };
-        Some(Insn {
-            word: w,
-            text: t,
-            fix: Fix::Br { field, skip },
-            mem: None,
-            class: "",
-        })
+        Some(Insn { word: w, text: t, fix: Fix::Br { field, skip }, mem: None, class: "" })
     }
 
     // ------------------------------------------------------------------ integer and FP/SIMD register loads and stores
@@ -1052,29 +908,17 @@ impl Ctx<'_> {
             rx(rt as u8, size == 3 || opc == 2, false)
         };
         let (mn_l, mn_u) = if v {
-            (
-                if load { "ldr" } else { "str" },
-                if load { "ldur" } else { "stur" },
-            )
+            (if load { "ldr" } else { "str" }, if load { "ldur" } else { "stur" })
         } else if prfm {
             ("prfm", "prfum")
         } else {
             let sfx = ["b", "h", "", ""][size as usize];
             match opc {
-                0 => (
-                    ["strb", "strh", "str", "str"][size as usize],
-                    ["sturb", "sturh", "stur", "stur"][size as usize],
-                ),
-                1 => (
-                    ["ldrb", "ldrh", "ldr", "ldr"][size as usize],
-                    ["ldurb", "ldurh", "ldur", "ldur"][size as usize],
-                ),
+                0 => (["strb", "strh", "str", "str"][size as usize], ["sturb", "sturh", "stur", "stur"][size as usize]),
+                1 => (["ldrb", "ldrh", "ldr", "ldr"][size as usize], ["ldurb", "ldurh", "ldur", "ldur"][size as usize]),
                 _ => {
                     let _ = sfx;
-                    (
-                        ["ldrsb", "ldrsh", "ldrsw", ""][size as usize],
-                        ["ldursb", "ldursh", "ldursw", ""][size as usize],
-                    )
+                    (["ldrsb", "ldrsh", "ldrsw", ""][size as usize], ["ldursb", "ldursh", "ldursw", ""][size as usize])
                 }
             }
         };
@@ -1083,16 +927,10 @@ impl Ctx<'_> {
         match self.r.u32(5) {
             0 => {
                 // unsigned scaled offset
-                let imm = self
-                    .mult((-off).max(0), REGION - nbytes - off, nbytes)
-                    .filter(|&x| x <= 4095 * nbytes)?;
+                let imm = self.mult((-off).max(0), REGION - nbytes - off, nbytes).filter(|&x| x <= 4095 * nbytes)?;
                 let m = self.mem(rn, imm, imm + nbytes, 0, 1);
                 Some(Insn {
-                    word: base
-                        | 0x3900_0000
-                        | ((imm / nbytes) as u32) << 10
-                        | (rn as u32) << 5
-                        | rt,
+                    word: base | 0x3900_0000 | ((imm / nbytes) as u32) << 10 | (rn as u32) << 5 | rt,
                     text: format!("{} {}, [{}, #{}]", mn_l, rtt, rnt, imm),
                     fix: Fix::None,
                     mem: m,
@@ -1133,11 +971,7 @@ impl Ctx<'_> {
                     return None;
                 }
                 let imm = self.r.range(lo, hi);
-                let m = if pre {
-                    self.mem(rn, imm, imm + nbytes, imm, 1)
-                } else {
-                    self.mem(rn, 0, nbytes, imm, 1)
-                };
+                let m = if pre { self.mem(rn, imm, imm + nbytes, imm, 1) } else { self.mem(rn, 0, nbytes, imm, 1) };
                 Some(Insn {
                     word: base
                         | 0x3800_0000
@@ -1174,32 +1008,12 @@ impl Ctx<'_> {
                 let ext = match (opt, s) {
                     (3, 0) => String::new(),
                     (3, _) => format!(", lsl #{}", sh),
-                    (o, 0) => format!(
-                        ", {}",
-                        ["", "", "uxtw", "", "", "", "sxtw", "sxtx"][o as usize]
-                    ),
-                    (o, _) => format!(
-                        ", {} #{}",
-                        ["", "", "uxtw", "", "", "", "sxtw", "sxtx"][o as usize],
-                        sh
-                    ),
+                    (o, 0) => format!(", {}", ["", "", "uxtw", "", "", "", "sxtw", "sxtx"][o as usize]),
+                    (o, _) => format!(", {} #{}", ["", "", "uxtw", "", "", "", "sxtw", "sxtx"][o as usize], sh),
                 };
                 Some(Insn {
-                    word: base
-                        | 0x3820_0800
-                        | (ir as u32) << 16
-                        | opt << 13
-                        | s << 12
-                        | (rn as u32) << 5
-                        | rt,
-                    text: format!(
-                        "{} {}, [{}, {}{}]",
-                        mn_l,
-                        rtt,
-                        rnt,
-                        rx(ir, opt & 1 == 1, false),
-                        ext
-                    ),
+                    word: base | 0x3820_0800 | (ir as u32) << 16 | opt << 13 | s << 12 | (rn as u32) << 5 | rt,
+                    text: format!("{} {}, [{}, {}{}]", mn_l, rtt, rnt, rx(ir, opt & 1 == 1, false), ext),
                     fix: Fix::None,
                     mem: m,
                     class: "",
@@ -1214,11 +1028,7 @@ impl Ctx<'_> {
             0 | 1 => {
                 // ldp/stp/ldnp/stnp/ldpsw, integer and FP
                 let v = self.r.chance(1, 3);
-                let opc = if v {
-                    self.r.u32(3)
-                } else {
-                    self.r.pick(&[0u32, 1, 2])
-                };
+                let opc = if v { self.r.u32(3) } else { self.r.pick(&[0u32, 1, 2]) };
                 let l = if !v && opc == 1 { 1 } else { self.r.u32(2) };
                 let ty = self.r.u32(4); // 0 non-temporal, 1 post, 2 offset, 3 pre
                 if !v && opc == 1 && ty == 0 {
@@ -1235,14 +1045,7 @@ impl Ctx<'_> {
                 let off = self.off[rn as usize];
                 let (rt, rt2) = if v {
                     let a = self.v();
-                    (
-                        a,
-                        if l == 1 {
-                            (a + 1 + self.r.u32(31)) % 32
-                        } else {
-                            self.v()
-                        },
-                    )
+                    (a, if l == 1 { (a + 1 + self.r.u32(31)) % 32 } else { self.v() })
                 } else if l == 1 {
                     let a = self.gz() as u32;
                     let mut b = self.gz() as u32;
@@ -1313,11 +1116,7 @@ impl Ctx<'_> {
                 let opc = self.r.u32(3);
                 let rt = if v { self.v() } else { self.gz() as u32 };
                 let slot = self.r.below(self.nlit as u64) as usize;
-                let t = if v {
-                    bsel(2 + opc, rt)
-                } else {
-                    rx(rt as u8, opc != 0, false)
-                };
+                let t = if v { bsel(2 + opc, rt) } else { rx(rt as u8, opc != 0, false) };
                 Some(Insn {
                     word: opc << 30 | 0x1800_0000 | (v as u32) << 26 | rt,
                     text: format!("{} {}, ", if !v && opc == 2 { "ldrsw" } else { "ldr" }, t),
@@ -1369,12 +1168,7 @@ impl Ctx<'_> {
                                 | 31 << 10
                                 | (rn as u32) << 5
                                 | rt as u32,
-                            text: format!(
-                                "ldar{} {}, [{}]",
-                                sfx,
-                                rx(rt, sf, false),
-                                rx(rn, true, true)
-                            ),
+                            text: format!("ldar{} {}, [{}]", sfx, rx(rt, sf, false), rx(rn, true, true)),
                             fix: Fix::None,
                             mem: m,
                             class: "",
@@ -1391,12 +1185,7 @@ impl Ctx<'_> {
                                 | 31 << 10
                                 | (rn as u32) << 5
                                 | rt as u32,
-                            text: format!(
-                                "stlr{} {}, [{}]",
-                                sfx,
-                                rx(rt, sf, false),
-                                rx(rn, true, true)
-                            ),
+                            text: format!("stlr{} {}, [{}]", sfx, rx(rt, sf, false), rx(rn, true, true)),
                             fix: Fix::None,
                             mem: m,
                             class: "",
@@ -1419,11 +1208,7 @@ impl Ctx<'_> {
                 let m = self.mem(rn, 0, n, 0, n);
                 let mn = format!(
                     "{}{}{}",
-                    if swp {
-                        "swp"
-                    } else {
-                        ["ldadd", "ldclr", "ldeor", "ldset"][opc as usize]
-                    },
+                    if swp { "swp" } else { ["ldadd", "ldclr", "ldeor", "ldset"][opc as usize] },
                     ["", "l", "a", "al"][(a * 2 + rl) as usize],
                     ["b", "h", "", ""][size as usize]
                 );
@@ -1459,11 +1244,8 @@ impl Ctx<'_> {
                 let rs = self.g();
                 let rt = self.s();
                 let m = self.mem(rn, 0, n, 0, n);
-                let mn = format!(
-                    "cas{}{}",
-                    ["", "l", "a", "al"][(l * 2 + o0) as usize],
-                    ["b", "h", "", ""][size as usize]
-                );
+                let mn =
+                    format!("cas{}{}", ["", "l", "a", "al"][(l * 2 + o0) as usize], ["b", "h", "", ""][size as usize]);
                 Some(Insn {
                     word: size << 30
                         | 0x08A0_7C00
@@ -1498,28 +1280,10 @@ impl Ctx<'_> {
         let rt = self.g();
         let o0 = self.r.u32(2);
         let ld = Insn {
-            word: size << 30
-                | 0x0840_0000
-                | 31 << 16
-                | o0 << 15
-                | 31 << 10
-                | (rn as u32) << 5
-                | rt as u32,
-            text: format!(
-                "{}{} {}, [{}]",
-                ["ldxr", "ldaxr"][o0 as usize],
-                sfx,
-                rx(rt, sf, false),
-                rx(rn, true, true)
-            ),
+            word: size << 30 | 0x0840_0000 | 31 << 16 | o0 << 15 | 31 << 10 | (rn as u32) << 5 | rt as u32,
+            text: format!("{}{} {}, [{}]", ["ldxr", "ldaxr"][o0 as usize], sfx, rx(rt, sf, false), rx(rn, true, true)),
             fix: Fix::None,
-            mem: Some(Mem {
-                base: rn,
-                lo: 0,
-                hi: n,
-                wb: 0,
-                align: n,
-            }),
+            mem: Some(Mem { base: rn, lo: 0, hi: n, wb: 0, align: n }),
             class: "excl-load",
         };
         let mut rs = self.g();
@@ -1532,13 +1296,7 @@ impl Ctx<'_> {
         }
         let o1 = self.r.u32(2);
         let stx = Insn {
-            word: size << 30
-                | 0x0800_0000
-                | (rs as u32) << 16
-                | o1 << 15
-                | 31 << 10
-                | (rn as u32) << 5
-                | st as u32,
+            word: size << 30 | 0x0800_0000 | (rs as u32) << 16 | o1 << 15 | 31 << 10 | (rn as u32) << 5 | st as u32,
             text: format!(
                 "{}{} {}, {}, [{}]",
                 ["stxr", "stlxr"][o1 as usize],
@@ -1548,13 +1306,7 @@ impl Ctx<'_> {
                 rx(rn, true, true)
             ),
             fix: Fix::None,
-            mem: Some(Mem {
-                base: rn,
-                lo: 0,
-                hi: n,
-                wb: 0,
-                align: n,
-            }),
+            mem: Some(Mem { base: rn, lo: 0, hi: n, wb: 0, align: n }),
             class: "excl-store",
         };
         Some([ld, stx])
@@ -1575,10 +1327,7 @@ impl Ctx<'_> {
                     0x1E20_0800 | ft << 22 | rm << 16 | opc << 12 | rn << 5 | rd,
                     format!(
                         "{} {}, {}, {}",
-                        [
-                            "fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm",
-                            "fnmul"
-                        ][opc as usize],
+                        ["fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm", "fnmul"][opc as usize],
                         f(rd),
                         f(rn),
                         f(rm)
@@ -1587,39 +1336,27 @@ impl Ctx<'_> {
             }
             2 => {
                 // one-source
-                let opc = self
-                    .r
-                    .pick(&[0u32, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 14, 15]);
+                let opc = self.r.pick(&[0u32, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 14, 15]);
                 if opc == 4 && !dbl || opc == 5 && dbl {
                     return None;
                 }
                 let mn = [
-                    "fmov", "fabs", "fneg", "fsqrt", "fcvt", "fcvt", "", "", "frintn", "frintp",
-                    "frintm", "frintz", "frinta", "", "frintx", "frinti",
+                    "fmov", "fabs", "fneg", "fsqrt", "fcvt", "fcvt", "", "", "frintn", "frintp", "frintm", "frintz",
+                    "frinta", "", "frintx", "frinti",
                 ][opc as usize];
                 let dt = match opc {
                     4 => fpr(false, rd),
                     5 => fpr(true, rd),
                     _ => f(rd),
                 };
-                i(
-                    0x1E20_4000 | ft << 22 | opc << 15 | rn << 5 | rd,
-                    format!("{} {}, {}", mn, dt, f(rn)),
-                )
+                i(0x1E20_4000 | ft << 22 | opc << 15 | rn << 5 | rd, format!("{} {}, {}", mn, dt, f(rn)))
             }
             3 => {
                 // fmadd fmsub fnmadd fnmsub
                 let o1 = self.r.u32(2);
                 let o0 = self.r.u32(2);
                 i(
-                    0x1F00_0000
-                        | ft << 22
-                        | o1 << 21
-                        | rm << 16
-                        | o0 << 15
-                        | ra << 10
-                        | rn << 5
-                        | rd,
+                    0x1F00_0000 | ft << 22 | o1 << 21 | rm << 16 | o0 << 15 | ra << 10 | rn << 5 | rd,
                     format!(
                         "{} {}, {}, {}, {}",
                         [["fmadd", "fmsub"], ["fnmadd", "fnmsub"]][o1 as usize][o0 as usize],
@@ -1635,12 +1372,7 @@ impl Ctx<'_> {
                 let e = self.r.u32(2);
                 let z = self.r.u32(2);
                 i(
-                    0x1E20_2000
-                        | ft << 22
-                        | (if z == 1 { 0 } else { rm }) << 16
-                        | rn << 5
-                        | e << 4
-                        | z << 3,
+                    0x1E20_2000 | ft << 22 | (if z == 1 { 0 } else { rm }) << 16 | rn << 5 | e << 4 | z << 3,
                     format!(
                         "{} {}, {}",
                         ["fcmp", "fcmpe"][e as usize],
@@ -1670,21 +1402,12 @@ impl Ctx<'_> {
                 let c = self.cond();
                 i(
                     0x1E20_0C00 | ft << 22 | rm << 16 | c << 12 | rn << 5 | rd,
-                    format!(
-                        "fcsel {}, {}, {}, {}",
-                        f(rd),
-                        f(rn),
-                        f(rm),
-                        COND[c as usize]
-                    ),
+                    format!("fcsel {}, {}, {}, {}", f(rd), f(rn), f(rm), COND[c as usize]),
                 )
             }
             7 => {
                 let imm8 = self.r.u32(256);
-                i(
-                    0x1E20_1000 | ft << 22 | imm8 << 13 | rd,
-                    format!("fmov {}, #{}", f(rd), fimm_text(imm8)),
-                )
+                i(0x1E20_1000 | ft << 22 | imm8 << 13 | rd, format!("fmov {}, #{}", f(rd), fimm_text(imm8)))
             }
             _ => {
                 // fabd (scalar), faddp (scalar pair), fmul by element (scalar)
@@ -1707,12 +1430,7 @@ impl Ctx<'_> {
                         } else {
                             let idx = self.r.u32(4);
                             i(
-                                0x5F80_9000
-                                    | (idx & 1) << 21
-                                    | rm << 16
-                                    | (idx >> 1) << 11
-                                    | rn << 5
-                                    | rd,
+                                0x5F80_9000 | (idx & 1) << 21 | rm << 16 | (idx >> 1) << 11 | rn << 5 | rd,
                                 format!("fmul {}, {}, v{}.s[{}]", f(rd), f(rn), rm, idx),
                             )
                         }
@@ -1736,29 +1454,17 @@ impl Ctx<'_> {
                 let u = self.r.u32(2); // scvtf ucvtf
                 i(
                     sfw | 0x1E20_0000 | ft << 22 | (2 + u) << 16 | (rn as u32) << 5 | rd,
-                    format!(
-                        "{} {}, {}",
-                        ["scvtf", "ucvtf"][u as usize],
-                        fpr(dbl, rd),
-                        rx(rn, sf, false)
-                    ),
+                    format!("{} {}, {}", ["scvtf", "ucvtf"][u as usize], fpr(dbl, rd), rx(rn, sf, false)),
                 )
             }
             1 | 2 => {
                 let rd = self.gz();
                 let rn = self.v(); // fcvt{n,p,m,z,a}{s,u}
-                let (rmode, opc) = if self.r.chance(1, 5) {
-                    (0, 4 + self.r.u32(2))
-                } else {
-                    (self.r.u32(4), self.r.u32(2))
-                };
+                let (rmode, opc) =
+                    if self.r.chance(1, 5) { (0, 4 + self.r.u32(2)) } else { (self.r.u32(4), self.r.u32(2)) };
                 let mn = format!(
                     "fcvt{}{}",
-                    if opc >= 4 {
-                        "a"
-                    } else {
-                        ["n", "p", "m", "z"][rmode as usize]
-                    },
+                    if opc >= 4 { "a" } else { ["n", "p", "m", "z"][rmode as usize] },
                     ["s", "u"][(opc & 1) as usize]
                 );
                 i(
@@ -1788,18 +1494,12 @@ impl Ctx<'_> {
                     2 => {
                         let rd = self.gz();
                         let rn = self.v();
-                        i(
-                            0x9EAE_0000 | rn << 5 | rd as u32,
-                            format!("fmov {}, v{}.d[1]", rx(rd, true, false), rn),
-                        )
+                        i(0x9EAE_0000 | rn << 5 | rd as u32, format!("fmov {}, v{}.d[1]", rx(rd, true, false), rn))
                     }
                     _ => {
                         let rd = self.v();
                         let rn = self.s();
-                        i(
-                            0x9EAF_0000 | (rn as u32) << 5 | rd,
-                            format!("fmov v{}.d[1], {}", rd, rx(rn, true, false)),
-                        )
+                        i(0x9EAF_0000 | (rn as u32) << 5 | rd, format!("fmov v{}.d[1], {}", rd, rx(rn, true, false)))
                     }
                 }
             }
@@ -1810,19 +1510,8 @@ impl Ctx<'_> {
                 let u = self.r.u32(2);
                 let fbits = 1 + self.r.u32(if sf { 64 } else { 32 });
                 i(
-                    sfw | 0x1E00_0000
-                        | ft << 22
-                        | (2 + u) << 16
-                        | (64 - fbits) << 10
-                        | (rn as u32) << 5
-                        | rd,
-                    format!(
-                        "{} {}, {}, #{}",
-                        ["scvtf", "ucvtf"][u as usize],
-                        fpr(dbl, rd),
-                        rx(rn, sf, false),
-                        fbits
-                    ),
+                    sfw | 0x1E00_0000 | ft << 22 | (2 + u) << 16 | (64 - fbits) << 10 | (rn as u32) << 5 | rd,
+                    format!("{} {}, {}, #{}", ["scvtf", "ucvtf"][u as usize], fpr(dbl, rd), rx(rn, sf, false), fbits),
                 )
             }
             5 => {
@@ -1832,19 +1521,8 @@ impl Ctx<'_> {
                 let u = self.r.u32(2);
                 let fbits = 1 + self.r.u32(if sf { 64 } else { 32 });
                 i(
-                    sfw | 0x1E18_0000
-                        | ft << 22
-                        | u << 16
-                        | (64 - fbits) << 10
-                        | rn << 5
-                        | rd as u32,
-                    format!(
-                        "{} {}, {}, #{}",
-                        ["fcvtzs", "fcvtzu"][u as usize],
-                        rx(rd, sf, false),
-                        fpr(dbl, rn),
-                        fbits
-                    ),
+                    sfw | 0x1E18_0000 | ft << 22 | u << 16 | (64 - fbits) << 10 | rn << 5 | rd as u32,
+                    format!("{} {}, {}, #{}", ["fcvtzs", "fcvtzu"][u as usize], rx(rd, sf, false), fpr(dbl, rn), fbits),
                 )
             }
             _ => {
@@ -1854,22 +1532,12 @@ impl Ctx<'_> {
                 if self.r.bool() {
                     i(
                         0x5E21_D800 | u << 29 | ft << 22 | rn << 5 | rd,
-                        format!(
-                            "{} {}, {}",
-                            ["scvtf", "ucvtf"][u as usize],
-                            fpr(dbl, rd),
-                            fpr(dbl, rn)
-                        ),
+                        format!("{} {}, {}", ["scvtf", "ucvtf"][u as usize], fpr(dbl, rd), fpr(dbl, rn)),
                     )
                 } else {
                     i(
                         0x5EA1_B800 | u << 29 | ft << 22 | rn << 5 | rd,
-                        format!(
-                            "{} {}, {}",
-                            ["fcvtzs", "fcvtzu"][u as usize],
-                            fpr(dbl, rd),
-                            fpr(dbl, rn)
-                        ),
+                        format!("{} {}, {}", ["fcvtzs", "fcvtzu"][u as usize], fpr(dbl, rd), fpr(dbl, rn)),
                     )
                 }
             }
@@ -1947,12 +1615,7 @@ impl Ctx<'_> {
                         (1, 28, 2, "fcmgt"),
                     ]
                 } else {
-                    &[
-                        (0u32, 26u32, 0u32, "fadd"),
-                        (0, 26, 2, "fsub"),
-                        (1, 27, 0, "fmul"),
-                        (1, 31, 0, "fdiv"),
-                    ]
+                    &[(0u32, 26u32, 0u32, "fadd"), (0, 26, 2, "fsub"), (1, 27, 0, "fmul"), (1, 31, 0, "fdiv")]
                 };
                 let (u, opc, hi, mn) = self.r.pick(forms);
                 let a = if sz == 1 {
@@ -1963,13 +1626,7 @@ impl Ctx<'_> {
                     "2s"
                 };
                 i(
-                    qw | u << 29
-                        | 0x0E20_0400
-                        | (hi | sz) << 22
-                        | rm << 16
-                        | opc << 11
-                        | rn << 5
-                        | rd,
+                    qw | u << 29 | 0x0E20_0400 | (hi | sz) << 22 | rm << 16 | opc << 11 | rn << 5 | rd,
                     format!("{} {}, {}, {}", mn, vl(rd, a), vl(rn, a), vl(rm, a)),
                 )
             }
@@ -1999,8 +1656,7 @@ impl Ctx<'_> {
                     if self.opts.extended_simd {
                         let len = self.r.u32(4); // 0..=3 => 1..=4 consecutive table registers
                         let tbx = u32::from(self.r.chance(1, 3));
-                        let regs: Vec<String> =
-                            (0..=len).map(|k| vl((rn + k) % 32, "16b")).collect();
+                        let regs: Vec<String> = (0..=len).map(|k| vl((rn + k) % 32, "16b")).collect();
                         i(
                             qw | 0x0E00_0000 | rm << 16 | len << 13 | tbx << 12 | rn << 5 | rd,
                             format!(
@@ -2021,13 +1677,7 @@ impl Ctx<'_> {
                     let imm4 = self.r.u32(16);
                     i(
                         1 << 30 | 0x2E00_0000 | rm << 16 | imm4 << 11 | rn << 5 | rd,
-                        format!(
-                            "ext {}, {}, {}, #{}",
-                            vl(rd, "16b"),
-                            vl(rn, "16b"),
-                            vl(rm, "16b"),
-                            imm4
-                        ),
+                        format!("ext {}, {}, {}, #{}", vl(rd, "16b"), vl(rn, "16b"), vl(rm, "16b"), imm4),
                     )
                 }
             }
@@ -2111,15 +1761,7 @@ impl Ctx<'_> {
                             vl(rn, arr(size + 1, true))
                         ),
                     ),
-                    "cmeq" | "cmlt" => i(
-                        w,
-                        format!(
-                            "{} {}, {}, #0",
-                            mn,
-                            vl(rd, arr(size, q)),
-                            vl(rn, arr(size, q))
-                        ),
-                    ),
+                    "cmeq" | "cmlt" => i(w, format!("{} {}, {}, #0", mn, vl(rd, arr(size, q)), vl(rn, arr(size, q)))),
                     "cnt" | "not" => i(
                         w,
                         format!(
@@ -2129,10 +1771,7 @@ impl Ctx<'_> {
                             vl(rn, arr(0, q))
                         ),
                     ),
-                    _ => i(
-                        w,
-                        format!("{} {}, {}", mn, vl(rd, arr(size, q)), vl(rn, arr(size, q))),
-                    ),
+                    _ => i(w, format!("{} {}, {}", mn, vl(rd, arr(size, q)), vl(rn, arr(size, q)))),
                 }
             }
             7 => {
@@ -2149,11 +1788,7 @@ impl Ctx<'_> {
                 if size == 2 && !q {
                     return None;
                 }
-                let dst = if mn == "uaddlv" {
-                    bsel(size + 1, rd)
-                } else {
-                    bsel(size, rd)
-                };
+                let dst = if mn == "uaddlv" { bsel(size + 1, rd) } else { bsel(size, rd) };
                 i(
                     qw | u << 29 | 0x0E30_0800 | size << 22 | opc << 12 | rn << 5 | rd,
                     format!("{} {}, {}", mn, dst, vl(rn, arr(size, q))),
@@ -2161,13 +1796,7 @@ impl Ctx<'_> {
             }
             8 | 9 => {
                 // three different
-                let (opc, mn) = self.r.pick(&[
-                    (0u32, "addl"),
-                    (1, "addw"),
-                    (2, "subl"),
-                    (3, "subw"),
-                    (12, "mull"),
-                ]);
+                let (opc, mn) = self.r.pick(&[(0u32, "addl"), (1, "addw"), (2, "subl"), (3, "subw"), (12, "mull")]);
                 let u = self.r.u32(2);
                 let size = self.r.u32(3);
                 let wide = arr(size + 1, true);
@@ -2213,11 +1842,7 @@ impl Ctx<'_> {
                     _ => 1 + self.r.u32(esize),
                 };
                 // immh:immb = esize + shift for left shifts, 2*esize - shift for right shifts (shrn: esize of the narrow lanes)
-                let enc = if opc == 10 || opc == 20 {
-                    esize + sh
-                } else {
-                    2 * esize - sh
-                };
+                let enc = if opc == 10 || opc == 20 { esize + sh } else { 2 * esize - sh };
                 let w = qw | u << 29 | 0x0F00_0400 | enc << 16 | opc << 11 | rn << 5 | rd;
                 match opc {
                     16 => i(
@@ -2241,16 +1866,7 @@ impl Ctx<'_> {
                             sh
                         ),
                     ),
-                    _ => i(
-                        w,
-                        format!(
-                            "{} {}, {}, #{}",
-                            mn,
-                            vl(rd, arr(sz, q)),
-                            vl(rn, arr(sz, q)),
-                            sh
-                        ),
-                    ),
+                    _ => i(w, format!("{} {}, {}, #{}", mn, vl(rd, arr(sz, q)), vl(rn, arr(sz, q)), sh)),
                 }
             }
             12 => {
@@ -2261,13 +1877,7 @@ impl Ctx<'_> {
                 if op == 1 && cmode == 15 && !q {
                     return None;
                 }
-                let w = qw
-                    | op << 29
-                    | 0x0F00_0400
-                    | (imm8 >> 5) << 16
-                    | cmode << 12
-                    | (imm8 & 31) << 5
-                    | rd;
+                let w = qw | op << 29 | 0x0F00_0400 | (imm8 >> 5) << 16 | cmode << 12 | (imm8 & 31) << 5 | rd;
                 let t = match (op, cmode) {
                     (_, c) if c < 8 && c & 1 == 0 => format!(
                         "{} {}, #{}, lsl #{}",
@@ -2318,11 +1928,7 @@ impl Ctx<'_> {
                             format!("movi d{}, #0x{:x}", rd, v)
                         }
                     }
-                    (0, _) => format!(
-                        "fmov {}, #{}",
-                        vl(rd, if q { "4s" } else { "2s" }),
-                        fimm_text(imm8)
-                    ),
+                    (0, _) => format!("fmov {}, #{}", vl(rd, if q { "4s" } else { "2s" }), fimm_text(imm8)),
                     _ => format!("fmov {}, #{}", vl(rd, "2d"), fimm_text(imm8)),
                 };
                 i(w, t)
@@ -2357,11 +1963,7 @@ impl Ctx<'_> {
                     2 => {
                         let r = self.gz();
                         i(
-                            ((sz == 3) as u32) << 30
-                                | 0x0E00_3C00
-                                | imm5 << 16
-                                | rn << 5
-                                | r as u32,
+                            ((sz == 3) as u32) << 30 | 0x0E00_3C00 | imm5 << 16 | rn << 5 | r as u32,
                             format!("umov {}, v{}.{}[{}]", rx(r, sz == 3, false), rn, e, idx),
                         )
                     }
@@ -2385,13 +1987,7 @@ impl Ctx<'_> {
                     _ => {
                         let i2 = self.r.u32(lanes);
                         i(
-                            1 << 30
-                                | 1 << 29
-                                | 0x0E00_0400
-                                | imm5 << 16
-                                | (i2 << sz) << 11
-                                | rn << 5
-                                | rd,
+                            1 << 30 | 1 << 29 | 0x0E00_0400 | imm5 << 16 | (i2 << sz) << 11 | rn << 5 | rd,
                             format!("ins v{}.{}[{}], v{}.{}[{}]", rd, e, idx, rn, e, i2),
                         )
                     }
@@ -2435,10 +2031,7 @@ impl Ctx<'_> {
                     let imm5 = (idx << (sz + 1)) | (1 << sz);
                     i(
                         0x5E00_0400 | imm5 << 16 | rn << 5 | rd,
-                        format!(
-                            "mov {}{}, v{}.{}[{}]",
-                            ELT[sz as usize], rd, rn, ELT[sz as usize], idx
-                        ),
+                        format!("mov {}{}, v{}.{}[{}]", ELT[sz as usize], rd, rn, ELT[sz as usize], idx),
                     )
                 }
             }
@@ -2452,10 +2045,7 @@ impl Ctx<'_> {
                             format!("{} d{}, d{}, d{}", ["add", "sub"][u as usize], rd, rn, rm),
                         )
                     }
-                    1 => i(
-                        0x5EF1_B800 | rn << 5 | rd,
-                        format!("addp d{}, v{}.2d", rd, rn),
-                    ),
+                    1 => i(0x5EF1_B800 | rn << 5 | rd, format!("addp d{}, v{}.2d", rd, rn)),
                     2 => {
                         let (u, opc, mn) = self.r.pick(&[
                             (0u32, 8u32, "cmgt"),
@@ -2470,14 +2060,8 @@ impl Ctx<'_> {
                         )
                     }
                     _ => {
-                        let (u, opc, mn) =
-                            self.r
-                                .pick(&[(0u32, 0u32, "sshr"), (1, 0, "ushr"), (0, 10, "shl")]);
-                        let sh = if opc == 10 {
-                            self.r.u32(64)
-                        } else {
-                            1 + self.r.u32(64)
-                        };
+                        let (u, opc, mn) = self.r.pick(&[(0u32, 0u32, "sshr"), (1, 0, "ushr"), (0, 10, "shl")]);
+                        let sh = if opc == 10 { self.r.u32(64) } else { 1 + self.r.u32(64) };
                         let enc = if opc == 10 { 64 + sh } else { 128 - sh };
                         i(
                             0x5F00_0400 | u << 29 | enc << 16 | opc << 11 | rn << 5 | rd,
@@ -2516,20 +2100,9 @@ impl Ctx<'_> {
                 let a = arr(size, q);
                 let regs: Vec<String> = (0..nregs).map(|k| vl((rt + k) % 32, a)).collect();
                 (
-                    (q as u32) << 30
-                        | 0x0C00_0000
-                        | l << 22
-                        | opc << 12
-                        | size << 10
-                        | (rn as u32) << 5
-                        | rt,
+                    (q as u32) << 30 | 0x0C00_0000 | l << 22 | opc << 12 | size << 10 | (rn as u32) << 5 | rt,
                     (nregs as i64) * if q { 16 } else { 8 },
-                    format!(
-                        "{}{} {{ {} }}",
-                        ["st", "ld"][l as usize],
-                        inter,
-                        regs.join(", ")
-                    ),
+                    format!("{}{} {{ {} }}", ["st", "ld"][l as usize], inter, regs.join(", ")),
                 )
             }
             1 => {
@@ -2543,22 +2116,9 @@ impl Ctx<'_> {
                     _ => (4, 0, 1, idx),
                 };
                 (
-                    qq << 30
-                        | 0x0D00_0000
-                        | l << 22
-                        | opc << 13
-                        | s << 12
-                        | size << 10
-                        | (rn as u32) << 5
-                        | rt,
+                    qq << 30 | 0x0D00_0000 | l << 22 | opc << 13 | s << 12 | size << 10 | (rn as u32) << 5 | rt,
                     1 << sz,
-                    format!(
-                        "{}1 {{ v{}.{} }}[{}]",
-                        ["st", "ld"][l as usize],
-                        rt,
-                        ELT[sz as usize],
-                        idx
-                    ),
+                    format!("{}1 {{ v{}.{} }}[{}]", ["st", "ld"][l as usize], rt, ELT[sz as usize], idx),
                 )
             }
             _ => {
@@ -2606,12 +2166,7 @@ impl Ctx<'_> {
             let m = self.mem(rn, 0, nbytes, d, 1);
             Some(Insn {
                 word: word | 0x0080_0000 | (ir as u32) << 16,
-                text: format!(
-                    "{}, [{}], {}",
-                    text,
-                    rx(rn, true, true),
-                    rx(ir, true, false)
-                ),
+                text: format!("{}, [{}], {}", text, rx(rn, true, true), rx(ir, true, false)),
                 fix: Fix::None,
                 mem: m,
                 class: "",

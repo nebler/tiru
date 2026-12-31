@@ -82,11 +82,7 @@ pub fn is_excl_status_only_diff(c: &Case, p: &CaseResult) -> bool {
 /// Returns `Err` if native fails or produces fewer records than expected.
 /// Does NOT fabricate a trap on case 0 when tiru produces no start marker (leaving `t_states[0]`
 /// as `RunState::NotRun` so the caller can recognize and bisect module-level failures).
-fn run_marked_wave(
-    dir: &Path,
-    prefix: &str,
-    batches: &[&[Case]],
-) -> Result<Vec<Vec<CaseResult>>, String> {
+fn run_marked_wave(dir: &Path, prefix: &str, batches: &[&[Case]]) -> Result<Vec<Vec<CaseResult>>, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut elfs = Vec::with_capacity(batches.len());
     for (b, cases) in batches.iter().enumerate() {
@@ -100,10 +96,7 @@ fn run_marked_wave(
     let mut out = Vec::with_capacity(batches.len());
     for (b, cases) in batches.iter().enumerate() {
         let n_states = parse_marked(&nat[b].out, cases.len());
-        let done_count = n_states
-            .iter()
-            .filter(|s| matches!(s, RunState::Done(_)))
-            .count();
+        let done_count = n_states.iter().filter(|s| matches!(s, RunState::Done(_))).count();
         if nat[b].code != 0 || done_count < cases.len() {
             return Err(format!(
                 "native produced {done_count}/{} records for {prefix}{b}.elf (exit {}): {}",
@@ -154,13 +147,7 @@ where
     let mut res: Vec<Vec<CaseResult>> = batches
         .iter()
         .map(|cases| {
-            (0..cases.len())
-                .map(|slot| CaseResult {
-                    native: RunState::NotRun,
-                    tiru: RunState::NotRun,
-                    slot,
-                })
-                .collect()
+            (0..cases.len()).map(|slot| CaseResult { native: RunState::NotRun, tiru: RunState::NotRun, slot }).collect()
         })
         .collect();
     let mut pending: Vec<(usize, usize, usize)> = batches
@@ -173,15 +160,8 @@ where
 
     let mut wave = 0usize;
     while !pending.is_empty() {
-        let prefix = if wave == 0 {
-            "b".to_string()
-        } else {
-            format!("w{wave}_b")
-        };
-        let slices: Vec<&[Case]> = pending
-            .iter()
-            .map(|&(b, start, end)| &batches[b][start..end])
-            .collect();
+        let prefix = if wave == 0 { "b".to_string() } else { format!("w{wave}_b") };
+        let slices: Vec<&[Case]> = pending.iter().map(|&(b, start, end)| &batches[b][start..end]).collect();
         let wave_res = run_wave(&prefix, &slices)?;
         let mut next_pending = Vec::new();
         for ((b, start, end), row) in pending.into_iter().zip(wave_res) {
@@ -192,11 +172,8 @@ where
             if row[0].tiru == RunState::NotRun {
                 // Module-level failure: no case even wrote its start marker.
                 if len == 1 {
-                    res[b][start] = CaseResult {
-                        native: row[0].native.clone(),
-                        tiru: RunState::Trapped,
-                        slot: row[0].slot,
-                    };
+                    res[b][start] =
+                        CaseResult { native: row[0].native.clone(), tiru: RunState::Trapped, slot: row[0].slot };
                 } else {
                     bisected.push((b, start, end));
                     let mid = start + len / 2;
@@ -238,10 +215,7 @@ where
             if res[b][start..end].iter().any(fails) {
                 continue;
             }
-            if batch_failures
-                .iter()
-                .any(|&(fb, fs, fe)| fb == b && fs >= start && fe <= end)
-            {
+            if batch_failures.iter().any(|&(fb, fs, fe)| fb == b && fs >= start && fe <= end) {
                 continue;
             }
             let rerun = run_wave(&format!("recheck{idx}_b"), &[&batches[b][start..end]])?;
@@ -253,10 +227,7 @@ where
         }
     }
 
-    Ok(BatchResolution {
-        cases: res,
-        batch_failures,
-    })
+    Ok(BatchResolution { cases: res, batch_failures })
 }
 
 /// Run batches of cases (one ELF each) natively and translated.
@@ -266,12 +237,9 @@ fn run_batches_inner(
     resume_traps: bool,
     check_batch_failures: bool,
 ) -> Result<BatchResolution, String> {
-    resolve_batches_with(
-        batches,
-        resume_traps,
-        check_batch_failures,
-        |prefix, slices| run_marked_wave(dir, prefix, slices),
-    )
+    resolve_batches_with(batches, resume_traps, check_batch_failures, |prefix, slices| {
+        run_marked_wave(dir, prefix, slices)
+    })
 }
 
 /// Run several batches of cases (one ELF each) natively and translated, resuming past tiru traps
@@ -290,12 +258,7 @@ pub(crate) fn pick_confirmed_candidate<F>(
 where
     F: FnMut(&Case) -> Result<CaseResult, String>,
 {
-    let mut failing: Vec<&Case> = cands
-        .iter()
-        .zip(results)
-        .filter(|(_, p)| fails(p))
-        .map(|(c, _)| c)
-        .collect();
+    let mut failing: Vec<&Case> = cands.iter().zip(results).filter(|(_, p)| fails(p)).map(|(c, _)| c).collect();
     failing.sort_by_key(|c| c.seq.len());
     for cand in failing {
         if fails(&confirm_one(cand)?) {
@@ -339,13 +302,7 @@ pub fn minimize(c: &Case, dir: &Path) -> Result<Case, String> {
         if cands.is_empty() {
             break;
         }
-        let res = run_batches_inner(
-            &dir.join(format!("min{round}")),
-            &[cands.clone()],
-            false,
-            false,
-        )?
-        .cases;
+        let res = run_batches_inner(&dir.join(format!("min{round}")), &[cands.clone()], false, false)?.cases;
         match pick_confirmed_candidate(&cands, &res[0], rerun_one)? {
             Some(b) => cur = b,
             None => break,
@@ -355,24 +312,14 @@ pub fn minimize(c: &Case, dir: &Path) -> Result<Case, String> {
 }
 
 pub fn report(c: &Case, min: Option<&Case>, p: &CaseResult) -> String {
-    let mut s = format!(
-        "case seed {:#x} (repro: tiru-fuzz insn --repro {:#x} --len {})\n",
-        c.seed,
-        c.seed,
-        c.seq.len()
-    );
+    let mut s =
+        format!("case seed {:#x} (repro: tiru-fuzz insn --repro {:#x} --len {})\n", c.seed, c.seed, c.seq.len());
     let show = |s: &mut String, c: &Case, p: &CaseResult| {
         s.push_str(&format!(
             "pointer regs {:?} (region offsets {:?}), index regs {:?}\n",
             c.ptrs.iter().map(|r| format!("x{r}")).collect::<Vec<_>>(),
-            c.ptrs
-                .iter()
-                .map(|&r| c.off0[r as usize])
-                .collect::<Vec<_>>(),
-            c.idx
-                .iter()
-                .map(|(r, v)| format!("x{r}={v:#x}"))
-                .collect::<Vec<_>>()
+            c.ptrs.iter().map(|&r| c.off0[r as usize]).collect::<Vec<_>>(),
+            c.idx.iter().map(|(r, v)| format!("x{r}={v:#x}")).collect::<Vec<_>>()
         ));
         for l in listing(c) {
             s.push_str("    ");
@@ -387,13 +334,9 @@ pub fn report(c: &Case, min: Option<&Case>, p: &CaseResult) -> String {
                     s.push('\n');
                 }
             }
-            (RunState::Done(_), RunState::Trapped) => {
-                s.push_str("  tiru produced no record (trap or crash)\n")
-            }
+            (RunState::Done(_), RunState::Trapped) => s.push_str("  tiru produced no record (trap or crash)\n"),
             (RunState::Done(_), RunState::NotRun) => s.push_str("  tiru did not reach this case\n"),
-            (RunState::Trapped | RunState::NotRun, _) => {
-                s.push_str("  native produced no record (generator error?)\n")
-            }
+            (RunState::Trapped | RunState::NotRun, _) => s.push_str("  native produced no record (generator error?)\n"),
         }
     };
     show(&mut s, c, p);
@@ -409,10 +352,8 @@ pub fn report(c: &Case, min: Option<&Case>, p: &CaseResult) -> String {
 
 /// Rerun a single case in isolation; returns `Err` if native fails or produces no record.
 pub fn rerun_one(c: &Case) -> Result<CaseResult, String> {
-    let dir =
-        std::env::temp_dir().join(format!("tiru-fuzz-one-{}-{:x}", std::process::id(), c.seed));
-    let r = run_batches_inner(&dir, &[vec![c.clone()]], false, false)
-        .map(|mut v| v.cases.remove(0).remove(0));
+    let dir = std::env::temp_dir().join(format!("tiru-fuzz-one-{}-{:x}", std::process::id(), c.seed));
+    let r = run_batches_inner(&dir, &[vec![c.clone()]], false, false).map(|mut v| v.cases.remove(0).remove(0));
     let _ = std::fs::remove_dir_all(&dir);
     r
 }
@@ -420,11 +361,7 @@ pub fn rerun_one(c: &Case) -> Result<CaseResult, String> {
 /// Run a single case for `--repro`, returning the raw native/tiru `RunState` even if native
 /// exited without producing a record (Docker / exit 126 / 127 still return `Err`).
 pub fn repro_one(c: &Case) -> Result<CaseResult, String> {
-    let dir = std::env::temp_dir().join(format!(
-        "tiru-fuzz-repro-{}-{:x}",
-        std::process::id(),
-        c.seed
-    ));
+    let dir = std::env::temp_dir().join(format!("tiru-fuzz-repro-{}-{:x}", std::process::id(), c.seed));
     let run = || -> Result<CaseResult, String> {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let elf = dir.join("repro.elf");
@@ -437,11 +374,7 @@ pub fn repro_one(c: &Case) -> Result<CaseResult, String> {
         if tiru == RunState::NotRun {
             tiru = RunState::Trapped;
         }
-        Ok(CaseResult {
-            native,
-            tiru,
-            slot: 0,
-        })
+        Ok(CaseResult { native, tiru, slot: 0 })
     };
     let r = run();
     let _ = std::fs::remove_dir_all(&dir);
@@ -453,8 +386,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
     let t0 = Instant::now();
     let fdir = o.out.join("failures");
     std::fs::create_dir_all(&fdir).map_err(|e| e.to_string())?;
-    let (mut ncases, mut nfail, mut ninsn, mut nflaky, mut total_expected) =
-        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut ncases, mut nfail, mut ninsn, mut nflaky, mut total_expected) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut round = 0;
     while round < o.rounds && t0.elapsed() < o.time {
         let batches: Vec<Vec<Case>> = (0..o.elfs)
@@ -489,12 +421,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                 elf_path.display()
             );
             for (i, c) in slice.iter().enumerate() {
-                txt.push_str(&format!(
-                    "  case {} (seed {:#x}, len {}):\n",
-                    start + i,
-                    c.seed,
-                    c.seq.len()
-                ));
+                txt.push_str(&format!("  case {} (seed {:#x}, len {}):\n", start + i, c.seed, c.seq.len()));
                 for l in listing(c) {
                     txt.push_str("    ");
                     txt.push_str(&l);
@@ -502,11 +429,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                 }
             }
             std::fs::write(&txt_path, &txt).map_err(|e| e.to_string())?;
-            println!(
-                "FAIL (batch-level module failure) {}\n{}",
-                txt_path.display(),
-                txt
-            );
+            println!("FAIL (batch-level module failure) {}\n{}", txt_path.display(), txt);
         }
         for (b, cases) in batches.iter().enumerate() {
             for (k, c) in cases.iter().enumerate() {
@@ -534,10 +457,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                     // passes AND the case contains an `excl-store` where ONLY that store-exclusive's status
                     // register (and optionally its memory) differed with native == 1, tiru == 0.
                     let again = run_batches(&dir.join(format!("again{b}")), &batches[b..b + 1])?;
-                    if !fails(&again.cases[0][k])
-                        && again.batch_failures.is_empty()
-                        && is_excl_status_only_diff(c, p)
-                    {
+                    if !fails(&again.cases[0][k]) && again.batch_failures.is_empty() && is_excl_status_only_diff(c, p) {
                         nfail -= 1;
                         nflaky += 1;
                         let _ = std::fs::remove_file(&f);
@@ -551,11 +471,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                         continue;
                     }
                     if !fails(&again.cases[0][k]) && again.batch_failures.is_empty() {
-                        println!(
-                            "FAIL (non-deterministic, NOT spurious store-exclusive) {}\n{}",
-                            f.display(),
-                            unmin
-                        );
+                        println!("FAIL (non-deterministic, NOT spurious store-exclusive) {}\n{}", f.display(), unmin);
                     } else {
                         println!(
                             "FAIL case {:#x} (batch {b}, case {k}) fails only next to the other cases of its ELF ({}):\n{}",
@@ -566,11 +482,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                     }
                     continue;
                 }
-                let m = if o.minimize {
-                    Some(minimize(c, &dir.join(format!("b{b}c{k}")))?)
-                } else {
-                    None
-                };
+                let m = if o.minimize { Some(minimize(c, &dir.join(format!("b{b}c{k}")))?) } else { None };
                 let txt = if m.is_some() {
                     let t = report(c, m.as_ref(), p);
                     std::fs::write(&f, &t).map_err(|e| e.to_string())?;
@@ -594,9 +506,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
         return Err("no cases were compared".into());
     }
     if total_expected > 0 && ncases * 10 < total_expected * 9 {
-        return Err(format!(
-            "compared ratio too low: {ncases}/{total_expected} cases compared (< 90%)"
-        ));
+        return Err(format!("compared ratio too low: {ncases}/{total_expected} cases compared (< 90%)"));
     }
     Ok(nfail)
 }

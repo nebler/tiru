@@ -9,12 +9,7 @@ pub fn zig() -> Option<String> {
     if let Ok(z) = std::env::var("ZIG") {
         return Some(z);
     }
-    if Command::new("zig")
-        .arg("version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
+    if Command::new("zig").arg("version").output().map(|o| o.status.success()).unwrap_or(false) {
         return Some("zig".into());
     }
     let home = std::env::var("HOME").unwrap_or_default();
@@ -45,8 +40,7 @@ pub fn selfcheck(n: usize, seed: u64) -> i32 {
             items.push(ins.render(off));
         }
     }
-    let dir =
-        std::env::temp_dir().join(format!("tiru-fuzz-selfcheck-{}-{seed}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tiru-fuzz-selfcheck-{}-{seed}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut s = String::from(".arch armv8.2-a+lse\n.text\n");
     for (_, t) in &items {
@@ -83,20 +77,11 @@ pub fn selfcheck(n: usize, seed: u64) -> i32 {
         if words.get(k) != Some(w) {
             bad += 1;
             if bad <= 60 {
-                println!(
-                    "{:08x} generated, {:08x} assembled: {}",
-                    w,
-                    words.get(k).copied().unwrap_or(0),
-                    t
-                )
+                println!("{:08x} generated, {:08x} assembled: {}", w, words.get(k).copied().unwrap_or(0), t)
             }
         }
     }
-    println!(
-        "{} instructions, {} encodings differ from the assembler",
-        items.len(),
-        bad
-    );
+    println!("{} instructions, {} encodings differ from the assembler", items.len(), bad);
     i32::from(bad > 0)
 }
 
@@ -110,9 +95,7 @@ pub fn gen(dir: &Path) {
         // Keep extended_simd=false for the 4 fixed-seed suite ELFs so their hashes match the
         // committed tests/fuzz/expected.json; flip to true only when re-recording with
         // `node tests/record-native.ts fuzz`.
-        let legacy = GenOpts {
-            extended_simd: false,
-        };
+        let legacy = GenOpts { extended_simd: false };
         let cases: Vec<Case> = (0..64)
             .map(|_| {
                 let len = 1 + r.below(32) as usize;
@@ -128,19 +111,13 @@ pub fn gen(dir: &Path) {
         list.push(format!(
             "{{\"elf\":\"{}\",\"cases\":64,\"seeds\":[{}]}}",
             p.file_name().unwrap().to_string_lossy(),
-            cases
-                .iter()
-                .map(|c| format!("\"{:#x}\"", c.seed))
-                .collect::<Vec<_>>()
-                .join(",")
+            cases.iter().map(|c| format!("\"{:#x}\"", c.seed)).collect::<Vec<_>>().join(",")
         ));
     }
     // regression sequences (regress.rs)
     let cases: Vec<Case> = crate::regress::INSN
         .iter()
-        .map(|(_, seed, ws)| {
-            Case::gen(*seed, 0, &[]).with_seq(ws.iter().map(|&w| raw(w)).collect())
-        })
+        .map(|(_, seed, ws)| Case::gen(*seed, 0, &[]).with_seq(ws.iter().map(|&w| raw(w)).collect()))
         .collect();
     let p = dir.join("regress.elf");
     std::fs::write(&p, build(&cases)).unwrap();
@@ -151,16 +128,8 @@ pub fn gen(dir: &Path) {
     list.push(format!(
         "{{\"elf\":\"regress.elf\",\"cases\":{},\"seeds\":[{}],\"names\":[{}]}}",
         cases.len(),
-        cases
-            .iter()
-            .map(|c| format!("\"{:#x}\"", c.seed))
-            .collect::<Vec<_>>()
-            .join(","),
-        crate::regress::INSN
-            .iter()
-            .map(|r| format!("{:?}", r.0))
-            .collect::<Vec<_>>()
-            .join(",")
+        cases.iter().map(|c| format!("\"{:#x}\"", c.seed)).collect::<Vec<_>>().join(","),
+        crate::regress::INSN.iter().map(|r| format!("{:?}", r.0)).collect::<Vec<_>>().join(",")
     ));
     // full-size generated programs that found translator bugs without a reduced regression yet, at -O1 only
     for &s in crate::regress::CFG_SEEDS {
@@ -175,26 +144,12 @@ pub fn gen(dir: &Path) {
     for (k, src) in crate::cgen::suite_programs().iter().enumerate() {
         let p = dir.join(format!("cfg{k}.c"));
         std::fs::write(&p, &src.1).unwrap();
-        list.push(format!(
-            "{{\"c\":\"{}\",\"seed\":\"{:#x}\"}}",
-            p.file_name().unwrap().to_string_lossy(),
-            src.0
-        ));
+        list.push(format!("{{\"c\":\"{}\",\"seed\":\"{:#x}\"}}", p.file_name().unwrap().to_string_lossy(), src.0));
     }
-    std::fs::write(
-        dir.join("programs.json"),
-        format!("[\n{}\n]\n", list.join(",\n")),
-    )
-    .unwrap();
+    std::fs::write(dir.join("programs.json"), format!("[\n{}\n]\n", list.join(",\n"))).unwrap();
 }
 
 /// an instruction given as a raw word (pc-relative offsets already encoded)
 pub fn raw(w: u32) -> crate::gen::Insn {
-    crate::gen::Insn {
-        word: w,
-        text: format!(".inst {w:#010x}"),
-        fix: crate::gen::Fix::None,
-        mem: None,
-        class: "raw",
-    }
+    crate::gen::Insn { word: w, text: format!(".inst {w:#010x}"), fix: crate::gen::Fix::None, mem: None, class: "raw" }
 }

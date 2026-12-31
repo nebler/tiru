@@ -81,11 +81,7 @@ impl G<'_> {
     }
     fn e(&mut self, d: u32) -> String {
         if d == 0 || self.r.chance(1, 4) {
-            return if self.r.chance(1, 4) {
-                self.k()
-            } else {
-                self.var()
-            };
+            return if self.r.chance(1, 4) { self.k() } else { self.var() };
         }
         let (x, y) = (self.e(d - 1), self.e(d - 1));
         match self.r.u32(26) {
@@ -128,7 +124,9 @@ impl G<'_> {
             3 => format!("d2u(__builtin_fma((double)(int32_t){x}, 0.1, (double)(int32_t){y}))"),
             4 => format!("f2u((float)(int32_t){x} * 0.25f + (float)(uint16_t){y})"),
             5 => format!("(uint64_t)f2i(floor((double)(int64_t){x} * 0.001) + ceil((double)(uint32_t){y} / 7.0))"),
-            6 => format!("(uint64_t)f2i(fmin((double)(int64_t){x}, (double)(int64_t){y}) - fmax(0.5, (double)(int16_t){x}))"),
+            6 => format!(
+                "(uint64_t)f2i(fmin((double)(int64_t){x}, (double)(int64_t){y}) - fmax(0.5, (double)(int16_t){x}))"
+            ),
             _ => format!("(uint64_t)((double)(int64_t){x} < (double)(int64_t){y} * 0.5)"),
         }
     }
@@ -252,9 +250,7 @@ impl G<'_> {
             11 => {
                 let a = self.e(2);
                 let b = self.e(2);
-                self.line(&format!(
-                    "{{ struct S s = mk({a}, {b}); h = mix(h, take(s)); }}"
-                ))
+                self.line(&format!("{{ struct S s = mk({a}, {b}); h = mix(h, take(s)); }}"))
             }
             12 => {
                 let e = self.e(2);
@@ -329,10 +325,7 @@ impl G<'_> {
         let k = self.r.range(2, 20);
         let e = self.e(2);
         let labs: Vec<String> = (0..m).map(|j| format!("&&C{i}_{j}")).collect();
-        self.line(&format!(
-            "{{ static void *const T{i}[] = {{ {} }};",
-            labs.join(", ")
-        ));
+        self.line(&format!("{{ static void *const T{i}[] = {{ {} }};", labs.join(", ")));
         self.line(&format!("unsigned u{i} = {k}; uint64_t s{i} = {e};"));
         self.line(&format!("goto *T{i}[s{i} % {m}];"));
         for j in 0..m {
@@ -352,9 +345,7 @@ impl G<'_> {
         self.cur = f;
         self.ind = 0;
         self.nest = 0;
-        self.line(&format!(
-            "{attr}uint64_t f{f}(uint64_t a, uint64_t b, unsigned d) {{"
-        ));
+        self.line(&format!("{attr}uint64_t f{f}(uint64_t a, uint64_t b, unsigned d) {{"));
         self.ind = 1;
         self.line("uint64_t v0 = a, v1 = b, v2 = a ^ 0x9e3779b97f4a7c15ull, v3 = d, h = 0; uint64_t loc[8] = { a, b, 1, 2, 3, 4, 5, 6 };");
         self.line(&format!("if (fuel == 0) return a ^ b ^ {f}; fuel--;"));
@@ -368,20 +359,14 @@ impl G<'_> {
             let y = self.e(2);
             self.line("if (jdepth < 8) {");
             self.line("  int k = jdepth++;");
-            self.line(&format!(
-                "  if (setjmp(jbs[k]) == 0) {{ g[0] ^= f{j}({x}, {y}, d); jdepth = k; }}"
-            ));
+            self.line(&format!("  if (setjmp(jbs[k]) == 0) {{ g[0] ^= f{j}({x}, {y}, d); jdepth = k; }}"));
             self.line("  else { jdepth = k; g[1] += (uint64_t)jval * 0x1234567ull; h ^= (uint64_t)jval; }");
             self.line("}");
         }
         if self.skip.contains(&id) {
             self.out.truncate(mark)
         }
-        let n = if self.small {
-            self.r.range(2, 5)
-        } else {
-            self.r.range(3, 9)
-        } as usize;
+        let n = if self.small { self.r.range(2, 5) } else { self.r.range(3, 9) } as usize;
         self.stmts(n);
         match self.r.u32(3) {
             0 => {
@@ -393,10 +378,7 @@ impl G<'_> {
             } // tail call
             1 => {
                 let x = self.e(2);
-                self.line(&format!(
-                    "if (d) return fp[h % {}]({x}, v1, d - 1);",
-                    self.nf
-                ));
+                self.line(&format!("if (d) return fp[h % {}]({x}, v1, d - 1);", self.nf));
                 self.line("return h + v0 + v1 + v2 + v3 + loc[5];")
             } // indirect tail call
             _ => self.line("return h ^ (v0 + v1) ^ (v2 * v3) ^ loc[1] ^ loc[7];"),
@@ -444,34 +426,16 @@ pub fn program_with(seed: u64, skip: &BTreeSet<usize>) -> (String, usize) {
 fn program_gen(seed: u64, skip: &BTreeSet<usize>, small: bool) -> (String, usize) {
     let mut r = Rng::new(seed);
     let nf = r.range(2, if small { 4 } else { 7 }) as usize;
-    let attrs: Vec<&str> = (0..nf)
-        .map(|_| r.pick(&["__attribute__((noinline)) ", "", "static "]))
-        .collect();
-    let mut g = G {
-        r: &mut r,
-        nf,
-        cur: 0,
-        lab: 0,
-        out: String::new(),
-        ind: 0,
-        has_jmp: false,
-        nest: 0,
-        nid: 0,
-        skip,
-        small,
-    };
+    let attrs: Vec<&str> = (0..nf).map(|_| r.pick(&["__attribute__((noinline)) ", "", "static "])).collect();
+    let mut g =
+        G { r: &mut r, nf, cur: 0, lab: 0, out: String::new(), ind: 0, has_jmp: false, nest: 0, nid: 0, skip, small };
     g.out.push_str(PRELUDE);
     for (f, at) in attrs.iter().enumerate() {
-        g.out.push_str(&format!(
-            "{at}uint64_t f{f}(uint64_t, uint64_t, unsigned);\n"
-        ))
+        g.out.push_str(&format!("{at}uint64_t f{f}(uint64_t, uint64_t, unsigned);\n"))
     }
     g.out.push_str(&format!(
         "static uint64_t (*const fp[{nf}])(uint64_t, uint64_t, unsigned) = {{ {} }};\n",
-        (0..nf)
-            .map(|f| format!("f{f}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+        (0..nf).map(|f| format!("f{f}")).collect::<Vec<_>>().join(", ")
     ));
     for (f, at) in attrs.iter().enumerate() {
         g.func(f, at)
@@ -496,7 +460,5 @@ fn program_gen(seed: u64, skip: &BTreeSet<usize>, small: bool) -> (String, usize
 
 /// the fixed-seed programs of the differential suite
 pub fn suite_programs() -> Vec<(u64, String)> {
-    (1..=6u64)
-        .map(|s| (s, program_gen(s, &BTreeSet::new(), true).0))
-        .collect()
+    (1..=6u64).map(|s| (s, program_gen(s, &BTreeSet::new(), true).0)).collect()
 }

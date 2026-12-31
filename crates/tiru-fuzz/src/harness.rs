@@ -91,16 +91,7 @@ fn ival(r: &mut Rng) -> u64 {
         4 => (1u64 << r.below(64)).wrapping_sub(1),
         5 => r.next() & 0xFFFF_FFFF,
         6 => (r.next() as u32 as i32) as i64 as u64,
-        7 => r.pick(&[
-            0x80,
-            0xFF,
-            0x7F,
-            0x8000,
-            0xFFFF,
-            0x7FFF,
-            0xFFFF_FF80,
-            0xFFFF_FFFF_FFFF_FF80,
-        ]),
+        7 => r.pick(&[0x80, 0xFF, 0x7F, 0x8000, 0xFFFF, 0x7FFF, 0xFFFF_FF80, 0xFFFF_FFFF_FFFF_FF80]),
         _ => r.next(),
     }
 }
@@ -250,11 +241,7 @@ impl Case {
         let ptrs: Vec<u8> = regs[..np].to_vec();
         let mut off0 = [0i64; 32];
         for &p in &ptrs {
-            off0[p as usize] = if r.chance(2, 3) {
-                r.range(4, 28) * 16
-            } else {
-                r.range(32, 480)
-            }
+            off0[p as usize] = if r.chance(2, 3) { r.range(4, 28) * 16 } else { r.range(32, 480) }
         }
         let idx: Vec<(u8, u64)> = regs[np..np + 2]
             .iter()
@@ -285,8 +272,7 @@ impl Case {
                 opts,
             };
             while seq.len() < len {
-                let want_pair = (c.only.is_empty() || c.only.iter().any(|o| o == "atomic"))
-                    && c.r.chance(1, 40);
+                let want_pair = (c.only.is_empty() || c.only.iter().any(|o| o == "atomic")) && c.r.chance(1, 40);
                 if want_pair {
                     if let Some(p) = c.excl_pair() {
                         seq.extend(p);
@@ -296,24 +282,10 @@ impl Case {
                 seq.push(c.insn());
             }
         }
-        Case {
-            seed,
-            x,
-            v,
-            nzcv,
-            ptrs,
-            idx,
-            off0,
-            mem,
-            lit,
-            seq,
-        }
+        Case { seed, x, v, nzcv, ptrs, idx, off0, mem, lit, seq }
     }
     pub fn with_seq(&self, seq: Vec<Insn>) -> Case {
-        Case {
-            seq,
-            ..self.clone()
-        }
+        Case { seq, ..self.clone() }
     }
     pub fn valid(&self) -> bool {
         mem_ok(&self.seq, &self.off0)
@@ -510,12 +482,7 @@ pub fn listing(c: &Case) -> Vec<String> {
             Fix::Br { skip, .. } => {
                 let t = target(&c.seq, i, skip);
                 let (w, s) = ins.render((t - i) as i64 * 4);
-                format!(
-                    "{:08x}  {}{}",
-                    w,
-                    s,
-                    if t == n { "   (to the end)" } else { "" }
-                )
+                format!("{:08x}  {}{}", w, s, if t == n { "   (to the end)" } else { "" })
             }
             Fix::Lit { slot } => format!("{:08x}  {}<literal slot {}>", ins.word, ins.text, slot),
         })
@@ -526,12 +493,7 @@ pub fn listing(c: &Case) -> Vec<String> {
 pub fn diff(c: &Case, k: usize, native: &[u8], tiru: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     if native.len() < REC || tiru.len() < REC {
-        out.push(format!(
-            "output length: native {} bytes, tiru {} bytes (want {})",
-            native.len(),
-            tiru.len(),
-            REC
-        ));
+        out.push(format!("output length: native {} bytes, tiru {} bytes (want {})", native.len(), tiru.len(), REC));
         if native.len() < REC || tiru.len() < REC {
             return out;
         }
@@ -541,10 +503,7 @@ pub fn diff(c: &Case, k: usize, native: &[u8], tiru: &[u8]) -> Vec<String> {
     for (i, iv) in init.iter().enumerate() {
         let (a, b) = (u(native, 8 * i), u(tiru, 8 * i));
         if a != b {
-            out.push(format!(
-                "x{}: native {:#018x} tiru {:#018x} (initial {:#x})",
-                i, a, b, iv
-            ))
+            out.push(format!("x{}: native {:#018x} tiru {:#018x} (initial {:#x})", i, a, b, iv))
         }
     }
     let (a, b) = (u(native, 248), u(tiru, 248));
@@ -558,12 +517,7 @@ pub fn diff(c: &Case, k: usize, native: &[u8], tiru: &[u8]) -> Vec<String> {
                 if v >> 28 & 1 == 1 { 'V' } else { 'v' }
             )
         };
-        out.push(format!(
-            "nzcv: native {} tiru {} (initial {})",
-            f(a),
-            f(b),
-            f((c.nzcv as u64) << 28)
-        ))
+        out.push(format!("nzcv: native {} tiru {} (initial {})", f(a), f(b), f((c.nzcv as u64) << 28)))
     }
     for i in 0..32 {
         let o = 256 + 16 * i;

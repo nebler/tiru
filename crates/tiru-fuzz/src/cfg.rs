@@ -19,14 +19,7 @@ pub struct Opts {
 
 pub fn compile(z: &str, c: &Path, elf: &Path, opt: &str) -> Result<(), String> {
     let o = Command::new(z)
-        .args([
-            "cc",
-            "-target",
-            "aarch64-linux-musl",
-            &format!("-{opt}"),
-            "-w",
-            "-o",
-        ])
+        .args(["cc", "-target", "aarch64-linux-musl", &format!("-{opt}"), "-w", "-o"])
         .arg(elf)
         .arg(c)
         .output()
@@ -34,20 +27,12 @@ pub fn compile(z: &str, c: &Path, elf: &Path, opt: &str) -> Result<(), String> {
     if o.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&o.stderr)
-            .lines()
-            .take(12)
-            .collect::<Vec<_>>()
-            .join("\n"))
+        Err(String::from_utf8_lossy(&o.stderr).lines().take(12).collect::<Vec<_>>().join("\n"))
     }
 }
 
 /// compile jobs (c, elf, opt) with at most `par` compilers at a time
-fn compile_all(
-    z: &str,
-    jobs: &[(PathBuf, PathBuf, String)],
-    par: usize,
-) -> Vec<Result<(), String>> {
+fn compile_all(z: &str, jobs: &[(PathBuf, PathBuf, String)], par: usize) -> Vec<Result<(), String>> {
     let mut res: Vec<Option<Result<(), String>>> = vec![None; jobs.len()];
     for chunk in (0..jobs.len()).collect::<Vec<_>>().chunks(par) {
         let hs: Vec<_> = chunk
@@ -72,11 +57,7 @@ fn first_diff(a: &[u8], b: &[u8]) -> String {
             return format!("line {}: native {:?}, tiru {:?}", k + 1, x, y);
         }
     }
-    format!(
-        "native {} lines, tiru {} lines",
-        a.lines().count(),
-        b.lines().count()
-    )
+    format!("native {} lines, tiru {} lines", a.lines().count(), b.lines().count())
 }
 
 pub fn fuzz(o: &Opts) -> Result<usize, String> {
@@ -85,15 +66,9 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
     let t0 = Instant::now();
     let fdir = o.out.join("failures");
     std::fs::create_dir_all(&fdir).map_err(|e| e.to_string())?;
-    let (mut nrun, mut nfail, mut ncompile_err, mut ngen, mut total_jobs) =
-        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut nrun, mut nfail, mut ncompile_err, mut ngen, mut total_jobs) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut round = 0;
-    println!(
-        "control-flow fuzzer: seed {:#x}, budget {} s, levels {}",
-        o.seed,
-        o.time.as_secs(),
-        o.opts.join(",")
-    );
+    println!("control-flow fuzzer: seed {:#x}, budget {} s, levels {}", o.seed, o.time.as_secs(), o.opts.join(","));
     while round < o.rounds && t0.elapsed() < o.time {
         let seeds: Vec<u64> = match o.repro {
             Some(s) => vec![s],
@@ -106,11 +81,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
             let c = dir.join(format!("p{s:016x}.c"));
             std::fs::write(&c, crate::cgen::program(s)).map_err(|e| e.to_string())?;
             for opt in &o.opts {
-                jobs.push((
-                    c.clone(),
-                    dir.join(format!("p{s:016x}-{opt}.elf")),
-                    opt.clone(),
-                ))
+                jobs.push((c.clone(), dir.join(format!("p{s:016x}-{opt}.elf")), opt.clone()))
             }
         }
         total_jobs += jobs.len();
@@ -121,11 +92,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
         for (j, res) in jobs.iter().zip(&cres) {
             match res {
                 Err(e) => {
-                    println!(
-                        "GENERATOR: {} does not compile at -{}:\n{e}",
-                        j.0.display(),
-                        j.2
-                    );
+                    println!("GENERATOR: {} does not compile at -{}:\n{e}", j.0.display(), j.2);
                     ncompile_err += 1;
                     round_fail = true
                 }
@@ -166,11 +133,7 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                 first_diff(&n.out, &t.out),
                 t.err.lines().take(6).collect::<Vec<_>>().join("\n")
             );
-            let c = e
-                .to_string_lossy()
-                .rsplit_once('-')
-                .map(|x| x.0.to_string() + ".c")
-                .unwrap();
+            let c = e.to_string_lossy().rsplit_once('-').map(|x| x.0.to_string() + ".c").unwrap();
             let _ = std::fs::copy(&c, fdir.join(Path::new(&c).file_name().unwrap()));
             std::fs::write(
                 fdir.join(format!("{name}.txt")),
@@ -194,17 +157,16 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
         println!("round {round}: {nrun} programs compared, {nfail} failing, {ncompile_err} compile errors, {ngen} generator aborts, {:.0} s", t0.elapsed().as_secs_f64());
         if let (Some(s), Some(opt)) = (o.repro, first_opt.as_deref()) {
             let src = reduce(s, opt, &o.out.join("reduce"))?;
-            println!(
-                "reduced program at -{opt} ({}):\n{src}",
-                o.out.join("reduce/reduced.c").display()
-            );
+            println!("reduced program at -{opt} ({}):\n{src}", o.out.join("reduce/reduced.c").display());
         }
         if o.repro.is_some() {
             break;
         }
     }
     if nrun == 0 {
-        return Err(format!("no programs were compared ({ncompile_err} compile errors, {ngen} generator aborts, {nfail} failing)"));
+        return Err(format!(
+            "no programs were compared ({ncompile_err} compile errors, {ngen} generator aborts, {nfail} failing)"
+        ));
     }
     if total_jobs > 0 && nrun * 10 < total_jobs * 9 {
         return Err(format!(
@@ -249,24 +211,17 @@ pub fn reduce(seed: u64, opt: &str, dir: &Path) -> Result<String, String> {
             jobs.push((c, rd.join(format!("c{k}.elf")), opt.to_string()))
         }
         let cres = compile_all(&z, &jobs, 4);
-        let ok: Vec<usize> = (0..jobs.len())
-            .filter(|&k| cres[k].is_ok() && translate(&jobs[k].1).is_ok())
-            .collect();
+        let ok: Vec<usize> = (0..jobs.len()).filter(|&k| cres[k].is_ok() && translate(&jobs[k].1).is_ok()).collect();
         let elfs: Vec<PathBuf> = ok.iter().map(|&k| jobs[k].1.clone()).collect();
         let nat = run_native(&rd, &elfs, 30)?;
         let tr = run_tiru(&elfs, Duration::from_secs(30));
-        let hit = (0..elfs.len()).find(|&j| {
-            (0..124).contains(&nat[j].code)
-                && (nat[j].code != tr[j].code || nat[j].out != tr[j].out)
-        });
+        let hit = (0..elfs.len())
+            .find(|&j| (0..124).contains(&nat[j].code) && (nat[j].code != tr[j].code || nat[j].out != tr[j].out));
         let _ = std::fs::remove_dir_all(&rd);
         match hit {
             Some(j) => {
                 skip = cands[ok[j]].clone();
-                println!(
-                    "reduce round {round}: {} of {n} statements left",
-                    n - skip.len()
-                )
+                println!("reduce round {round}: {} of {n} statements left", n - skip.len())
             }
             None => break,
         }

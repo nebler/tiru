@@ -41,15 +41,7 @@ pub fn write_exec(text: &[u32], data: &[u8], bss: u64, entry: u64) -> Vec<u8> {
         w64(f, o + 48, 0x1000);
     };
     ph(&mut f, 0, 5, text_off, TEXT_VA, text_len, text_len);
-    ph(
-        &mut f,
-        1,
-        6,
-        data_off,
-        DATA_VA,
-        data.len() as u64,
-        data.len() as u64 + bss,
-    );
+    ph(&mut f, 1, 6, data_off, DATA_VA, data.len() as u64, data.len() as u64 + bss);
     for (k, w) in text.iter().enumerate() {
         let o = text_off as usize + 4 * k;
         f[o..o + 4].copy_from_slice(&w.to_le_bytes())
@@ -84,12 +76,7 @@ pub fn object_text(d: &[u8]) -> Option<Vec<u32>> {
         if nm == ".text" {
             let off = r64(o + 24);
             let size = r64(o + 32);
-            return Some(
-                d[off..off + size]
-                    .chunks(4)
-                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                    .collect(),
-            );
+            return Some(d[off..off + size].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
         }
     }
     None

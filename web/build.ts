@@ -106,7 +106,7 @@ function buildPages(buildHash: string) {
       fs.writeFileSync(path.join(site, f), html);
     } else if (/\.(css|svg)$/.test(f)) fs.copyFileSync(p, path.join(site, f));
   }
-  for (const f of ["core.ts", "memfs.ts"]) strip(path.join(root, "host", f), path.join(site, "host", f.replace(/\.ts$/, ".js")));
+  for (const f of ["abi.ts", "arena.ts", "core.ts", "memfs.ts"]) strip(path.join(root, "host", f), path.join(site, "host", f.replace(/\.ts$/, ".js")));
   fs.writeFileSync(path.join(site, "version.js"), `export const BUILD_HASH = "${buildHash}";\n`);
   fs.writeFileSync(
     path.join(site, "_headers"),
@@ -256,7 +256,7 @@ function copyUnkernel() {
 fs.mkdirSync(site, { recursive: true });
 if (!pagesOnly) {
   if (!fs.existsSync(tiru)) { console.error("target/release/tiru missing: cargo build --release"); process.exit(1); }
-  run("cargo", ["rustc", "-j", "4", "-p", "tiru", "--release", "--target", "wasm32-unknown-unknown", "--",
+  run("cargo", ["rustc", "-j", "4", "-p", "tiru", "--bin", "tiru", "--release", "--target", "wasm32-unknown-unknown", "--",
     "-C", "link-arg=-zstack-size=8388608", "-C", "link-arg=--max-memory=536870912", "-C", "strip=debuginfo"]);
   fs.copyFileSync(path.join(process.env.CARGO_TARGET_DIR ?? path.join(root, "target"), "wasm32-unknown-unknown/release/tiru.wasm"), path.join(site, "tiru.wasm"));
   for (const p of Object.keys(PROGRAMS)) buildProgram(p);

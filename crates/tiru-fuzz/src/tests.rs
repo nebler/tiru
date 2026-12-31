@@ -1,12 +1,8 @@
 // Unit tests of the generators. The differential runs themselves need Docker and Node: `tiru-fuzz insn|cfg`, and
 // the fixed-seed group `fuzz` of tests/suite.ts.
 use crate::gen::{decode_bitmask, mem_ok, Fix, REGION};
-use crate::harness::{
-    build, build_marked, parse_marked, Case, RunState, END_MAGIC, REC, START_MAGIC,
-};
-use crate::insn::{
-    fails, is_excl_status_only_diff, pick_confirmed_candidate, resolve_batches_with, CaseResult,
-};
+use crate::harness::{build, build_marked, parse_marked, Case, RunState, END_MAGIC, REC, START_MAGIC};
+use crate::insn::{fails, is_excl_status_only_diff, pick_confirmed_candidate, resolve_batches_with, CaseResult};
 use std::collections::BTreeSet;
 
 #[test]
@@ -53,14 +49,8 @@ fn only_restricts_classes() {
 
 #[test]
 fn bitmask_immediates() {
-    assert_eq!(
-        decode_bitmask(0, 0b111100, 0, 64),
-        Some(0x5555_5555_5555_5555)
-    );
-    assert_eq!(
-        decode_bitmask(1, 0b000111, 4, 64),
-        Some(0xF000_0000_0000_000F)
-    );
+    assert_eq!(decode_bitmask(0, 0b111100, 0, 64), Some(0x5555_5555_5555_5555));
+    assert_eq!(decode_bitmask(1, 0b000111, 4, 64), Some(0xF000_0000_0000_000F));
     assert_eq!(decode_bitmask(0, 0b111111, 0, 32), None); // all-ones element: reserved
     assert_eq!(decode_bitmask(1, 0, 0, 32), None); // 64-bit element in a 32-bit operation
 }
@@ -120,16 +110,8 @@ fn marked_elf_layout_and_parser() {
     assert_eq!(parsed[2], RunState::NotRun);
 
     // Trapped fails; NotRun does not fail (prevents cascade into cases k+1..)
-    let trap_res = CaseResult {
-        native: RunState::Done(vec![0; REC]),
-        tiru: RunState::Trapped,
-        slot: 1,
-    };
-    let not_run_res = CaseResult {
-        native: RunState::Done(vec![0; REC]),
-        tiru: RunState::NotRun,
-        slot: 2,
-    };
+    let trap_res = CaseResult { native: RunState::Done(vec![0; REC]), tiru: RunState::Trapped, slot: 1 };
+    let not_run_res = CaseResult { native: RunState::Done(vec![0; REC]), tiru: RunState::NotRun, slot: 2 };
     assert!(fails(&trap_res));
     assert!(!fails(&not_run_res));
 }
@@ -141,92 +123,56 @@ fn flaky_classification_requires_excl_store_status_only() {
         .map(|s| Case::gen(s, 20, &["atomic".into()]))
         .find(|c| c.seq.iter().any(|i| i.class == "excl-store"))
         .expect("should generate an excl-store case");
-    let status_reg = c
-        .seq
-        .iter()
-        .find(|i| i.class == "excl-store")
-        .map(|i| ((i.word >> 16) & 31) as usize)
-        .unwrap();
+    let status_reg = c.seq.iter().find(|i| i.class == "excl-store").map(|i| ((i.word >> 16) & 31) as usize).unwrap();
     let other_reg = (0..31)
-        .find(|&r| {
-            !c.seq
-                .iter()
-                .filter(|i| i.class == "excl-store")
-                .any(|i| ((i.word >> 16) & 31) as usize == r)
-        })
+        .find(|&r| !c.seq.iter().filter(|i| i.class == "excl-store").any(|i| ((i.word >> 16) & 31) as usize == r))
         .unwrap();
 
     let base = vec![0u8; REC];
     // 1) Only status_reg differs (native == 1, tiru == 0) -> flaky
     let mut nat_status = base.clone();
     nat_status[8 * status_reg] = 1;
-    let r_status = CaseResult {
-        native: RunState::Done(nat_status),
-        tiru: RunState::Done(base.clone()),
-        slot: 0,
-    };
+    let r_status = CaseResult { native: RunState::Done(nat_status), tiru: RunState::Done(base.clone()), slot: 0 };
     assert!(is_excl_status_only_diff(&c, &r_status));
 
     // 2) Status_reg (1 vs 0) + memory differs (spurious stxr leaves memory unwritten) -> flaky
     let mut nat_mem = base.clone();
     nat_mem[8 * status_reg] = 1;
     nat_mem[768] ^= 0xFF;
-    let r_mem = CaseResult {
-        native: RunState::Done(nat_mem),
-        tiru: RunState::Done(base.clone()),
-        slot: 0,
-    };
+    let r_mem = CaseResult { native: RunState::Done(nat_mem), tiru: RunState::Done(base.clone()), slot: 0 };
     assert!(is_excl_status_only_diff(&c, &r_mem));
 
     // 3) Status_reg differs with non-1 value (not a failed stxr status) -> NOT flaky
     let mut nat_bad_val = base.clone();
     nat_bad_val[8 * status_reg] = 2;
-    let r_bad_val = CaseResult {
-        native: RunState::Done(nat_bad_val),
-        tiru: RunState::Done(base.clone()),
-        slot: 0,
-    };
+    let r_bad_val = CaseResult { native: RunState::Done(nat_bad_val), tiru: RunState::Done(base.clone()), slot: 0 };
     assert!(!is_excl_status_only_diff(&c, &r_bad_val));
 
     // 4) Another GPR also differs -> NOT flaky
     let mut nat_other = base.clone();
     nat_other[8 * status_reg] = 1;
     nat_other[8 * other_reg] = 2;
-    let r_other = CaseResult {
-        native: RunState::Done(nat_other),
-        tiru: RunState::Done(base.clone()),
-        slot: 0,
-    };
+    let r_other = CaseResult { native: RunState::Done(nat_other), tiru: RunState::Done(base.clone()), slot: 0 };
     assert!(!is_excl_status_only_diff(&c, &r_other));
 
     // 5) NZCV or vector register differs -> NOT flaky
     let mut nat_nzcv = base.clone();
     nat_nzcv[8 * status_reg] = 1;
     nat_nzcv[248] = 0x80;
-    let r_nzcv = CaseResult {
-        native: RunState::Done(nat_nzcv),
-        tiru: RunState::Done(base.clone()),
-        slot: 0,
-    };
+    let r_nzcv = CaseResult { native: RunState::Done(nat_nzcv), tiru: RunState::Done(base.clone()), slot: 0 };
     assert!(!is_excl_status_only_diff(&c, &r_nzcv));
 
     // 6) Non-excl-store case -> NEVER flaky even if one register differs with 1 vs 0
     let non_excl = Case::gen(1, 20, &["int".into()]);
     let mut nat_int = base.clone();
     nat_int[0] = 1;
-    let r_int = CaseResult {
-        native: RunState::Done(nat_int),
-        tiru: RunState::Done(base),
-        slot: 0,
-    };
+    let r_int = CaseResult { native: RunState::Done(nat_int), tiru: RunState::Done(base), slot: 0 };
     assert!(!is_excl_status_only_diff(&non_excl, &r_int));
 }
 
 #[test]
 fn module_level_failure_bisects_and_minimize_confirms_winner() {
-    let batch: Vec<Case> = (0..8u64)
-        .map(|s| Case::gen(s, 4, &["int".into()]))
-        .collect();
+    let batch: Vec<Case> = (0..8u64).map(|s| Case::gen(s, 4, &["int".into()])).collect();
     let poison_seed = batch[5].seed;
     let ok_rec = vec![0x42u8; REC];
 
@@ -242,11 +188,7 @@ fn module_level_failure_bisects_and_minimize_confirms_winner() {
                     .enumerate()
                     .map(|(slot, _)| CaseResult {
                         native: RunState::Done(ok_rec.clone()),
-                        tiru: if poisoned {
-                            RunState::NotRun
-                        } else {
-                            RunState::Done(ok_rec.clone())
-                        },
+                        tiru: if poisoned { RunState::NotRun } else { RunState::Done(ok_rec.clone()) },
                         slot,
                     })
                     .collect()
@@ -262,11 +204,7 @@ fn module_level_failure_bisects_and_minimize_confirms_winner() {
             assert_eq!(cr.tiru, RunState::Trapped, "case 5 should be isolated");
             assert!(fails(cr));
         } else {
-            assert_eq!(
-                cr.tiru,
-                RunState::Done(ok_rec.clone()),
-                "case {k} should not be falsely blamed"
-            );
+            assert_eq!(cr.tiru, RunState::Done(ok_rec.clone()), "case {k} should not be falsely blamed");
             assert!(!fails(cr));
         }
     }
@@ -277,25 +215,13 @@ fn module_level_failure_bisects_and_minimize_confirms_winner() {
     let c_real = Case::gen(11, 3, &["int".into()]);
     let cands = vec![c_short_false.clone(), c_real.clone()];
     let batch_res = vec![
-        CaseResult {
-            native: RunState::Done(ok_rec.clone()),
-            tiru: RunState::Trapped,
-            slot: 0,
-        },
-        CaseResult {
-            native: RunState::Done(ok_rec.clone()),
-            tiru: RunState::Trapped,
-            slot: 1,
-        },
+        CaseResult { native: RunState::Done(ok_rec.clone()), tiru: RunState::Trapped, slot: 0 },
+        CaseResult { native: RunState::Done(ok_rec.clone()), tiru: RunState::Trapped, slot: 1 },
     ];
     let picked = pick_confirmed_candidate(&cands, &batch_res, |cand| {
         Ok(CaseResult {
             native: RunState::Done(ok_rec.clone()),
-            tiru: if cand.seed == c_real.seed {
-                RunState::Trapped
-            } else {
-                RunState::Done(ok_rec.clone())
-            },
+            tiru: if cand.seed == c_real.seed { RunState::Trapped } else { RunState::Done(ok_rec.clone()) },
             slot: 0,
         })
     })
@@ -305,9 +231,7 @@ fn module_level_failure_bisects_and_minimize_confirms_winner() {
 
 #[test]
 fn batch_level_module_failure_is_not_dropped() {
-    let batch: Vec<Case> = (0..8u64)
-        .map(|s| Case::gen(s, 4, &["int".into()]))
-        .collect();
+    let batch: Vec<Case> = (0..8u64).map(|s| Case::gen(s, 4, &["int".into()])).collect();
     let ok_rec = vec![0x55u8; REC];
 
     // 1) Reproducible batch-level failure: full 8-case ELF produces no start marker (NotRun),
@@ -322,11 +246,7 @@ fn batch_level_module_failure_is_not_dropped() {
                     .enumerate()
                     .map(|(slot, _)| CaseResult {
                         native: RunState::Done(ok_rec.clone()),
-                        tiru: if bad {
-                            RunState::NotRun
-                        } else {
-                            RunState::Done(ok_rec.clone())
-                        },
+                        tiru: if bad { RunState::NotRun } else { RunState::Done(ok_rec.clone()) },
                         slot,
                     })
                     .collect()
@@ -354,11 +274,7 @@ fn batch_level_module_failure_is_not_dropped() {
                     .enumerate()
                     .map(|(slot, _)| CaseResult {
                         native: RunState::Done(ok_rec.clone()),
-                        tiru: if bad {
-                            RunState::NotRun
-                        } else {
-                            RunState::Done(ok_rec.clone())
-                        },
+                        tiru: if bad { RunState::NotRun } else { RunState::Done(ok_rec.clone()) },
                         slot,
                     })
                     .collect()
@@ -421,9 +337,6 @@ fn simd_generator_covers_vector_fp_and_multi_reg_tbl() {
         "tbl-3",
         "tbl-4",
     ] {
-        assert!(
-            seen.contains(req),
-            "generator did not cover {req}; seen: {seen:?}"
-        );
+        assert!(seen.contains(req), "generator did not cover {req}; seen: {seen:?}");
     }
 }
