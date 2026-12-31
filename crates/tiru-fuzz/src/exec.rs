@@ -206,6 +206,21 @@ pub fn run_native(
 }
 
 pub fn docker_ok() -> bool {
+    let Ok(info) = Command::new("docker")
+        .args(["info", "--format", "{{.Architecture}}"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !info.status.success()
+        || !matches!(
+            String::from_utf8_lossy(&info.stdout).trim(),
+            "aarch64" | "arm64"
+        )
+    {
+        return false;
+    }
     let Ok(out) = Command::new("docker")
         .args(["image", "inspect", "-f", "{{.Architecture}}", IMAGE])
         .stderr(Stdio::null())
@@ -213,5 +228,9 @@ pub fn docker_ok() -> bool {
     else {
         return false;
     };
-    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "arm64"
+    out.status.success()
+        && matches!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "arm64" | "aarch64"
+        )
 }

@@ -109,12 +109,32 @@ class Pane {
     const first = Math.max(0, Math.floor(this.el.scrollTop / ROW) - OVERSCAN);
     const last = Math.min(this.rows, Math.ceil((this.el.scrollTop + h) / ROW) + OVERSCAN);
     if (first === this.first && last === this.last) return;
+    const prevFirst = this.first, prevLast = this.last;
+    const overlap = prevFirst >= 0 && first < prevLast && last > prevFirst;
     this.first = first; this.last = last;
-    let html = "";
-    for (let i = first; i < last; i++) html += this.render(i);
     this.win.style.top = `${first * ROW}px`;
-    this.win.innerHTML = html;
-    for (const i of this.hl) if (i >= first && i < last) this.row(i)?.classList.add("hl");
+    if (overlap) {
+      // Reuse existing DOM nodes in the overlapping window so focused links/buttons are never destroyed.
+      for (let i = prevFirst; i < first; i++) this.win.firstElementChild?.remove();
+      for (let i = last; i < prevLast; i++) this.win.lastElementChild?.remove();
+      if (first < prevFirst) {
+        let head = "";
+        for (let i = first; i < prevFirst; i++) head += this.render(i);
+        this.win.insertAdjacentHTML("afterbegin", head);
+        for (const i of this.hl) if (i >= first && i < prevFirst) this.row(i)?.classList.add("hl");
+      }
+      if (last > prevLast) {
+        let tail = "";
+        for (let i = prevLast; i < last; i++) tail += this.render(i);
+        this.win.insertAdjacentHTML("beforeend", tail);
+        for (const i of this.hl) if (i >= prevLast && i < last) this.row(i)?.classList.add("hl");
+      }
+    } else {
+      let html = "";
+      for (let i = first; i < last; i++) html += this.render(i);
+      this.win.innerHTML = html;
+      for (const i of this.hl) if (i >= first && i < last) this.row(i)?.classList.add("hl");
+    }
   }
 
   row(i: number): HTMLElement | null {
@@ -137,6 +157,18 @@ class Pane {
     const top = Math.max(0, i * ROW - this.el.clientHeight / 3);
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
     this.el.scrollTo({ top, behavior: reduced ? "auto" : "smooth" });
+  }
+
+  /** Scroll directly to row `i`, ensure it is painted, and move keyboard focus onto it so jumps never drop focus to <body>. */
+  scrollToAndFocus(i: number) {
+    const top = Math.max(0, i * ROW - this.el.clientHeight / 3);
+    this.el.scrollTop = top;
+    this.paint();
+    const target = this.row(i);
+    if (target) {
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+    }
   }
 
   destroy() {
@@ -206,6 +238,15 @@ export class XlateView {
       if (pick) await this.show(pick[0]);
     } catch (e) {
       if (req !== this.openReq) return;
+      this.prog = "";
+      this.currentIdx = -1;
+      this.index = [];
+      this.names.clear();
+      this.shards.clear();
+      for (const p of this.panes) p.destroy();
+      this.panes = [];
+      this.q(".x-count").textContent = "";
+      this.q(".x-facts").innerHTML = "";
       this.q(".x-list").innerHTML = `<li class="x-msg err">could not load ${esc(prog)} map (${esc(e instanceof Error ? e.message : String(e))})</li>`;
       this.q(".x-title").innerHTML = `<span class="err">failed to load map</span>`;
     }
@@ -365,7 +406,16 @@ export class XlateView {
       el.onmouseleave = () => this.clearDwell();
       el.onclick = (e) => {
         const a = (e.target as HTMLElement).closest("[data-goto]") as HTMLElement | null;
-        if (a) { const pc = +a.dataset.goto!; const lr = leftRowOf.get(pc); if (lr !== undefined) { link(pc, null); pl.scrollTo(lr); } return; }
+        if (a) {
+          const pc = +a.dataset.goto!;
+          const lr = leftRowOf.get(pc);
+          if (lr !== undefined) {
+            link(pc, null);
+            const targetRow = lr > 0 && left[lr - 1].pc === null ? lr - 1 : lr;
+            pl.scrollToAndFocus(targetRow);
+          }
+          return;
+        }
         const r = (e.target as HTMLElement).closest("[data-pc]") as HTMLElement | null; if (r) link(+r.dataset.pc!, side);
       };
     }

@@ -21,11 +21,13 @@ export async function compileWasm(url: string): Promise<{ mod: WebAssembly.Modul
   const cl = Number(resp.headers.get("content-length")) || 0;
   if (typeof WebAssembly.compileStreaming === "function") {
     try {
-      const mod = await WebAssembly.compileStreaming(resp.clone());
-      void resp.body?.cancel().catch(() => {});
+      const mod = await WebAssembly.compileStreaming(resp);
       return { mod, bytes: cl };
     } catch {
-      // Fall back to ArrayBuffer (e.g. wrong MIME type or engine streaming limitation)
+      // Fall back by refetching into an ArrayBuffer so the streaming path never buffers via clone()
+      const retry = await fetchOk(url);
+      const buf = await retry.arrayBuffer();
+      return { mod: await WebAssembly.compile(buf), bytes: buf.byteLength };
     }
   }
   const buf = await resp.arrayBuffer();

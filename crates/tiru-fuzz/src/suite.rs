@@ -1,5 +1,5 @@
 // The assembler cross-check of the instruction generator, and the fixed-seed programs the differential suite runs.
-use crate::gen::Fix;
+use crate::gen::{Fix, GenOpts};
 use crate::harness::{build, Case};
 use crate::rng::Rng;
 use std::path::Path;
@@ -107,10 +107,16 @@ pub fn gen(dir: &Path) {
     let mut r = Rng::new(SUITE_SEED);
     let mut list = Vec::new();
     for b in 0..4 {
+        // Keep extended_simd=false for the 4 fixed-seed suite ELFs so their hashes match the
+        // committed tests/fuzz/expected.json; flip to true only when re-recording with
+        // `node tests/record-native.ts fuzz`.
+        let legacy = GenOpts {
+            extended_simd: false,
+        };
         let cases: Vec<Case> = (0..64)
             .map(|_| {
                 let len = 1 + r.below(32) as usize;
-                Case::gen(r.fork(), len, &[])
+                Case::gen_with(r.fork(), len, &[], legacy)
             })
             .collect();
         let p = dir.join(format!("insn{b}.elf"));

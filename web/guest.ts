@@ -35,10 +35,14 @@ export class Guest {
   readonly prog: string;
   private w: Worker | null = null;
   private loaded: Promise<LoadInfo> | null = null;
+  private rejectLoad: ((err: Error) => void) | null = null;
   private seq = 0;
   private handlers = new Map<number, PendingHandler>();
   constructor(prog: string) { this.prog = prog; }
   private failAll(err: Error) {
+    const rej = this.rejectLoad;
+    this.rejectLoad = null;
+    rej?.(err);
     const hs = [...this.handlers.values()];
     this.handlers.clear();
     for (const h of hs) h.reject(err);
@@ -49,8 +53,12 @@ export class Guest {
     this.w = w;
     let settled = false;
     this.loaded = new Promise<LoadInfo>((res, rej) => {
+      const rejectOnce = (err: Error) => {
+        if (!settled) { settled = true; this.rejectLoad = null; rej(err); }
+      };
+      this.rejectLoad = rejectOnce;
       const fail = (err: Error) => {
-        if (!settled) { settled = true; rej(err); }
+        rejectOnce(err);
         if (this.w === w) {
           w.terminate();
           this.w = null;
@@ -60,7 +68,7 @@ export class Guest {
       };
       w.onmessage = (ev) => {
         const m = ev.data;
-        if (m.t === "loaded") { settled = true; res(m); }
+        if (m.t === "loaded") { settled = true; this.rejectLoad = null; res(m); }
         else if (m.t === "error") {
           const err = new Error(m.msg);
           if (m.id !== undefined && this.handlers.has(m.id)) {

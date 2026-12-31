@@ -224,7 +224,9 @@ try {
   await page.selectOption("#x-prog", "qjs");
   await page.waitForFunction(() => (globalThis as any).xlateReady?.prog === "qjs", null, { timeout: T });
   const bigBtn = page.locator('#xl .x-list button', { hasText: 'JS_CallInternal.loop' }).first();
-  if (await bigBtn.count()) {
+  const hasBigBtn = (await bigBtn.count()) > 0;
+  ok("JS_CallInternal.loop button present", hasBigBtn);
+  if (hasBigBtn) {
     await bigBtn.click();
     await page.waitForFunction(() => (globalThis as any).xlateReady?.fn === "JS_CallInternal.loop", null, { timeout: T });
     const checkDeep = await page.evaluate(() => {
@@ -262,6 +264,20 @@ try {
   await page.hover("#xl .x-left .r[data-pc]:not([data-pc='-1']) >> nth=6");
   const hl = await page.locator("#xl .x-wasm .r.hl").count();
   ok("hover highlights the emitted Wasm", hl > 0, `${hl} Wasm rows highlighted`);
+  // Check keyboard focus retention across overlapping repaint and block jump in translation pane
+  const focusCheck = await page.evaluate(async () => {
+    const pane = document.querySelector("#xl .x-left") as HTMLElement;
+    const link = pane.querySelector<HTMLButtonElement>(".bl-link");
+    if (!link) return { found: false, keptOnScroll: false, keptOnJump: false };
+    link.focus();
+    pane.scrollTop = 40;
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const keptOnScroll = document.activeElement === link;
+    link.click();
+    const keptOnJump = document.activeElement !== null && pane.contains(document.activeElement);
+    return { found: true, keptOnScroll, keptOnJump };
+  });
+  ok("translation pane retains keyboard focus", focusCheck.found && focusCheck.keptOnScroll && focusCheck.keptOnJump, JSON.stringify(focusCheck));
   if (shots) await page.locator("#xlate").screenshot({ path: path.join(shotDir, `translation-${which}.png`) });
 
   // --- race (unkernel in the tab, if it was vendored)

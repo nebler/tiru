@@ -83,6 +83,21 @@ pub const CLASSES: &[&str] = &[
 ];
 const WEIGHTS: &[u32] = &[30, 18, 8, 18, 6, 18, 10, 26, 8];
 
+#[derive(Clone, Copy, Debug)]
+pub struct GenOpts {
+    /// Emit extended SIMD forms (vector FP compares/conversions/fsqrt and 2-4 reg tbl/tbx).
+    /// Enabled for fuzzing and selfcheck; disabled only for suite-gen's legacy expected.json ELFs.
+    pub extended_simd: bool,
+}
+
+impl Default for GenOpts {
+    fn default() -> Self {
+        Self {
+            extended_simd: true,
+        }
+    }
+}
+
 pub struct Ctx<'a> {
     pub r: &'a mut Rng,
     pub ptrs: Vec<u8>,
@@ -92,6 +107,7 @@ pub struct Ctx<'a> {
     pub nlit: usize,
     /// allowed classes (empty = all)
     pub only: Vec<String>,
+    pub opts: GenOpts,
 }
 
 const COND: [&str; 16] = [
@@ -1920,15 +1936,25 @@ impl Ctx<'_> {
                 if sz == 1 && !q {
                     return None;
                 }
-                let (u, opc, hi, mn) = self.r.pick(&[
-                    (0u32, 26u32, 0u32, "fadd"),
-                    (0, 26, 2, "fsub"),
-                    (1, 27, 0, "fmul"),
-                    (1, 31, 0, "fdiv"),
-                    (0, 28, 0, "fcmeq"),
-                    (1, 28, 0, "fcmge"),
-                    (1, 28, 2, "fcmgt"),
-                ]);
+                let forms: &[(u32, u32, u32, &str)] = if self.opts.extended_simd {
+                    &[
+                        (0u32, 26u32, 0u32, "fadd"),
+                        (0, 26, 2, "fsub"),
+                        (1, 27, 0, "fmul"),
+                        (1, 31, 0, "fdiv"),
+                        (0, 28, 0, "fcmeq"),
+                        (1, 28, 0, "fcmge"),
+                        (1, 28, 2, "fcmgt"),
+                    ]
+                } else {
+                    &[
+                        (0u32, 26u32, 0u32, "fadd"),
+                        (0, 26, 2, "fsub"),
+                        (1, 27, 0, "fmul"),
+                        (1, 31, 0, "fdiv"),
+                    ]
+                };
+                let (u, opc, hi, mn) = self.r.pick(forms);
                 let a = if sz == 1 {
                     "2d"
                 } else if q {
@@ -1967,22 +1993,30 @@ impl Ctx<'_> {
                 )
             }
             4 => {
-                // tbl / tbx (1 to 4 table registers), ext
+                // tbl / tbx (1 to 4 table registers when extended_simd is set), ext
                 if self.r.bool() {
                     let a = arr(0, q);
-                    let len = self.r.u32(4); // 0..=3 => 1..=4 consecutive table registers
-                    let tbx = u32::from(self.r.chance(1, 3));
-                    let regs: Vec<String> = (0..=len).map(|k| vl((rn + k) % 32, "16b")).collect();
-                    i(
-                        qw | 0x0E00_0000 | rm << 16 | len << 13 | tbx << 12 | rn << 5 | rd,
-                        format!(
-                            "{} {}, {{ {} }}, {}",
-                            if tbx == 1 { "tbx" } else { "tbl" },
-                            vl(rd, a),
-                            regs.join(", "),
-                            vl(rm, a)
-                        ),
-                    )
+                    if self.opts.extended_simd {
+                        let len = self.r.u32(4); // 0..=3 => 1..=4 consecutive table registers
+                        let tbx = u32::from(self.r.chance(1, 3));
+                        let regs: Vec<String> =
+                            (0..=len).map(|k| vl((rn + k) % 32, "16b")).collect();
+                        i(
+                            qw | 0x0E00_0000 | rm << 16 | len << 13 | tbx << 12 | rn << 5 | rd,
+                            format!(
+                                "{} {}, {{ {} }}, {}",
+                                if tbx == 1 { "tbx" } else { "tbl" },
+                                vl(rd, a),
+                                regs.join(", "),
+                                vl(rm, a)
+                            ),
+                        )
+                    } else {
+                        i(
+                            qw | 0x0E00_0000 | rm << 16 | rn << 5 | rd,
+                            format!("tbl {}, {{ {} }}, {}", vl(rd, a), vl(rn, "16b"), vl(rm, a)),
+                        )
+                    }
                 } else {
                     let imm4 = self.r.u32(16);
                     i(
@@ -1999,25 +2033,42 @@ impl Ctx<'_> {
             }
             5 | 6 => {
                 // two-register misc
-                let forms: &[(u32, u32, u32, &str)] = &[
-                    (0, 0, 7, "rev64"),
-                    (1, 0, 3, "rev32"),
-                    (0, 1, 1, "rev16"),
-                    (0, 5, 1, "cnt"),
-                    (1, 5, 1, "not"),
-                    (1, 11, 0xF, "neg"),
-                    (0, 11, 0xF, "abs"),
-                    (0, 9, 0xF, "cmeq"),
-                    (0, 10, 0xF, "cmlt"),
-                    (1, 15, 0xC, "fneg"),
-                    (0, 15, 0xC, "fabs"),
-                    (1, 31, 0xC, "fsqrt"),
-                    (0, 27, 0xC, "fcvtzs"),
-                    (1, 27, 0xC, "fcvtzu"),
-                    (0, 29, 0x3, "scvtf"),
-                    (1, 29, 0x3, "ucvtf"),
-                    (0, 18, 7, "xtn"),
-                ];
+                let forms: &[(u32, u32, u32, &str)] = if self.opts.extended_simd {
+                    &[
+                        (0, 0, 7, "rev64"),
+                        (1, 0, 3, "rev32"),
+                        (0, 1, 1, "rev16"),
+                        (0, 5, 1, "cnt"),
+                        (1, 5, 1, "not"),
+                        (1, 11, 0xF, "neg"),
+                        (0, 11, 0xF, "abs"),
+                        (0, 9, 0xF, "cmeq"),
+                        (0, 10, 0xF, "cmlt"),
+                        (1, 15, 0xC, "fneg"),
+                        (0, 15, 0xC, "fabs"),
+                        (1, 31, 0xC, "fsqrt"),
+                        (0, 27, 0xC, "fcvtzs"),
+                        (1, 27, 0xC, "fcvtzu"),
+                        (0, 29, 0x3, "scvtf"),
+                        (1, 29, 0x3, "ucvtf"),
+                        (0, 18, 7, "xtn"),
+                    ]
+                } else {
+                    &[
+                        (0, 0, 7, "rev64"),
+                        (1, 0, 3, "rev32"),
+                        (0, 1, 1, "rev16"),
+                        (0, 5, 1, "cnt"),
+                        (1, 5, 1, "not"),
+                        (1, 11, 0xF, "neg"),
+                        (0, 11, 0xF, "abs"),
+                        (0, 9, 0xF, "cmeq"),
+                        (0, 10, 0xF, "cmlt"),
+                        (1, 15, 0xC, "fneg"),
+                        (0, 15, 0xC, "fabs"),
+                        (0, 18, 7, "xtn"),
+                    ]
+                };
                 let (u, opc, sizes, mn) = self.r.pick(forms);
                 let size = self.r.u32(4);
                 if sizes >> size & 1 == 0 {

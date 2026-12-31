@@ -6,7 +6,7 @@
 // region to stdout. The same ELF runs natively (arm64 Linux in Docker) and translated by tiru; the outputs must be
 // byte-identical.
 use crate::elf::{write_exec, DATA_VA, TEXT_VA};
-use crate::gen::{mem_ok, Ctx, Fix, Insn, REGION};
+use crate::gen::{mem_ok, Ctx, Fix, GenOpts, Insn, REGION};
 use crate::rng::Rng;
 
 pub const REC: usize = 768 + REGION as usize;
@@ -227,6 +227,9 @@ fn vhalf(r: &mut Rng) -> u64 {
 
 impl Case {
     pub fn gen(seed: u64, len: usize, only: &[String]) -> Case {
+        Case::gen_with(seed, len, only, GenOpts::default())
+    }
+    pub fn gen_with(seed: u64, len: usize, only: &[String], opts: GenOpts) -> Case {
         let mut r = Rng::new(seed);
         let mut x = [0u64; 31];
         for v in x.iter_mut() {
@@ -279,6 +282,7 @@ impl Case {
                 off: off0,
                 nlit: NLIT,
                 only: only.to_vec(),
+                opts,
             };
             while seq.len() < len {
                 let want_pair = (c.only.is_empty() || c.only.iter().any(|o| o == "atomic"))

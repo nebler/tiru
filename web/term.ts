@@ -39,7 +39,8 @@ export class Term {
     for (const ch of s) {
       if (this.esc) {
         this.esc += ch;
-        if (this.esc.length === 2 && ch !== "[" && ch !== "]") { this.esc = ""; continue; }
+        if (this.esc.length === 2 && !"[]()*+#%".includes(ch)) { this.esc = ""; continue; }
+        if (this.esc.length === 3 && "()*+#%".includes(this.esc[1])) { this.esc = ""; continue; }
         if (this.esc[1] === "]" && (ch === "\x07" || this.esc.endsWith("\x1b\\") || this.esc.length > 256)) { this.esc = ""; continue; }
         if (this.esc[1] === "[" && ((/[@-~]/.test(ch) && this.esc.length > 2) || this.esc.length > 32)) { this.csi(this.esc); this.esc = ""; }
         continue;
@@ -71,7 +72,7 @@ export class Term {
     else if (fin === "C") this.col = Math.min(MAX_COL, this.col + n);
     else if (fin === "K" || fin === "J") {
       const mode = Number.isNaN(args[0]) ? 0 : args[0];
-      if (mode === 2) { this.line = []; this.col = 0; }
+      if (mode === 2) { this.line = []; }
       else if (mode === 1) { for (let i = 0; i <= Math.min(this.col, this.line.length - 1); i++) this.line[i] = { ch: " ", cls: "" }; }
       else this.line.length = Math.min(this.line.length, this.col);
     } else if (fin === "G") this.col = Math.max(0, Math.min(MAX_COL, n - 1));

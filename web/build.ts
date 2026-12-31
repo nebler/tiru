@@ -44,6 +44,16 @@ function tool(name: string): string {
 const run = (cmd: string, args: string[]) => { const r = spawnSync(cmd, args, { maxBuffer: 1 << 30 }); if (r.status !== 0) throw new Error(`${cmd} ${args.join(" ")}: ${r.stderr}`); return r.stdout; };
 
 // ------------------------------------------------------------------ pages
+function hashDir(h: crypto.Hash, dir: string, prefix: string) {
+  if (!fs.existsSync(dir)) return;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const p = path.join(dir, e.name);
+    const rel = `${prefix}/${e.name}`;
+    if (e.isDirectory()) hashDir(h, p, rel);
+    else { h.update(rel); h.update(fs.readFileSync(p)); }
+  }
+}
+
 function computeBuildHash(): string {
   const h = crypto.createHash("sha256");
   for (const dir of [path.join(root, "web"), path.join(root, "host")]) {
@@ -54,11 +64,20 @@ function computeBuildHash(): string {
     }
   }
   for (const prog of Object.keys(PROGRAMS)) {
-    for (const rel of ["meta.json", "prog.wasm", "prog.elf", "map/index.json"]) {
+    const metaPath = path.join(site, "data", prog, "meta.json");
+    if (fs.existsSync(metaPath)) {
+      const m = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      if (m.page) delete m.page.translateMs; // exclude non-deterministic timing from build hash
+      h.update(`${prog}/meta.json`); h.update(JSON.stringify(m));
+    }
+    for (const rel of ["prog.wasm", "prog.elf", "tiru.db"]) {
       const p = path.join(site, "data", prog, rel);
       if (fs.existsSync(p)) { h.update(`${prog}/${rel}`); h.update(fs.readFileSync(p)); }
     }
+    hashDir(h, path.join(site, "data", prog, "map"), `data/${prog}/map`);
   }
+  hashDir(h, path.join(site, "data", "tests"), "data/tests");
+  hashDir(h, path.join(site, "vendor", "unkernel"), "vendor/unkernel");
   const tiruWasm = path.join(site, "tiru.wasm");
   if (fs.existsSync(tiruWasm)) { h.update("tiru.wasm"); h.update(fs.readFileSync(tiruWasm)); }
   return h.digest("hex").slice(0, 12);

@@ -4,7 +4,9 @@ use crate::gen::{decode_bitmask, mem_ok, Fix, REGION};
 use crate::harness::{
     build, build_marked, parse_marked, Case, RunState, END_MAGIC, REC, START_MAGIC,
 };
-use crate::insn::{fails, is_excl_status_only_diff, CaseResult};
+use crate::insn::{
+    fails, is_excl_status_only_diff, pick_confirmed_candidate, resolve_batches_with, CaseResult,
+};
 use std::collections::BTreeSet;
 
 #[test]
@@ -155,7 +157,7 @@ fn flaky_classification_requires_excl_store_status_only() {
         .unwrap();
 
     let base = vec![0u8; REC];
-    // 1) Only status_reg differs -> flaky
+    // 1) Only status_reg differs (native == 1, tiru == 0) -> flaky
     let mut nat_status = base.clone();
     nat_status[8 * status_reg] = 1;
     let r_status = CaseResult {
@@ -165,7 +167,28 @@ fn flaky_classification_requires_excl_store_status_only() {
     };
     assert!(is_excl_status_only_diff(&c, &r_status));
 
-    // 2) Another register also differs -> NOT flaky
+    // 2) Status_reg (1 vs 0) + memory differs (spurious stxr leaves memory unwritten) -> flaky
+    let mut nat_mem = base.clone();
+    nat_mem[8 * status_reg] = 1;
+    nat_mem[768] ^= 0xFF;
+    let r_mem = CaseResult {
+        native: RunState::Done(nat_mem),
+        tiru: RunState::Done(base.clone()),
+        slot: 0,
+    };
+    assert!(is_excl_status_only_diff(&c, &r_mem));
+
+    // 3) Status_reg differs with non-1 value (not a failed stxr status) -> NOT flaky
+    let mut nat_bad_val = base.clone();
+    nat_bad_val[8 * status_reg] = 2;
+    let r_bad_val = CaseResult {
+        native: RunState::Done(nat_bad_val),
+        tiru: RunState::Done(base.clone()),
+        slot: 0,
+    };
+    assert!(!is_excl_status_only_diff(&c, &r_bad_val));
+
+    // 4) Another GPR also differs -> NOT flaky
     let mut nat_other = base.clone();
     nat_other[8 * status_reg] = 1;
     nat_other[8 * other_reg] = 2;
@@ -176,18 +199,18 @@ fn flaky_classification_requires_excl_store_status_only() {
     };
     assert!(!is_excl_status_only_diff(&c, &r_other));
 
-    // 3) Memory differs -> NOT flaky
-    let mut nat_mem = base.clone();
-    nat_mem[8 * status_reg] = 1;
-    nat_mem[768] ^= 0xFF;
-    let r_mem = CaseResult {
-        native: RunState::Done(nat_mem),
+    // 5) NZCV or vector register differs -> NOT flaky
+    let mut nat_nzcv = base.clone();
+    nat_nzcv[8 * status_reg] = 1;
+    nat_nzcv[248] = 0x80;
+    let r_nzcv = CaseResult {
+        native: RunState::Done(nat_nzcv),
         tiru: RunState::Done(base.clone()),
         slot: 0,
     };
-    assert!(!is_excl_status_only_diff(&c, &r_mem));
+    assert!(!is_excl_status_only_diff(&c, &r_nzcv));
 
-    // 4) Non-excl-store case -> NEVER flaky even if one register differs
+    // 6) Non-excl-store case -> NEVER flaky even if one register differs with 1 vs 0
     let non_excl = Case::gen(1, 20, &["int".into()]);
     let mut nat_int = base.clone();
     nat_int[0] = 1;
@@ -197,6 +220,86 @@ fn flaky_classification_requires_excl_store_status_only() {
         slot: 0,
     };
     assert!(!is_excl_status_only_diff(&non_excl, &r_int));
+}
+
+#[test]
+fn module_level_failure_bisects_and_minimize_confirms_winner() {
+    let batch: Vec<Case> = (0..8u64)
+        .map(|s| Case::gen(s, 4, &["int".into()]))
+        .collect();
+    let poison_seed = batch[5].seed;
+    let ok_rec = vec![0x42u8; REC];
+
+    // Simulate a module-level failure (empty tiru output -> all NotRun, no start marker)
+    // whenever the slice contains case 5 (e.g. invalid Wasm emitted for case 5).
+    let resolved = resolve_batches_with(&[batch.clone()], true, |_prefix, slices| {
+        Ok(slices
+            .iter()
+            .map(|cases| {
+                let poisoned = cases.iter().any(|c| c.seed == poison_seed);
+                cases
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, _)| CaseResult {
+                        native: RunState::Done(ok_rec.clone()),
+                        tiru: if poisoned {
+                            RunState::NotRun
+                        } else {
+                            RunState::Done(ok_rec.clone())
+                        },
+                        slot,
+                    })
+                    .collect()
+            })
+            .collect())
+    })
+    .unwrap();
+
+    // Case 5 alone must be isolated as Trapped; cases 0..5 and 6..8 must all pass (no cascade).
+    for (k, cr) in resolved[0].iter().enumerate() {
+        if k == 5 {
+            assert_eq!(cr.tiru, RunState::Trapped, "case 5 should be isolated");
+            assert!(fails(cr));
+        } else {
+            assert_eq!(
+                cr.tiru,
+                RunState::Done(ok_rec.clone()),
+                "case {k} should not be falsely blamed"
+            );
+            assert!(!fails(cr));
+        }
+    }
+
+    // Verify minimize's confirmation rejects a shorter candidate that passes when rerun alone,
+    // and picks the next shortest candidate that genuinely fails alone.
+    let c_short_false = Case::gen(10, 2, &["int".into()]);
+    let c_real = Case::gen(11, 3, &["int".into()]);
+    let cands = vec![c_short_false.clone(), c_real.clone()];
+    let batch_res = vec![
+        CaseResult {
+            native: RunState::Done(ok_rec.clone()),
+            tiru: RunState::Trapped,
+            slot: 0,
+        },
+        CaseResult {
+            native: RunState::Done(ok_rec.clone()),
+            tiru: RunState::Trapped,
+            slot: 1,
+        },
+    ];
+    let picked = pick_confirmed_candidate(&cands, &batch_res, |cand| {
+        Ok(CaseResult {
+            native: RunState::Done(ok_rec.clone()),
+            tiru: if cand.seed == c_real.seed {
+                RunState::Trapped
+            } else {
+                RunState::Done(ok_rec.clone())
+            },
+            slot: 0,
+        })
+    })
+    .unwrap();
+    assert_eq!(picked.map(|c| c.seed), Some(c_real.seed));
 }
 
 #[test]

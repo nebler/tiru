@@ -154,6 +154,7 @@ tr.pass td.st { color: var(--good); } tr.fail td.st, tr.fail td { color: var(--b
 .vspacer { position: relative; min-width: 100%; }
 .vwin { position: absolute; left: 0; top: 0; min-width: 100%; width: max-content; }
 .r { height: 20px; white-space: pre; display: flex; gap: 8px; padding: 0 8px; cursor: default; background: var(--bg); }
+.r:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .r .ad { color: var(--muted); flex: none; min-width: 6ch; position: sticky; left: 0; background: inherit; padding-right: 4px; z-index: 1; }
 .r .ia { flex: 1 0 auto; }
 .r .by { color: var(--muted); flex: none; margin-left: auto; padding-left: 8px; }

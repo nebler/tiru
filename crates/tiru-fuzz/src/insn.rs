@@ -35,8 +35,11 @@ pub fn fails(p: &CaseResult) -> bool {
     }
 }
 
-/// True only when the case contains an `excl-store` instruction AND the ONLY differing bytes
-/// between native and tiru are that store-exclusive's status register(s).
+/// True only when the case contains an `excl-store` instruction, ONLY that store-exclusive's
+/// status register(s) differ among all registers (with native == 1 and tiru == 0, matching a
+/// spurious hardware store-exclusive failure), and NZCV and all vector registers match.
+/// Differing bytes in the case's memory region are permitted because a failed native `stxr`
+/// leaves memory unwritten while tiru's single-threaded model writes it.
 pub fn is_excl_status_only_diff(c: &Case, p: &CaseResult) -> bool {
     let (RunState::Done(a), RunState::Done(b)) = (&p.native, &p.tiru) else {
         return false;
@@ -56,16 +59,20 @@ pub fn is_excl_status_only_diff(c: &Case, p: &CaseResult) -> bool {
     }
     let mut status_differs = false;
     for r in 0..31 {
-        let same = a[8 * r..8 * r + 8] == b[8 * r..8 * r + 8];
-        if status_regs.contains(&r) {
-            if !same {
-                status_differs = true;
-            }
-        } else if !same {
+        let nat = u64::from_le_bytes(a[8 * r..8 * r + 8].try_into().unwrap());
+        let tr = u64::from_le_bytes(b[8 * r..8 * r + 8].try_into().unwrap());
+        if nat == tr {
+            continue;
+        }
+        if status_regs.contains(&r) && nat == 1 && tr == 0 {
+            status_differs = true;
+        } else {
             return false;
         }
     }
-    if a[248..REC] != b[248..REC] {
+    // NZCV (248..256) and v0..v31 (256..768) must be identical; memory (768..REC) may differ
+    // because the spurious failed stxr did not store natively.
+    if a[248..768] != b[248..768] {
         return false;
     }
     status_differs
@@ -73,6 +80,8 @@ pub fn is_excl_status_only_diff(c: &Case, p: &CaseResult) -> bool {
 
 /// Run one wave of marked batch ELFs on both native and tiru.
 /// Returns `Err` if native fails or produces fewer records than expected.
+/// Does NOT fabricate a trap on case 0 when tiru produces no start marker (leaving `t_states[0]`
+/// as `RunState::NotRun` so the caller can recognize and bisect module-level failures).
 fn run_marked_wave(
     dir: &Path,
     prefix: &str,
@@ -103,11 +112,7 @@ fn run_marked_wave(
                 nat[b].err.trim()
             ));
         }
-        let mut t_states = parse_marked(&tr[b].out, cases.len());
-        // If tiru crashed before case 0 even wrote its start marker, attribute the trap to case 0.
-        if !cases.is_empty() && t_states[0] == RunState::NotRun {
-            t_states[0] = RunState::Trapped;
-        }
+        let t_states = parse_marked(&tr[b].out, cases.len());
         out.push(
             n_states
                 .into_iter()
@@ -120,52 +125,138 @@ fn run_marked_wave(
     Ok(out)
 }
 
+/// Resolve a set of batches through one or more waves:
+/// - If a wave returns no start marker at all (`row[0].tiru == RunState::NotRun`), that indicates a
+///   module-level failure (invalid Wasm, Node crash, or timeout before case 0 started). Rather than
+///   blaming case 0, bisect the range into halves until any offending single case is isolated.
+/// - If case `k` started and trapped (`RunState::Trapped`), leaving `k+1..` as `RunState::NotRun`,
+///   and `resume_traps` is true, rerun `k+1..` in a continuation wave.
+pub(crate) fn resolve_batches_with<F>(
+    batches: &[Vec<Case>],
+    resume_traps: bool,
+    mut run_wave: F,
+) -> Result<Vec<Vec<CaseResult>>, String>
+where
+    F: FnMut(&str, &[&[Case]]) -> Result<Vec<Vec<CaseResult>>, String>,
+{
+    let mut res: Vec<Vec<CaseResult>> = batches
+        .iter()
+        .map(|cases| {
+            (0..cases.len())
+                .map(|slot| CaseResult {
+                    native: RunState::NotRun,
+                    tiru: RunState::NotRun,
+                    slot,
+                })
+                .collect()
+        })
+        .collect();
+    let mut pending: Vec<(usize, usize, usize)> = batches
+        .iter()
+        .enumerate()
+        .filter(|(_, cases)| !cases.is_empty())
+        .map(|(b, cases)| (b, 0, cases.len()))
+        .collect();
+
+    let mut wave = 0usize;
+    while !pending.is_empty() {
+        let prefix = if wave == 0 {
+            "b".to_string()
+        } else {
+            format!("w{wave}_b")
+        };
+        let slices: Vec<&[Case]> = pending
+            .iter()
+            .map(|&(b, start, end)| &batches[b][start..end])
+            .collect();
+        let wave_res = run_wave(&prefix, &slices)?;
+        let mut next_pending = Vec::new();
+        for ((b, start, end), row) in pending.into_iter().zip(wave_res) {
+            let len = end - start;
+            if len == 0 {
+                continue;
+            }
+            if row[0].tiru == RunState::NotRun {
+                // Module-level failure: no case even wrote its start marker.
+                if len == 1 {
+                    res[b][start] = CaseResult {
+                        native: row[0].native.clone(),
+                        tiru: RunState::Trapped,
+                        slot: row[0].slot,
+                    };
+                } else {
+                    let mid = start + len / 2;
+                    next_pending.push((b, start, mid));
+                    next_pending.push((b, mid, end));
+                }
+                continue;
+            }
+            let mut first_not_run = None;
+            for (offset, cr) in row.into_iter().enumerate() {
+                if cr.tiru == RunState::NotRun {
+                    if first_not_run.is_none() {
+                        first_not_run = Some(start + offset);
+                    }
+                    // Keep native record if not yet populated, with tiru=NotRun
+                    if res[b][start + offset].native == RunState::NotRun {
+                        res[b][start + offset] = cr;
+                    }
+                } else {
+                    res[b][start + offset] = cr;
+                }
+            }
+            if resume_traps {
+                if let Some(next_start) = first_not_run {
+                    next_pending.push((b, next_start, end));
+                }
+            }
+        }
+        pending = next_pending;
+        wave += 1;
+    }
+    Ok(res)
+}
+
 /// Run batches of cases (one ELF each) natively and translated.
-/// When `resume_traps` is true, if tiru traps on case `k` leaving `k+1..` as `NotRun`,
-/// those remaining cases are rerun in fresh continuation ELFs so a single trap cannot cascade
-/// into bogus failures for subsequent cases.
 fn run_batches_inner(
     dir: &Path,
     batches: &[Vec<Case>],
     resume_traps: bool,
 ) -> Result<Vec<Vec<CaseResult>>, String> {
-    let slices: Vec<&[Case]> = batches.iter().map(|v| v.as_slice()).collect();
-    let mut res = run_marked_wave(dir, "b", &slices)?;
-    if !resume_traps {
-        return Ok(res);
-    }
-    let mut wave = 0usize;
-    loop {
-        let pending: Vec<(usize, usize)> = res
-            .iter()
-            .enumerate()
-            .filter_map(|(b, row)| {
-                row.iter()
-                    .position(|r| r.tiru == RunState::NotRun)
-                    .map(|start| (b, start))
-            })
-            .collect();
-        if pending.is_empty() {
-            break;
-        }
-        wave += 1;
-        let cont_slices: Vec<&[Case]> = pending
-            .iter()
-            .map(|&(b, start)| &batches[b][start..])
-            .collect();
-        let cont = run_marked_wave(dir, &format!("cont{wave}_b"), &cont_slices)?;
-        for ((b, start), row) in pending.into_iter().zip(cont) {
-            for (offset, cr) in row.into_iter().enumerate() {
-                res[b][start + offset] = cr;
-            }
-        }
-    }
-    Ok(res)
+    resolve_batches_with(batches, resume_traps, |prefix, slices| {
+        run_marked_wave(dir, prefix, slices)
+    })
 }
 
-/// Run several batches of cases (one ELF each) natively and translated, resuming past tiru traps.
+/// Run several batches of cases (one ELF each) natively and translated, resuming past tiru traps
+/// and bisecting module-level failures.
 pub fn run_batches(dir: &Path, batches: &[Vec<Case>]) -> Result<Vec<Vec<CaseResult>>, String> {
     run_batches_inner(dir, batches, true)
+}
+
+/// Select the shortest candidate from a round that both failed in the batch and is confirmed to
+/// fail when rerun in isolation.
+pub(crate) fn pick_confirmed_candidate<F>(
+    cands: &[Case],
+    results: &[CaseResult],
+    mut confirm_one: F,
+) -> Result<Option<Case>, String>
+where
+    F: FnMut(&Case) -> Result<CaseResult, String>,
+{
+    let mut failing: Vec<&Case> = cands
+        .iter()
+        .zip(results)
+        .filter(|(_, p)| fails(p))
+        .map(|(c, _)| c)
+        .collect();
+    failing.sort_by_key(|c| c.seq.len());
+    for cand in failing {
+        if fails(&confirm_one(cand)?) {
+            return Ok(Some(cand.clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// The smallest sub-sequence that still fails (removing chunks of n/2 .. 1 instructions per round).
@@ -203,13 +294,7 @@ pub fn minimize(c: &Case, dir: &Path) -> Result<Case, String> {
             break;
         }
         let res = run_batches_inner(&dir.join(format!("min{round}")), &[cands.clone()], false)?;
-        let best = cands
-            .iter()
-            .zip(&res[0])
-            .filter(|(_, p)| fails(p))
-            .min_by_key(|(c, _)| c.seq.len())
-            .map(|(c, _)| c.clone());
-        match best {
+        match pick_confirmed_candidate(&cands, &res[0], rerun_one)? {
             Some(b) => cur = b,
             None => break,
         }
@@ -350,38 +435,41 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                 }
                 nfail += 1;
                 round_fail = true;
+                // Persist the unminimized report immediately so an error in rerun_one/minimize
+                // never loses the failure.
+                let f = fdir.join(format!("{:016x}.txt", c.seed));
+                let unmin = report(c, None, p);
+                std::fs::write(&f, &unmin).map_err(|e| e.to_string())?;
                 if !fails(&rerun_one(c)?) {
                     // Not reproducible alone: rerun its whole batch. Only treat as flaky if the batch rerun
                     // passes AND the case contains an `excl-store` where ONLY that store-exclusive's status
-                    // register differed.
+                    // register (and optionally its memory) differed with native == 1, tiru == 0.
                     let again = run_batches(&dir.join(format!("again{b}")), &batches[b..b + 1])?;
-                    let txt = report(c, None, p);
                     if !fails(&again[0][k]) && is_excl_status_only_diff(c, p) {
                         nfail -= 1;
                         nflaky += 1;
-                        let f = fdir.join(format!("flaky-{:016x}.txt", c.seed));
-                        let _ = std::fs::write(&f, &txt);
+                        let _ = std::fs::remove_file(&f);
+                        let ff = fdir.join(format!("flaky-{:016x}.txt", c.seed));
+                        let _ = std::fs::write(&ff, &unmin);
                         println!(
-                            "flaky case {:#x} (store-exclusive status register only; saved {})\n",
+                            "flaky case {:#x} (spurious store-exclusive failure; saved {})\n",
                             c.seed,
-                            f.display()
+                            ff.display()
                         );
                         continue;
                     }
-                    let f = fdir.join(format!("{:016x}.txt", c.seed));
-                    std::fs::write(&f, &txt).map_err(|e| e.to_string())?;
                     if !fails(&again[0][k]) {
                         println!(
-                            "FAIL (non-deterministic, NOT store-exclusive status only) {}\n{}",
+                            "FAIL (non-deterministic, NOT spurious store-exclusive) {}\n{}",
                             f.display(),
-                            txt
+                            unmin
                         );
                     } else {
                         println!(
                             "FAIL case {:#x} (batch {b}, case {k}) fails only next to the other cases of its ELF ({}):\n{}",
                             c.seed,
                             f.display(),
-                            txt
+                            unmin
                         );
                     }
                     continue;
@@ -391,9 +479,13 @@ pub fn fuzz(o: &Opts) -> Result<usize, String> {
                 } else {
                     None
                 };
-                let txt = report(c, m.as_ref(), p);
-                let f = fdir.join(format!("{:016x}.txt", c.seed));
-                std::fs::write(&f, &txt).map_err(|e| e.to_string())?;
+                let txt = if m.is_some() {
+                    let t = report(c, m.as_ref(), p);
+                    std::fs::write(&f, &t).map_err(|e| e.to_string())?;
+                    t
+                } else {
+                    unmin
+                };
                 println!("FAIL {}\n{}", f.display(), txt);
             }
         }
