@@ -1,43 +1,34 @@
 // Extra Advanced SIMD forms. Keep the result on the operand stack until every
 // source lane has been read (including aliases of the destination).
-use super::{Em, I64};
+use crate::lift::{round_away, Em, R_VHI};
+use crate::wasm::{op, simd, Emit, F32, F64, I32, I64};
 
 fn lane(e: &mut Em, r: usize, s: usize, k: u8, unsigned: bool) {
     e.v(r);
-    e.simd(
-        if unsigned {
-            [0x16, 0x19, 0x1b, 0x1d]
-        } else {
-            [0x15, 0x18, 0x1b, 0x1d]
-        }[s],
-    );
+    e.simd(if unsigned { simd::EXTRACT_LANE_U } else { simd::EXTRACT_LANE_S }[s]);
     e.op(k);
     if s < 3 {
-        e.op(if unsigned { 0xad } else { 0xac })
+        e.op(if unsigned { op::I64_EXTEND_I32_U } else { op::I64_EXTEND_I32_S })
     }
 }
 
 fn zero(e: &mut Em) {
     e.i64c(0);
-    e.simd(0x12)
+    e.simd(simd::I64X2_SPLAT)
 }
 
 fn put(e: &mut Em, s: usize, k: u8) {
     if s < 3 {
-        e.op(0xa7)
+        e.op(op::I32_WRAP_I64)
     }
-    e.simd([0x17, 0x1a, 0x1c, 0x1e][s]);
+    e.simd(simd::REPLACE_LANE[s]);
     e.op(k)
 }
 
 // Clamp a sign-extended intermediate. An unsigned 64-bit source needs an
 // unsigned upper-bound check even when its high bit is set.
 fn clamp(e: &mut Em, t: u32, bits: usize, unsigned: bool, input_unsigned: bool) {
-    let max = if unsigned {
-        (u64::MAX >> (64 - bits)) as i64
-    } else {
-        i64::MAX >> (64 - bits)
-    };
+    let max = if unsigned { (u64::MAX >> (64 - bits)) as i64 } else { i64::MAX >> (64 - bits) };
     if !input_unsigned {
         let min = if unsigned { 0 } else { !max };
         e.lset(t);
@@ -45,28 +36,28 @@ fn clamp(e: &mut Em, t: u32, bits: usize, unsigned: bool, input_unsigned: bool) 
         e.lget(t);
         e.lget(t);
         e.i64c(min);
-        e.op(0x53);
-        e.op(0x1b);
+        e.op(op::I64_LT_S);
+        e.select();
     }
     e.lset(t);
     e.i64c(max);
     e.lget(t);
     e.lget(t);
     e.i64c(max);
-    e.op(if input_unsigned { 0x56 } else { 0x55 });
-    e.op(0x1b);
+    e.op(if input_unsigned { op::I64_GT_U } else { op::I64_GT_S });
+    e.select();
 }
 
 fn abs(e: &mut Em, t: u32) {
     e.lset(t);
     e.i64c(0);
     e.lget(t);
-    e.op(0x7d);
+    e.op(op::I64_SUB);
     e.lget(t);
     e.lget(t);
     e.i64c(0);
-    e.op(0x53);
-    e.op(0x1b)
+    e.op(op::I64_LT_S);
+    e.select()
 }
 
 // Saturating addition/subtraction at full width. For signed operations the
@@ -74,35 +65,35 @@ fn abs(e: &mut Em, t: u32) {
 fn sat64(e: &mut Em, x: u32, y: u32, t: u32, u: bool, sub: bool) {
     e.lget(x);
     e.lget(y);
-    e.op(if sub { 0x7d } else { 0x7c });
+    e.op(if sub { op::I64_SUB } else { op::I64_ADD });
     e.lset(t);
     if u {
         e.i64c(if sub { 0 } else { -1 });
         e.lget(t);
         e.lget(t);
         e.lget(x);
-        e.op(if sub { 0x56 } else { 0x54 });
+        e.op(if sub { op::I64_GT_U } else { op::I64_LT_U });
     } else {
         e.lget(x);
         e.i64c(63);
-        e.op(0x87);
+        e.op(op::I64_SHR_S);
         e.i64c(i64::MAX);
-        e.op(0x85);
+        e.op(op::I64_XOR);
         e.lget(t);
         e.lget(x);
         e.lget(t);
-        e.op(0x85);
+        e.op(op::I64_XOR);
         e.lget(y);
         e.lget(if sub { x } else { t });
-        e.op(0x85);
-        e.op(0x83);
+        e.op(op::I64_XOR);
+        e.op(op::I64_AND);
         e.i64c(0);
-        e.op(0x53);
+        e.op(op::I64_LT_S);
     }
-    e.op(0x1b)
+    e.select()
 }
 
-pub(super) fn emit(e: &mut Em, i: u32) -> bool {
+pub(crate) fn emit(e: &mut Em, i: u32) -> bool {
     let d = (i & 31) as usize;
     let n = ((i >> 5) & 31) as usize;
     let m = ((i >> 16) & 31) as usize;
@@ -135,18 +126,18 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
         }
         if s < 2 {
             e.v(n);
-            e.simd(0x7c + 2 * s as u32 + u as u32)
+            e.simd(simd::I16X8_EXTADD_PAIRWISE_I8X16_S + 2 * s as u32 + u as u32)
         } else {
             zero(e);
             for k in 0..count / 2 {
                 lane(e, n, s, 2 * k, u);
                 lane(e, n, s, 2 * k + 1, u);
-                e.op(0x7c);
+                e.op(op::I64_ADD);
                 put(e, 3, k)
             }
         }
         if op == 6 {
-            e.simd([0x8e, 0xae, 0xce][s])
+            e.simd([simd::I16X8_ADD, simd::I32X4_ADD, simd::I64X2_ADD][s])
         }
         e.setvq(q, d);
     } else if !scalar && i & 0x9f3f_fc00 == 0x0e30_3800 && s < 3 && (!u || s == 2) {
@@ -154,12 +145,12 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
         for k in 0..count {
             lane(e, n, s, k, u);
             if k > 0 {
-                e.op(0x7c)
+                e.op(op::I64_ADD)
             }
         }
         if s < 2 {
             e.i64c((1 << (bits * 2)) - 1);
-            e.op(0x83)
+            e.op(op::I64_AND)
         }
         e.setdbits(d)
     } else if misc && !scalar && (op == 8 || op == 9 && u) {
@@ -173,18 +164,21 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
         }
         e.simd(
             if u {
-                [0x2b, 0x35, 0x3f, 0xdb]
+                [simd::I8X16_GE_S, simd::I16X8_GE_S, simd::I32X4_GE_S, simd::I64X2_GE_S]
             } else {
-                [0x27, 0x31, 0x3b, 0xd9]
+                [simd::I8X16_GT_S, simd::I16X8_GT_S, simd::I32X4_GT_S, simd::I64X2_GT_S]
             }[s],
         );
         e.setvq(q, d)
     } else if misc && !scalar && op == 19 && u && s < 3 {
         // SHLL widens and shifts by exactly one element.
         e.v(n);
-        e.simd([0x89, 0xa9, 0xc9][s] + q as u32);
+        e.simd(
+            [simd::I16X8_EXTEND_LOW_I8X16_U, simd::I32X4_EXTEND_LOW_I16X8_U, simd::I64X2_EXTEND_LOW_I32X4_U][s]
+                + q as u32,
+        );
         e.i32c(bits as i32);
-        e.simd([0x8b, 0xab, 0xcb][s]);
+        e.simd([simd::I16X8_SHL, simd::I32X4_SHL, simd::I64X2_SHL][s]);
         e.setv(d)
     } else if misc && !scalar && (op == 4 && s < 3 || op == 5 && s == 1 && u) {
         zero(e);
@@ -197,15 +191,15 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
                     e.lset(t);
                     e.lget(t);
                     e.i64c(j);
-                    e.op(0x88);
+                    e.op(op::I64_SHR_U);
                     e.i64c(mask);
-                    e.op(0x83);
+                    e.op(op::I64_AND);
                     e.lget(t);
                     e.i64c(mask);
-                    e.op(0x83);
+                    e.op(op::I64_AND);
                     e.i64c(j);
-                    e.op(0x86);
-                    e.op(0x84);
+                    e.op(op::I64_SHL);
+                    e.op(op::I64_OR);
                 }
                 put(e, 0, k);
             } else {
@@ -213,12 +207,12 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
                 if !u {
                     lane(e, n, s, k, false);
                     e.i64c(63);
-                    e.op(0x87);
-                    e.op(0x85)
+                    e.op(op::I64_SHR_S);
+                    e.op(op::I64_XOR)
                 }
-                e.op(0x79);
+                e.op(op::I64_CLZ);
                 e.i64c((64 - bits + usize::from(!u)) as i64);
-                e.op(0x7d);
+                e.op(op::I64_SUB);
                 put(e, s, k)
             }
         }
@@ -237,23 +231,23 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
                 e.lset(x);
                 sat64(e, x, y, t, u, three == 5)
             } else {
-                e.op(if matches!(three, 4 | 5 | 14 | 15) { 0x7d } else { 0x7c });
+                e.op(if matches!(three, 4 | 5 | 14 | 15) { op::I64_SUB } else { op::I64_ADD });
                 match three {
                     1 | 5 => clamp(e, t, bits, u, false),
                     14 | 15 => {
                         abs(e, t);
                         if three == 15 {
                             lane(e, d, s, k, u);
-                            e.op(0x7c)
+                            e.op(op::I64_ADD)
                         }
                     }
                     _ => {
                         if three == 2 {
                             e.i64c(1);
-                            e.op(0x7c)
+                            e.op(op::I64_ADD)
                         }
                         e.i64c(1);
-                        e.op(0x87)
+                        e.op(op::I64_SHR_S)
                     }
                 }
             }
@@ -271,13 +265,13 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
             lane(e, n, s, k + half, u);
             lane(e, m, s, k + half, u);
             if op & 15 < 8 {
-                e.op(0x7d);
+                e.op(op::I64_SUB);
                 abs(e, t)
             } else {
-                e.op(0x7e)
+                e.op(op::I64_MUL)
             }
             if op & 15 != 7 {
-                e.op(if op & 15 == 10 { 0x7d } else { 0x7c })
+                e.op(if op & 15 == 10 { op::I64_SUB } else { op::I64_ADD })
             }
             put(e, s + 1, k)
         }
@@ -318,17 +312,17 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
             } else {
                 lane(e, m, s, ix, u && wide)
             }
-            e.op(0x7e);
+            e.op(op::I64_MUL);
             if op < 8 {
-                e.op(if op >= 4 { 0x7d } else { 0x7c })
+                e.op(if op >= 4 { op::I64_SUB } else { op::I64_ADD })
             }
             if op >= 12 {
                 if op == 13 {
                     e.i64c(1 << (bits - 2));
-                    e.op(0x7c)
+                    e.op(op::I64_ADD)
                 }
                 e.i64c(bits as i64 - 1);
-                e.op(0x87);
+                e.op(op::I64_SHR_S);
                 clamp(e, t, bits, false, false)
             }
             put(e, out, k)
@@ -338,51 +332,49 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
         // URECPE / URSQRTE. Interpret a lane as a fraction of 2^32.
         // ARM samples the midpoint of a bin with eight significant bits,
         // rounds the reciprocal estimate to 1/256 and returns it in Q1.31.
-        let a = e.tmp(super::I32);
+        let a = e.tmp(I32);
         zero(e);
         for k in 0..if q { 4 } else { 2 } {
             e.v(n);
-            e.simd(0x1b);
+            e.simd(simd::I32X4_EXTRACT_LANE);
             e.op(k);
             e.i32c(23);
-            e.op(0x76);
+            e.op(op::I32_SHR_U);
             e.lset(a);
             e.i32c(-1);
-            e.op(0x44);
-            e.ops(&(if u { 8192f64 } else { 262144f64 }).to_le_bytes());
+            e.f64c(if u { 8192f64 } else { 262144f64 });
             e.lget(a);
             e.i32c(1);
-            e.op(0x74);
+            e.op(op::I32_SHL);
             e.i32c(1);
-            e.op(0x72);
+            e.op(op::I32_OR);
             if u {
                 // In [1/2,1) the square-root estimate uses double-width bins.
                 e.lget(a);
                 e.i32c(1);
-                e.op(0x72);
+                e.op(op::I32_OR);
                 e.i32c(1);
-                e.op(0x74);
+                e.op(op::I32_SHL);
                 e.lget(a);
                 e.i32c(256);
-                e.op(0x49);
-                e.op(0x1b);
+                e.op(op::I32_LT_U);
+                e.select();
             }
-            e.op(0xb8);
+            e.op(op::F64_CONVERT_I32_U);
             if u {
-                e.op(0x9f)
+                e.op(op::F64_SQRT)
             }
-            e.op(0xa3);
-            e.op(0x44);
-            e.ops(&0.5f64.to_le_bytes());
-            e.op(0xa0);
-            e.op(0xab);
+            e.op(op::F64_DIV);
+            e.f64c(0.5f64);
+            e.op(op::F64_ADD);
+            e.op(op::I32_TRUNC_F64_U);
             e.i32c(23);
-            e.op(0x74);
+            e.op(op::I32_SHL);
             e.lget(a);
             e.i32c(if u { 128 } else { 256 });
-            e.op(0x49);
-            e.op(0x1b);
-            e.simd(0x1c);
+            e.op(op::I32_LT_U);
+            e.select();
+            e.simd(simd::I32X4_REPLACE_LANE);
             e.op(k);
         }
         e.setvq(q, d)
@@ -396,33 +388,33 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
                 lane(e, d, s, k, u);
                 lane(e, n, s, k, !u);
                 if s < 3 {
-                    e.op(0x7c);
+                    e.op(op::I64_ADD);
                     clamp(e, t, bits, u, false)
                 } else {
-                    e.op(0x7c);
+                    e.op(op::I64_ADD);
                     e.lset(t);
                     if u {
                         lane(e, n, s, k, false);
                         e.i64c(63);
-                        e.op(0x87);
+                        e.op(op::I64_SHR_S);
                         e.i64c(-1);
-                        e.op(0x85);
+                        e.op(op::I64_XOR);
                         e.lget(t);
                         e.lget(t);
                         lane(e, d, s, k, true);
-                        e.op(0x54);
+                        e.op(op::I64_LT_U);
                         lane(e, n, s, k, false);
                         e.i64c(0);
-                        e.op(0x53);
-                        e.op(0x73);
+                        e.op(op::I64_LT_S);
+                        e.op(op::I32_XOR);
                     } else {
                         e.i64c(i64::MAX);
                         e.lget(t);
                         e.lget(t);
                         lane(e, d, s, k, false);
-                        e.op(0x53);
+                        e.op(op::I64_LT_S);
                     }
-                    e.op(0x1b);
+                    e.select();
                 }
             } else {
                 if u {
@@ -430,7 +422,7 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
                 }
                 lane(e, n, s, k, false);
                 if u {
-                    e.op(0x7d)
+                    e.op(op::I64_SUB)
                 } else {
                     abs(e, t)
                 }
@@ -441,8 +433,8 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
                         e.lget(t);
                         e.lget(t);
                         e.i64c(i64::MIN);
-                        e.op(0x51);
-                        e.op(0x1b)
+                        e.op(op::I64_EQ);
+                        e.select()
                     } else {
                         clamp(e, t, bits, false, false)
                     }
@@ -459,15 +451,15 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
             for b in 0..8 {
                 lane(e, n, 0, j, true);
                 e.i64c(b);
-                e.op(0x86);
+                e.op(op::I64_SHL);
                 e.i64c(0);
                 lane(e, m, 0, j, true);
                 e.i64c(1 << b);
-                e.op(0x83);
-                e.op(0xa7);
-                e.op(0x1b);
+                e.op(op::I64_AND);
+                e.op(op::I32_WRAP_I64);
+                e.select();
                 if b != 0 {
-                    e.op(0x85)
+                    e.op(op::I64_XOR)
                 }
             }
             put(e, diff as usize, k)
@@ -494,7 +486,7 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
             } else {
                 lane(e, m, s, k + half, false)
             }
-            e.op(0x7e);
+            e.op(op::I64_MUL);
             e.lset(x);
             sat64(e, x, x, t, false, false);
             if s == 1 {
@@ -520,13 +512,13 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
             lane(e, n, s + 1, k, u && op == 20);
             if diff {
                 lane(e, m, s + 1, k, true);
-                e.op(if op & 15 == 4 { 0x7c } else { 0x7d });
+                e.op(if op & 15 == 4 { op::I64_ADD } else { op::I64_SUB });
                 if u {
                     e.i64c(1 << (bits - 1));
-                    e.op(0x7c)
+                    e.op(op::I64_ADD)
                 }
                 e.i64c(bits as i64);
-                e.op(0x88);
+                e.op(op::I64_SHR_U);
             } else {
                 clamp(e, t, bits, u, u && op == 20)
             }
@@ -543,21 +535,20 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
             lane(e, n, s, k, u);
             e.lset(x);
             lane(e, m, s, k, true);
-            e.op(0xc2);
+            e.op(op::I64_EXTEND8_S);
             e.lset(sh);
             e.lget(sh);
             e.i64c(0);
-            e.op(0x59);
-            e.op(0x04);
-            e.op(I64);
+            e.op(op::I64_GE_S);
+            e.if_ty(I64);
             left(e, x, sh, t, bits, u, three & 1 != 0);
-            e.op(0x05);
+            e.else_();
             e.i64c(0);
             e.lget(sh);
-            e.op(0x7d);
+            e.op(op::I64_SUB);
             e.lset(sh);
             right(e, x, sh, u, three >= 10);
-            e.op(0x0b);
+            e.end();
             put(e, s, k)
         }
         e.setvq(q, d)
@@ -603,8 +594,8 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
                     e.lget(x);
                     e.lget(x);
                     e.i64c(0);
-                    e.op(0x53);
-                    e.op(0x1b);
+                    e.op(op::I64_LT_S);
+                    e.select();
                     e.lset(x);
                 }
                 left(e, x, sh, t, bits, u, true)
@@ -615,7 +606,7 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
                 }
                 if matches!(three, 2 | 6) {
                     lane(e, d, s, k, true);
-                    e.op(0x7c)
+                    e.op(op::I64_ADD)
                 }
             }
             put(e, s, k)
@@ -632,10 +623,10 @@ pub(super) fn emit(e: &mut Em, i: u32) -> bool {
 }
 
 fn narrow(e: &mut Em, d: usize, high: bool) {
-    e.simd(0x1d);
+    e.simd(simd::I64X2_EXTRACT_LANE);
     e.op(0);
     if high {
-        e.rset(super::R_VHI + d)
+        e.rset(R_VHI + d)
     } else {
         e.setdbits(d)
     }
@@ -646,45 +637,45 @@ fn narrow(e: &mut Em, d: usize, high: bool) {
 fn right(e: &mut Em, x: u32, sh: u32, u: bool, round: bool) {
     e.lget(x);
     e.lget(sh);
-    e.op(if u { 0x88 } else { 0x87 });
+    e.op(if u { op::I64_SHR_U } else { op::I64_SHR_S });
     if u {
         e.i64c(0)
     } else {
         e.lget(x);
         e.i64c(63);
-        e.op(0x87)
+        e.op(op::I64_SHR_S)
     }
     e.lget(sh);
     e.i64c(64);
-    e.op(0x54);
-    e.op(0x1b);
+    e.op(op::I64_LT_U);
+    e.select();
     if round {
         e.lget(x);
         e.lget(sh);
         e.i64c(1);
-        e.op(0x7d);
-        e.op(0x88);
+        e.op(op::I64_SUB);
+        e.op(op::I64_SHR_U);
         e.i64c(1);
-        e.op(0x83);
+        e.op(op::I64_AND);
         if u {
             e.i64c(0)
         } else {
             e.lget(x);
             e.i64c(63);
-            e.op(0x88)
+            e.op(op::I64_SHR_U)
         }
         e.lget(sh);
         e.i64c(64);
-        e.op(0x58);
-        e.op(0x1b);
-        e.op(0x7c)
+        e.op(op::I64_LE_U);
+        e.select();
+        e.op(op::I64_ADD)
     }
 }
 
 fn left(e: &mut Em, x: u32, sh: u32, t: u32, bits: usize, u: bool, sat: bool) {
     e.lget(x);
     e.lget(sh);
-    e.op(0x86);
+    e.op(op::I64_SHL);
     e.lset(t);
     if sat {
         e.lget(t);
@@ -693,46 +684,46 @@ fn left(e: &mut Em, x: u32, sh: u32, t: u32, bits: usize, u: bool, sat: bool) {
         } else {
             e.lget(x);
             e.i64c(63);
-            e.op(0x87);
+            e.op(op::I64_SHR_S);
             e.i64c(i64::MAX >> (64 - bits));
-            e.op(0x85)
+            e.op(op::I64_XOR)
         }
         e.lget(t);
         if bits < 64 {
             e.i64c(64 - bits as i64);
-            e.op(0x86);
+            e.op(op::I64_SHL);
             e.i64c(64 - bits as i64);
-            e.op(if u { 0x88 } else { 0x87 });
+            e.op(if u { op::I64_SHR_U } else { op::I64_SHR_S });
         }
         e.lget(sh);
-        e.op(if u { 0x88 } else { 0x87 });
+        e.op(if u { op::I64_SHR_U } else { op::I64_SHR_S });
         e.lget(x);
-        e.op(0x51);
+        e.op(op::I64_EQ);
         e.lget(sh);
         e.i64c(64);
-        e.op(0x54);
-        e.op(0x71);
+        e.op(op::I64_LT_U);
+        e.op(op::I32_AND);
         e.lget(x);
-        e.op(0x50);
-        e.op(0x72);
-        e.op(0x1b)
+        e.op(op::I64_EQZ);
+        e.op(op::I32_OR);
+        e.select()
     } else {
         e.lget(t);
         e.i64c(0);
         e.lget(sh);
         e.i64c(64);
-        e.op(0x54);
-        e.op(0x1b)
+        e.op(op::I64_LT_U);
+        e.select()
     }
 }
 
 fn fp(e: &mut Em, r: usize, k: u8, dbl: bool) {
     e.v(r);
-    e.simd(if dbl { 0x21 } else { 0x1f });
+    e.simd(if dbl { simd::F64X2_EXTRACT_LANE } else { simd::F32X4_EXTRACT_LANE });
     e.op(k)
 }
 fn fp_put(e: &mut Em, k: u8, dbl: bool) {
-    e.simd(if dbl { 0x22 } else { 0x20 });
+    e.simd(if dbl { simd::F64X2_REPLACE_LANE } else { simd::F32X4_REPLACE_LANE });
     e.op(k)
 }
 
@@ -759,26 +750,23 @@ fn fixed(e: &mut Em, i: u32, s: usize, shift: usize) -> bool {
         if to_fp {
             lane(e, n, s, k, u != 0);
             if !dbl {
-                e.op(0xa7)
+                e.op(op::I32_WRAP_I64)
             }
-            e.op(if dbl { 0xb9 } else { 0xb2 } + u);
+            e.op(if dbl { op::F64_CONVERT_I64_S } else { op::F32_CONVERT_I32_S } + u);
         } else {
             fp(e, n, k, dbl)
         }
         if dbl {
-            e.op(0x44);
-            e.ops(&scale.to_le_bytes())
+            e.f64c(scale)
         } else {
-            e.op(0x43);
-            e.ops(&(scale as f32).to_le_bytes())
+            e.f32c(scale as f32)
         }
-        e.fop(dbl, 0x94);
+        e.fop(dbl, op::F32_MUL);
         if to_fp {
             fp_put(e, k, dbl)
         } else {
-            e.op(0xfc);
-            e.op(if dbl { 6 } else { 0 } + u);
-            e.simd(if dbl { 0x1e } else { 0x1c });
+            e.trunc_sat(if dbl { 6 } else { 0 } + u);
+            e.simd(if dbl { simd::I64X2_REPLACE_LANE } else { simd::I32X4_REPLACE_LANE });
             e.op(k);
         }
     }
@@ -811,64 +799,66 @@ fn floating(e: &mut Em, i: u32) -> bool {
         e.v(n);
         zero(e);
         let cmp = match (op, u) {
-            (12, true) => 0x46,
-            (12, false) => 0x44,
-            (13, true) => 0x45,
-            (13, false) => 0x41,
-            _ => 0x43,
+            (12, true) => simd::F32X4_GE,
+            (12, false) => simd::F32X4_GT,
+            (13, true) => simd::F32X4_LE,
+            (13, false) => simd::F32X4_EQ,
+            _ => simd::F32X4_LT,
         };
         e.simd(cmp + if dbl { 6 } else { 0 });
     } else if same && (three == 29 && u || scalar && three == 28 && (u || !hi)) {
         e.v(n);
         if three == 29 {
-            e.simd(if dbl { 0xec } else { 0xe0 })
+            e.simd(if dbl { simd::F64X2_ABS } else { simd::F32X4_ABS })
         }
         e.v(m);
         if three == 29 {
-            e.simd(if dbl { 0xec } else { 0xe0 })
+            e.simd(if dbl { simd::F64X2_ABS } else { simd::F32X4_ABS })
         }
         e.simd(
             if !u {
-                0x41
+                simd::F32X4_EQ
             } else if hi {
-                0x44
+                simd::F32X4_GT
             } else {
-                0x46
+                simd::F32X4_GE
             } + if dbl { 6 } else { 0 },
         );
     } else if same && three == 26 && u && hi && !scalar {
         e.v(n);
         e.v(m);
-        e.simd(if dbl { 0xf1 } else { 0xe5 });
-        e.simd(if dbl { 0xec } else { 0xe0 });
+        e.simd(if dbl { simd::F64X2_SUB } else { simd::F32X4_SUB });
+        e.simd(if dbl { simd::F64X2_ABS } else { simd::F32X4_ABS });
     } else if same && three == 25 && !u && !scalar || indexed {
         // FMLA/FMLS use the same relaxed SIMD operations as scalar FMADD.
         e.v(n);
         if indexed {
             let k = ((i >> 11) & 1) as u8;
             fp(e, m, if dbl { k } else { 2 * k + (((i >> 21) & 1) as u8) }, dbl);
-            e.simd(if dbl { 0x14 } else { 0x13 });
+            e.simd(if dbl { simd::F64X2_SPLAT } else { simd::F32X4_SPLAT });
         } else {
             e.v(m)
         }
         e.v(d);
-        e.simd(if dbl { 0x107 } else { 0x105 } + u32::from(if indexed { op & 15 == 5 } else { hi }));
+        e.simd(
+            if dbl { simd::F64X2_RELAXED_MADD } else { simd::F32X4_RELAXED_MADD }
+                + u32::from(if indexed { op & 15 == 5 } else { hi }),
+        );
     } else if misc && (matches!(op, 24..=26) || op == 27 && !hi || op == 28 && !hi) {
         // FRINT and rounded FP-to-integer conversions.
         zero(e);
         for k in 0..count {
             fp(e, n, k, dbl);
             match (op, u, hi) {
-                (24, true, _) | (28, _, _) => super::round_away(e, dbl),
-                (24 | 26, _, false) | (25, true, _) => e.fop(dbl, 0x90),
-                (24 | 26, _, true) => e.fop(dbl, 0x8d),
-                (25 | 27, _, false) => e.fop(dbl, 0x8e),
-                _ => e.fop(dbl, 0x8f),
+                (24, true, _) | (28, _, _) => round_away(e, dbl),
+                (24 | 26, _, false) | (25, true, _) => e.fop(dbl, op::F32_NEAREST),
+                (24 | 26, _, true) => e.fop(dbl, op::F32_CEIL),
+                (25 | 27, _, false) => e.fop(dbl, op::F32_FLOOR),
+                _ => e.fop(dbl, op::F32_TRUNC),
             }
             if op >= 26 {
-                e.op(0xfc);
-                e.op(if dbl { 6 } else { 0 } + u as u8);
-                e.simd(if dbl { 0x1e } else { 0x1c });
+                e.trunc_sat(if dbl { 6 } else { 0 } + u as u8);
+                e.simd(if dbl { simd::I64X2_REPLACE_LANE } else { simd::I32X4_REPLACE_LANE });
                 e.op(k);
             } else {
                 fp_put(e, k, dbl)
@@ -879,7 +869,7 @@ fn floating(e: &mut Em, i: u32) -> bool {
         zero(e);
         for k in 0..2 {
             fp(e, n, k + if op == 23 && q { 2 } else { 0 }, op == 22);
-            e.op(if op == 22 { 0xb6 } else { 0xbb });
+            e.op(if op == 22 { op::F32_DEMOTE_F64 } else { op::F64_PROMOTE_F32 });
             fp_put(e, k, op == 23)
         }
         if op == 22 {
@@ -921,7 +911,7 @@ fn floating(e: &mut Em, i: u32) -> bool {
                     fp(e, m, k, dbl)
                 }
                 if same && three == 26 {
-                    e.fop(dbl, 0x92)
+                    e.fop(dbl, op::F32_ADD)
                 } else {
                     minmax(e, dbl, num, hi)
                 }
@@ -932,9 +922,9 @@ fn floating(e: &mut Em, i: u32) -> bool {
         return false;
     }
     if scalar && !dbl {
-        e.simd(0x1b);
+        e.simd(simd::I32X4_EXTRACT_LANE);
         e.op(0);
-        e.op(0xad);
+        e.op(op::I64_EXTEND_I32_U);
         e.setdbits(d)
     } else {
         e.setvq(q && !scalar, d)
@@ -943,36 +933,36 @@ fn floating(e: &mut Em, i: u32) -> bool {
 }
 
 fn minmax(e: &mut Em, dbl: bool, num: bool, min: bool) {
-    let op = if min { 0x96 } else { 0x97 };
+    let op = if min { op::F32_MIN } else { op::F32_MAX };
     if !num {
         e.fop(dbl, op);
         return;
     }
     // Numeric min/max ignores a quiet NaN. A signalling NaN must still
     // participate in the operation and be quieted.
-    let ty = if dbl { super::F64 } else { super::F32 };
+    let ty = if dbl { F64 } else { F32 };
     let a = e.tmp(ty);
     let b = e.tmp(ty);
     e.lset(b);
     e.lset(a);
     let quiet = |e: &mut Em, r| {
         e.lget(r);
-        e.fop(dbl, 0x8b);
+        e.fop(dbl, op::F32_ABS);
         if dbl {
-            e.op(0xbd);
+            e.op(op::I64_REINTERPRET_F64);
             e.i64c(0x7ff8_0000_0000_0000);
-            e.op(0x5a)
+            e.op(op::I64_GE_U)
         } else {
-            e.op(0xbc);
+            e.op(op::I32_REINTERPRET_F32);
             e.i32c(0x7fc0_0000);
-            e.op(0x4f)
+            e.op(op::I32_GE_U)
         }
     };
     for (x, y) in [(a, b), (b, a)] {
         e.lget(y);
         e.lget(x);
         quiet(e, x);
-        e.op(0x1b)
+        e.select()
     }
     e.fop(dbl, op)
 }

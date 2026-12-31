@@ -1,0 +1,18 @@
+# The translator core is a pure function of its input: files, the environment and the clock belong to the command line
+# (crates/tiru/src/main.rs, which allows them).
+disallowed-methods = [
+    { path = "std::env::var", reason = "add a field to Config" },
+    { path = "std::env::var_os", reason = "add a field to Config" },
+    { path = "std::env::vars", reason = "add a field to Config" },
+    { path = "std::env::args", reason = "add a field to Config" },
+    { path = "std::env::args_os", reason = "add a field to Config" },
+    { path = "std::fs::read", reason = "take the bytes as an argument" },
+    { path = "std::fs::read_to_string", reason = "take the text as an argument" },
+    { path = "std::fs::write", reason = "return the bytes" },
+    { path = "std::fs::File::open", reason = "take the bytes as an argument" },
+    { path = "std::fs::File::create", reason = "return the bytes" },
+    { path = "std::fs::create_dir_all", reason = "return the bytes" },
+    { path = "std::fs::remove_file", reason = "return the bytes" },
+    { path = "std::time::Instant::now", reason = "use Config::clock" },
+    { path = "std::time::SystemTime::now", reason = "the output must be reproducible" },
+]

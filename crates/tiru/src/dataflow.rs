@@ -1,0 +1,514 @@
+//! Which registers must move between Wasm locals and the register file, and where.
+//!
+//! Inside a function, guest registers live in Wasm locals. At calls, returns and system calls, the callee or the host
+//! sees them in globals (the register file). Register sets are bit masks, numbered as in `lift`.
+use crate::lift::{Ctl, FLAGS, NREG, R_VHI, R_VLO};
+use crate::reentry::Unit;
+use crate::scan::Info;
+use crate::types::{Callee, Edge, Func, TableSrc, Term};
+use crate::Prog;
+use std::collections::{HashMap, HashSet};
+
+const X30: u128 = 1 << 30;
+/// x0-x5 and x8
+const SVC_ARGS: u128 = 0x13F;
+const ALLREGS: u128 = ((1u128 << NREG) - 1) & !FLAGS;
+/// caller-saved temporaries that the standard ABI never passes between functions: x9-x17, v16-v31 (both halves)
+pub(crate) const TEMPS: u128 = (0x1FF << 9) | (0xFFFF << (R_VLO + 16)) | (0xFFFF << (R_VHI + 16));
+/// registers a callee may legitimately change for its caller: x0-x8, x16, x17, v0-v7
+const RET_REGS: u128 = 0x1FF | (3 << 16) | (0xFF << R_VLO) | (0xFF << R_VHI);
+
+/// LLVM's machine outliner can pass NZCV in either direction across a BL. This is the demand for flags on the original
+/// CFG, before loop splitting (which itself needs to know whether flags are live).
+#[derive(Default)]
+pub(crate) struct FlagFlow {
+    /// flags that a function reads before it sets them, and flags that its callers read after it returns
+    pub(crate) inputs: HashMap<u64, u128>,
+    pub(crate) outputs: HashMap<u64, u128>,
+    /// `inputs` of any function called indirectly
+    pub(crate) indirect: u128,
+}
+
+impl FlagFlow {
+    pub(crate) fn input(&self, t: u64) -> u128 {
+        self.inputs.get(&t).copied().unwrap_or(0)
+    }
+
+    /// `taken`: the functions that indirect calls can reach
+    pub(crate) fn analyze<'a>(funcs: &[Func], taken: &HashSet<u64>, info: impl Fn(u64) -> &'a Info) -> Self {
+        // One node per function's return value, then one per block entry. The last two nodes join the inputs and
+        // outputs of possible indirect targets. Edges point from a use back to its source. A setter cuts the chain,
+        // even if it also reads flags (CCMP).
+        let mut count = funcs.len();
+        let mut nodes = HashMap::new();
+        for (k, f) in funcs.iter().enumerate() {
+            nodes.insert(f.entry, (count, k));
+            count += f.blocks.len();
+        }
+        let indirect = (count, count + 1);
+        let mut deps = vec![Vec::new(); count + 2];
+        let mut live = vec![0u128; count + 2];
+        for f in funcs {
+            let (base, ret) = nodes[&f.entry];
+            if taken.contains(&f.entry) {
+                deps[base].push(indirect.0);
+                deps[indirect.1].push(ret);
+            }
+            for (bi, b) in f.blocks.iter().enumerate() {
+                let mut src = Some(base + bi);
+                for a in b.insns() {
+                    let i = info(a);
+                    if let Some(s) = src {
+                        live[s] |= i.uses & FLAGS
+                    }
+                    if i.defs & FLAGS != 0 {
+                        src = None
+                    }
+                    let (entry, output) = match i.ctl {
+                        Ctl::Call(t) => nodes.get(&t).copied().unwrap_or(indirect),
+                        Ctl::CallReg(_) => indirect,
+                        _ => continue,
+                    };
+                    deps[entry].extend(src);
+                    src = Some(output);
+                }
+                for &j in &b.succs {
+                    deps[base + j].extend(src)
+                }
+                // A tail call consumes the current flags and returns directly to our caller. Propagate return demand
+                // even when the tail caller has set flags itself.
+                let mut tail = |(entry, output): (usize, usize)| {
+                    deps[entry].extend(src);
+                    deps[ret].push(output);
+                };
+                match &b.term {
+                    Term::Ret(_) => deps[ret].extend(src),
+                    Term::IndTail(_) | Term::Table { .. } => tail(indirect),
+                    term => {
+                        let targets = term.edges().filter_map(Edge::tail_address);
+                        targets.filter_map(|t| nodes.get(&t).copied()).for_each(tail)
+                    }
+                }
+            }
+        }
+        let mut work: Vec<_> = (0..live.len()).filter(|&i| live[i] != 0).collect();
+        while let Some(i) = work.pop() {
+            for &j in &deps[i] {
+                if live[i] & !live[j] != 0 {
+                    live[j] |= live[i];
+                    work.push(j)
+                }
+            }
+        }
+        let mut flow = Self { indirect: live[indirect.0], ..Self::default() };
+        for (t, (entry, ret)) in nodes {
+            if live[entry] != 0 {
+                flow.inputs.insert(t, live[entry]);
+            }
+            if live[ret] != 0 {
+                flow.outputs.insert(t, live[ret]);
+            }
+        }
+        flow
+    }
+}
+
+/// What a call to a function may do to the register globals. At a direct call the caller stores only dirty registers
+/// the callee reads, reloads only registers it writes, and keeps the rest in locals across the call.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Summary {
+    /// registers whose values at the call it may observe (its live-ins, transitively through the functions it calls and
+    /// tail-calls)
+    reads: u128,
+    /// registers it may store (its definitions, transitively)
+    writes: u128,
+}
+
+impl Summary {
+    /// anything that can reach an indirect branch, a system call or an unknown target
+    const ALL: Summary = Summary { reads: ALLREGS, writes: ALLREGS };
+}
+
+/// the summaries of all units, by Wasm function index
+pub(crate) struct Summaries {
+    /// index of the first unit
+    first: u32,
+    of: Vec<Summary>,
+}
+
+/// where registers are stored to and loaded from the register file
+#[derive(Default)]
+pub(crate) struct Flow {
+    /// per call or system call: stores before it, loads after it
+    pub(crate) flush: HashMap<u64, u128>,
+    pub(crate) reload: HashMap<u64, u128>,
+    /// per block: stores at its end on every path, and stores only before it leaves the function
+    pub(crate) end_flush: Vec<u128>,
+    pub(crate) term_flush: Vec<u128>,
+    /// per block: registers live after its terminator (only the flags matter)
+    pub(crate) live_out: Vec<u128>,
+    /// loads at the function's entry
+    pub(crate) entry_load: u128,
+    /// per block: what a re-entry from its back-edge to the loop header stores
+    pub(crate) reentry_flush: Vec<u128>,
+    /// flags are live at that header; a re-entry cannot pass them
+    pub(crate) flags_at_header: bool,
+}
+
+/// the inputs of `Flow::analyze`, and what follows from them directly
+struct Analysis<'a> {
+    prog: &'a Prog<'a>,
+    f: &'a Func,
+    header: Option<usize>,
+    summaries: Option<&'a Summaries>,
+    preds: Vec<Vec<usize>>,
+    /// registers whose dirtiness is tracked (stored to globals at synchronisation points)
+    tracked: u128,
+}
+
+/// iterate to the fixpoint
+fn until_stable(mut round: impl FnMut() -> bool) {
+    while round() {}
+}
+fn update(slot: &mut u128, value: u128) -> bool {
+    std::mem::replace(slot, value) != value
+}
+
+impl Flow {
+    /// `header`: the block whose back-edges re-enter the function, if it starts with `Term::Resume`.
+    ///
+    /// `outputs`: when computing a summary, treat every possible output as live at each exit. A register written only on
+    /// some paths needs its old value in the globals for the other paths. Actual emission leaves those untouched
+    /// globals alone.
+    pub(crate) fn analyze(
+        prog: &Prog,
+        f: &Func,
+        header: Option<usize>,
+        summaries: Option<&Summaries>,
+        outputs: u128,
+    ) -> Flow {
+        let tracked = if prog.cfg.trust_abi { ALLREGS & !TEMPS } else { ALLREGS };
+        let analysis = Analysis { prog, f, header, summaries, preds: f.preds(), tracked };
+        let mut flow = Flow::default();
+        analysis.stores(&mut flow);
+        analysis.stores_at_exits(&mut flow);
+        let live_in = analysis.loads(&mut flow, outputs);
+        flow.entry_load = live_in[0];
+        if let Some(h) = header {
+            let dirty = analysis.may_dirty(&flow);
+            flow.reentry_flush =
+                flow.term_flush.iter().zip(dirty).map(|(flush, dirty)| flush & (dirty | live_in[h])).collect();
+            flow.flags_at_header = live_in[h] & FLAGS != 0
+        }
+        flow
+    }
+
+    /// ablation: store and reload every register the function touches at every call
+    pub(crate) fn flush_everything(&mut self, prog: &Prog, f: &Func) {
+        let infos = f.blocks.iter().flat_map(|b| b.insns()).map(|a| prog.text.info(a));
+        let all = infos.fold(X30, |all, i| all | (i.uses | i.defs) & !FLAGS);
+        let sets = self.flush.values_mut().chain(self.reload.values_mut()).chain(&mut self.term_flush);
+        for set in sets.chain([&mut self.entry_load]) {
+            *set = all | *set & FLAGS
+        }
+        self.end_flush.fill(0);
+    }
+}
+
+impl Analysis<'_> {
+    /// what a direct call to `t` may read and write
+    fn callee(&self, t: u64) -> Summary {
+        match (self.summaries, self.prog.index.get(&t)) {
+            (Some(s), Some(&i)) => s.of[(i - s.first) as usize],
+            _ => Summary::ALL,
+        }
+    }
+
+    /// Forward: a register is dirty at a block's entry only if it is dirty on every incoming edge (or on any edge, with
+    /// lazy flushing). Fills in `flush`, `end_flush` and `term_flush`.
+    fn stores(&self, flow: &mut Flow) {
+        let blocks = &self.f.blocks;
+        let n = blocks.len();
+        let lazy = self.prog.cfg.lazy_flush;
+        let meet = |sets: &mut dyn Iterator<Item = u128>| {
+            if lazy {
+                sets.fold(0, |all, s| all | s)
+            } else {
+                sets.fold(ALLREGS, |all, s| all & s)
+            }
+        };
+        let mut dirty_in = vec![if lazy { 0 } else { ALLREGS }; n];
+        dirty_in[0] = 0;
+        let mut dirty_out = vec![0u128; n];
+        until_stable(|| {
+            for (bi, b) in blocks.iter().enumerate() {
+                let mut dirty = dirty_in[bi] & self.tracked;
+                for a in b.body() {
+                    let inf = self.prog.text.info(a);
+                    match inf.ctl {
+                        // a direct call stores what the callee may read; what it neither reads nor writes stays dirty
+                        Ctl::Call(t) => {
+                            let callee = self.callee(t);
+                            dirty |= X30;
+                            flow.flush.insert(a, dirty & callee.reads | self.prog.flags.input(t));
+                            dirty &= !callee.reads & !callee.writes & self.tracked
+                        }
+                        Ctl::CallReg(_) => {
+                            flow.flush.insert(a, dirty | X30 | self.prog.flags.indirect);
+                            dirty = 0
+                        }
+                        Ctl::Svc => {
+                            flow.flush.insert(a, dirty | FLAGS);
+                            dirty = 0
+                        }
+                        _ => dirty |= inf.defs & self.tracked,
+                    }
+                }
+                dirty_out[bi] = dirty;
+            }
+            let mut changed = false;
+            for (s, (dirty, preds)) in dirty_in.iter_mut().zip(&self.preds).enumerate().skip(1) {
+                // The resume edge into the loop header counts as dirty-everything, so the header keeps the dirty set it
+                // has without that edge (on the resume path these registers come freshly loaded from globals).
+                let resumes = |p: usize| p == 0 && self.header == Some(s);
+                let mut edges = preds.iter().filter(|&&p| !resumes(p)).map(|&p| dirty_out[p]);
+                changed |= update(dirty, meet(&mut edges))
+            }
+            changed
+        });
+        for (b, dirty) in blocks.iter().zip(dirty_out) {
+            let kept = b.succs.iter().fold(ALLREGS, |kept, &s| kept & dirty_in[s]);
+            flow.end_flush.push(dirty & !kept);
+            flow.term_flush.push(dirty & kept)
+        }
+    }
+
+    /// additional stores where control leaves the function
+    fn stores_at_exits(&self, flow: &mut Flow) {
+        let (f, flags) = (self.f, &self.prog.flags);
+        if self.prog.cfg.trust_abi {
+            // a jump into code shared with another function is not a call: temporaries may be live across it
+            let shares_code = |e: Edge| match e {
+                Edge::Tail(Callee::Guest(t)) => !self.prog.seeds.true_entries.contains(&t),
+                Edge::Tail(Callee::LoopFn) => true,
+                _ => false,
+            };
+            let defs = f.blocks.iter().flat_map(|b| b.insns()).fold(0, |all, a| all | self.prog.text.info(a).defs);
+            for (b, flush) in f.blocks.iter().zip(&mut flow.term_flush) {
+                if matches!(b.term, Term::Jump(_) | Term::Cond(..)) && b.term.edges().any(shares_code) {
+                    *flush |= defs & TEMPS
+                }
+            }
+        }
+        // a flag crosses a boundary only if some path reads it before the next setter
+        for (b, flush) in f.blocks.iter().zip(&mut flow.term_flush) {
+            *flush |= match &b.term {
+                Term::Ret(_) => flags.outputs.get(&f.entry).copied().unwrap_or(0),
+                Term::IndTail(_) | Term::Table { .. } => flags.indirect,
+                term => term.edges().filter_map(Edge::tail_address).fold(0, |all, t| all | flags.input(t)),
+            }
+        }
+    }
+
+    /// Backward: liveness. Fills in `reload` and `live_out`; returns the live registers at each block's entry.
+    fn loads(&self, flow: &mut Flow, outputs: u128) -> Vec<u128> {
+        let blocks = &self.f.blocks;
+        let returned = if self.prog.cfg.trust_abi { RET_REGS } else { ALLREGS };
+        let mut live_in = vec![0u128; blocks.len()];
+        flow.live_out = vec![0; blocks.len()];
+        until_stable(|| {
+            let mut changed = false;
+            for (bi, b) in blocks.iter().enumerate().rev() {
+                let next = b.succs.iter().fold(0, |live, &s| live | live_in[s]);
+                let exit = flow.term_flush[bi] | outputs;
+                flow.live_out[bi] = next | exit & FLAGS;
+                let exit_by = |tail: bool| if tail { exit } else { 0 };
+                let mut live = flow.end_flush[bi]
+                    | match &b.term {
+                        Term::Ret(r) | Term::IndTail(r) => exit | (1 << r),
+                        Term::Table { src: TableSrc::Reg(r), .. } => next | exit | (1 << r),
+                        Term::Table { src: TableSrc::Shared, .. } => next | exit,
+                        Term::TableJump(r, e) => next | exit_by(e.is_tail()) | (1 << r),
+                        Term::Jump(e) => next | exit_by(e.is_tail()),
+                        Term::Cond(x, y) => {
+                            next | exit_by(x.is_tail() || y.is_tail()) | self.prog.text.info(b.last()).uses
+                        }
+                        Term::Resume(_) | Term::Switch(_) => next,
+                        Term::Trap | Term::Halt => 0,
+                    };
+                for a in b.body().rev() {
+                    let inf = self.prog.text.info(a);
+                    match inf.ctl {
+                        Ctl::Call(t) => {
+                            let written = returned & self.callee(t).writes | FLAGS;
+                            flow.reload.insert(a, live & written);
+                            live = live & !written | flow.flush[&a] & !X30
+                        }
+                        Ctl::CallReg(r) => {
+                            let written = returned | FLAGS;
+                            flow.reload.insert(a, live & written);
+                            live = live & !written | flow.flush[&a] & !X30 | (1 << r)
+                        }
+                        Ctl::Svc => {
+                            flow.reload.insert(a, live & 1);
+                            live = live & !1 | flow.flush[&a] | SVC_ARGS
+                        }
+                        _ => live = inf.uses | live & !inf.defs,
+                    }
+                }
+                changed |= update(&mut live_in[bi], live)
+            }
+            changed
+        });
+        live_in
+    }
+
+    /// Forward: per block, the registers really written since their last store when it ends (their locals are current).
+    /// A re-entry stores these and the ones live at the header (current because live). Registers counted dirty only
+    /// through the resume edge and dead at the header may hold stale values and are left alone.
+    fn may_dirty(&self, flow: &Flow) -> Vec<u128> {
+        let blocks = &self.f.blocks;
+        let mut dirty_in = vec![0u128; blocks.len()];
+        let mut dirty_out = vec![0u128; blocks.len()];
+        until_stable(|| {
+            let mut changed = false;
+            for (bi, b) in blocks.iter().enumerate() {
+                let mut dirty = dirty_in[bi];
+                for a in b.body() {
+                    let inf = self.prog.text.info(a);
+                    match inf.ctl {
+                        Ctl::Call(t) => {
+                            let callee = self.callee(t);
+                            dirty = (dirty | X30) & !callee.reads & !callee.writes & self.tracked
+                        }
+                        Ctl::CallReg(_) | Ctl::Svc => dirty = 0,
+                        _ => dirty |= inf.defs & self.tracked,
+                    }
+                }
+                changed |= update(&mut dirty_out[bi], dirty & !flow.end_flush[bi])
+            }
+            for (preds, dirty) in self.preds.iter().zip(&mut dirty_in) {
+                changed |= update(dirty, preds.iter().fold(0, |all, &p| all | dirty_out[p]))
+            }
+            changed
+        });
+        dirty_out
+    }
+}
+
+/// what a unit does by itself: registers it writes, units it calls or tail-calls, and whether it can go anywhere else
+struct Effects {
+    defs: u128,
+    callees: Vec<usize>,
+    unknown: bool,
+}
+
+impl Effects {
+    fn of(prog: &Prog, u: &Unit, first: u32) -> Effects {
+        let mut e = Effects { defs: 0, callees: Vec::new(), unknown: false };
+        for b in &u.f.blocks {
+            for a in b.insns() {
+                let inf = prog.text.info(a);
+                e.defs |= inf.defs;
+                // a system call gets its arguments as Wasm parameters and returns x0; the host reads no register globals
+                // (only for the message after a trap)
+                match inf.ctl {
+                    Ctl::Call(t) => {
+                        e.defs |= X30;
+                        e.call(prog.index.get(&t), first)
+                    }
+                    Ctl::Svc => e.defs |= 1,
+                    Ctl::CallReg(_) => e.unknown = true,
+                    _ => {}
+                }
+                e.unknown |= !inf.ok
+            }
+            match &b.term {
+                // a resolved, bounded jump table falls back to an indirect jump only for its targets outside the
+                // function (other functions' entries); anything else may go anywhere
+                Term::Table { .. } => match prog.tables.sites.get(&b.last()).filter(|t| t.bounded && !b.is_synthetic())
+                {
+                    Some(t) => {
+                        let outside = |t: &&u64| !u.f.blocks.iter().any(|b| b.start == **t);
+                        for t in t.targets.iter().filter(outside) {
+                            e.call(prog.index.get(t), first)
+                        }
+                    }
+                    None => e.unknown = true,
+                },
+                Term::IndTail(_) | Term::Trap => e.unknown = true,
+                term => {
+                    for edge in term.edges() {
+                        match edge {
+                            Edge::Tail(Callee::Guest(t)) => e.call(prog.index.get(&t), first),
+                            Edge::Tail(Callee::LoopFn) => e.call(u.loop_fn.as_ref(), first),
+                            Edge::Blk(_) | Edge::Via(..) => {}
+                        }
+                    }
+                }
+            }
+        }
+        e.callees.sort_unstable();
+        e.callees.dedup();
+        e.callees.retain(|&k| k != (u.idx - first) as usize);
+        e.defs &= ALLREGS;
+        e
+    }
+    fn call(&mut self, index: Option<&u32>, first: u32) {
+        match index {
+            Some(i) => self.callees.push((i - first) as usize),
+            None => self.unknown = true,
+        }
+    }
+}
+
+impl Summaries {
+    /// `writes` is a plain closure over the call graph; `reads` is the least fixpoint of "live-ins under the current
+    /// summaries, plus the callees' reads", recomputing a unit's dataflow whenever a callee's summary grows
+    pub(crate) fn new(prog: &Prog, units: &[Unit]) -> Summaries {
+        let n = units.len();
+        let first = units.first().map_or(0, |u| u.idx);
+        let effects: Vec<Effects> = units.iter().map(|u| Effects::of(prog, u, first)).collect();
+        let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (k, e) in effects.iter().enumerate() {
+            for &c in &e.callees {
+                callers[c].push(k)
+            }
+        }
+        let own = |e: &Effects| if e.unknown { Summary::ALL } else { Summary { reads: 0, writes: e.defs } };
+        let mut s = Summaries { first, of: effects.iter().map(own).collect() };
+        until_stable(|| {
+            let mut changed = false;
+            for (k, e) in effects.iter().enumerate() {
+                let writes = e.callees.iter().fold(s.of[k].writes, |all, &c| all | s.of[c].writes);
+                changed |= update(&mut s.of[k].writes, writes)
+            }
+            changed
+        });
+        let mut queued = vec![true; n];
+        let mut work: Vec<usize> = (0..n).rev().collect();
+        while let Some(k) = work.pop() {
+            queued[k] = false;
+            if s.of[k].reads == ALLREGS {
+                continue;
+            }
+            let flow = Flow::analyze(prog, &units[k].f, units[k].header, Some(&s), s.of[k].writes);
+            let own = s.of[k].reads | flow.entry_load & ALLREGS;
+            let reads = effects[k].callees.iter().fold(own, |all, &c| all | s.of[c].reads);
+            if update(&mut s.of[k].reads, reads) {
+                for &c in &callers[k] {
+                    if !std::mem::replace(&mut queued[c], true) {
+                        work.push(c)
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    /// how many functions have a precise summary, for `Debug::summaries`
+    pub(crate) fn describe(&self) -> String {
+        let all = self.of.iter().filter(|s| **s == Summary::ALL).count();
+        format!("SUMM units={} all={all}\n", self.of.len())
+    }
+}

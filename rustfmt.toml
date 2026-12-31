@@ -1,0 +1,3 @@
+# Wide lines: the decoder and emitter read best with one decoded form per line.
+max_width = 120
+use_small_heuristics = "Max"

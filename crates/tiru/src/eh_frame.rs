@@ -144,7 +144,7 @@ impl Cie {
         let augmentation = r.r.cstr()?;
         r.r.uleb128()?; // code alignment
         r.r.sleb128()?; // data alignment
-        // return address register
+                        // return address register
         if version == 1 {
             r.r.skip(1)?;
         } else {
@@ -197,13 +197,7 @@ pub(crate) fn landing_pads(elf: &Elf, start: u64, end: u64) -> Vec<LandingPad> {
     out
 }
 
-fn read_call_sites(
-    elf: &Elf,
-    lsda: u64,
-    func: u64,
-    budget: &mut u64,
-    out: &mut Vec<LandingPad>,
-) -> Result<(), Error> {
+fn read_call_sites(elf: &Elf, lsda: u64, func: u64, budget: &mut u64, out: &mut Vec<LandingPad>) -> Result<(), Error> {
     let Some(bytes) = elf.segment_from(lsda) else { return Ok(()) };
     let mut r = AddrReader::new(bytes, lsda);
     let enc = r.r.u8()?;

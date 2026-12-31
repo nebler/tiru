@@ -146,10 +146,7 @@ mod tests {
         assert_eq!(u(&[0xe5, 0x8e, 0x26]), Ok(624_485));
         assert_eq!(u(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]), Ok(u64::MAX));
         // a 65th bit, an 11-byte encoding, and an encoding cut off by the end of the input
-        assert_eq!(
-            u(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]),
-            Err(Error::Leb128 { offset: 0 })
-        );
+        assert_eq!(u(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]), Err(Error::Leb128 { offset: 0 }));
         assert_eq!(u(&[0x80; 32]), Err(Error::Leb128 { offset: 0 }));
         assert!(matches!(u(&[0x80, 0x80]), Err(Error::Truncated { .. })));
         let s = |b: &[u8]| BinaryReader::new(b).sleb128();

@@ -8,7 +8,7 @@ extern "C" {
 }
 
 #[no_mangle]
-pub fn input(len: usize) -> *mut u8 {
+extern "C" fn input(len: usize) -> *mut u8 {
     INPUT.with_borrow_mut(|bytes| {
         bytes.resize(len, 0);
         bytes.as_mut_ptr()
@@ -16,10 +16,10 @@ pub fn input(len: usize) -> *mut u8 {
 }
 
 #[no_mangle]
-pub fn compile(cooperative: u32) {
-    let opts = super::Opts { cooperative: cooperative != 0, ..super::defaults() };
+extern "C" fn compile(cooperative: u32) {
+    let cfg = crate::Config { cooperative: cooperative != 0, ..Default::default() };
     // the page checks the file before it calls; an error it did not foresee traps, which it reports as a failure
-    let out = match super::translate(&INPUT.take(), opts, true, false, false, "") {
+    let out = match crate::translate(&INPUT.take(), &cfg) {
         Ok(out) => out,
         Err(e) => panic!("{e}"),
     };

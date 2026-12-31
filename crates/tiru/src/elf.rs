@@ -226,6 +226,11 @@ impl<'a> Elf<'a> {
         self.segs.iter().map(|s| s.vaddr + s.memsz).max().unwrap_or(0)
     }
 
+    /// Position-independent files (shared objects, PIEs) and dynamically linked executables are loaded by the guest's own
+    /// dynamic linker at a base chosen at run time.
+    pub(crate) fn is_relocatable(&self) -> bool {
+        self.etype == ET_DYN || self.interp
+    }
     /// relocations, not pointers found in the data, say where addresses are stored
     pub(crate) fn has_relocations(&self) -> bool {
         self.etype == ET_DYN || self.has_dynamic
