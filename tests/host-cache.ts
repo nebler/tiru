@@ -67,17 +67,38 @@ printf '{"entry":0,"brk":0,"pic":true,"tbase":1048576,"payload":"%s","cov":"%s",
     process.chdir(prevCwd);
   }
 
-  // 3. Translator-affecting env vars (TIRU_COV) produce distinct cache keys and are forwarded
+  // 3. Translator-affecting env vars (TIRU_COV) hash file CONTENTS (I10) and are forwarded
+  const covFile = path.join(tmp, "cov.txt");
+  fs.writeFileSync(covFile, "0x1000\n");
   const covCache = new ModuleCache(cacheDir, fakeTiru, {
     PATH: process.env.PATH,
-    TIRU_COV: "1",
+    TIRU_COV: covFile,
   });
   const eNorm = cache.entry(elfA, "x");
-  const eCov = covCache.entry(elfA, "x");
-  assert.notEqual(eNorm.wasm, eCov.wasm);
-  assert.notEqual(eNorm.json, eCov.json);
+  const eCov1 = covCache.entry(elfA, "x");
+  assert.notEqual(eNorm.wasm, eCov1.wasm);
+  assert.notEqual(eNorm.json, eCov1.json);
   const gmCov = covCache.load(elfA, "/same/path/libfoo.so");
-  assert.equal((gmCov.meta as unknown as Record<string, string>).cov, "1");
+  assert.equal((gmCov.meta as unknown as Record<string, string>).cov, covFile);
+  // Changing the contents of the TIRU_COV file at the same path MUST produce a new cache key!
+  fs.writeFileSync(covFile, "0x2000\n");
+  const eCov2 = covCache.entry(elfA, "x");
+  assert.notEqual(eCov1.wasm, eCov2.wasm);
+
+  // 3b. Failed translation and invalid JSON clean up temp .wasm files
+  const badTiru = path.join(tmp, "bad-tiru.sh");
+  fs.writeFileSync(
+    badTiru,
+    `#!/bin/sh
+out="$3"
+printf 'partial' > "$out"
+echo "not-json"
+`,
+    { mode: 0o755 },
+  );
+  const badCache = new ModuleCache(cacheDir, badTiru, { PATH: process.env.PATH });
+  assert.throws(() => badCache.load(Buffer.from("BAD_JSON_ELF"), "/bad.so"));
+  assert(!fs.readdirSync(cacheDir).some((f) => f.endsWith(".tmp")), "failed finish left temp files behind");
 
   // 4. prune() deletes entries from other tiru builds while keeping current entries & ignoring .tmp files
   const staleHash = "0".repeat(64);
@@ -93,7 +114,7 @@ printf '{"entry":0,"brk":0,"pic":true,"tbase":1048576,"payload":"%s","cov":"%s",
   assert(!fs.existsSync(staleJson));
   assert(fs.existsSync(inflightTmp), "prune must not delete in-flight .tmp files");
   assert(fs.existsSync(eNorm.wasm), "prune must keep current stamp entries");
-  assert(fs.existsSync(eCov.wasm), "prune must keep current stamp env-tagged entries");
+  assert(fs.existsSync(eCov1.wasm), "prune must keep current stamp env-tagged entries");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

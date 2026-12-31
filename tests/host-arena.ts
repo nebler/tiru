@@ -174,4 +174,38 @@ import { MemFs } from "../host/memfs.ts";
   assert.deepEqual(ran, [2, 3]);
 }
 
+// 5. Failed memory.grow during mmap returns -ENOMEM (not -EINVAL) and rolls back VMA
+{
+  const host = new LinuxHost({ elf: new Uint8Array(0), meta: { entry: 0, brk: 0 }, argv: ["oom"], stdout: () => {} });
+  host.mem = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+  host.u8 = new Uint8Array(host.mem.buffer);
+  host.dv = new DataView(host.mem.buffer);
+  const rc = Number(host.sys(222n, 0n, 4096n, BigInt(abi.PROT_READ | abi.PROT_WRITE), BigInt(abi.MAP_PRIVATE | abi.MAP_ANONYMOUS), -1n, 0n));
+  assert.equal(rc, abi.E.NOMEM);
+  assert.equal(host.mmapAlloc.live().length, 0);
+}
+
+// 6. Nested recursive sleep/spawn drain terminates with Fatal instead of hanging (I5)
+{
+  const host = new LinuxHost({ elf: new Uint8Array(0), meta: { entry: 0, brk: 0 }, argv: ["nest"], stdout: () => {} });
+  host.mem = new WebAssembly.Memory({ initial: 2 });
+  host.u8 = new Uint8Array(host.mem.buffer);
+  host.dv = new DataView(host.mem.buffer);
+  const globals: Record<string, { value: number | bigint }> = {};
+  for (let i = 0; i < 104; i++) globals["g" + i] = { value: i >= 32 && i < 36 ? 0 : 0n };
+  host.dv.setBigInt64(100, 0n, true);
+  host.dv.setBigInt64(108, 1000n, true);
+  host.ex = {
+    ...globals,
+    run() {
+      // Every worker spawns another worker and sleeps!
+      host.sys(220n, 0x100n, 0x2000n, 0n, 0n, 0n, 0n);
+      host.sys(101n, 100n, 0n, 0n, 0n, 0n, 0n);
+      host.sys(93n, 0n, 0n, 0n, 0n, 0n, 0n);
+    },
+  };
+  host.sys(220n, 0x100n, 0x2000n, 0n, 0n, 0n, 0n);
+  assert.throws(() => host.sys(101n, 100n, 0n, 0n, 0n, 0n, 0n), /Nested cooperative thread drain depth exceeded/);
+}
+
 console.log("host-arena.ts: PASS");

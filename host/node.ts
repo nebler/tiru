@@ -18,7 +18,7 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { LinuxHost, type GuestModule, type HostOptions, type FsLike, type Stdin } from "./core.ts";
+import { LinuxHost, resolveConfinedPath, type GuestModule, type HostOptions, type FsLike, type Stdin } from "./core.ts";
 
 const repo = path.resolve(import.meta.dirname, "..");
 
@@ -56,6 +56,16 @@ export class ModuleCache {
       const v = this.envSource[k];
       if (v !== undefined && v !== "") {
         env[k] = v;
+        // TIRU_COV names a file of addresses/probes; hash its contents so editing the file invalidates the key (I10).
+        if (k === "TIRU_COV") {
+          try {
+            if (fs.statSync(v).isFile()) {
+              const contentHash = crypto.createHash("sha256").update(fs.readFileSync(v)).digest("hex");
+              pairs.push(`TIRU_COV_CONTENT=${contentHash}`);
+              continue;
+            }
+          } catch { /* fall back to literal value if not a readable file */ }
+        }
         pairs.push(`${k}=${v}`);
       }
     }
@@ -89,25 +99,29 @@ export class ModuleCache {
     return n;
   }
   /** tiru's command line for a cache miss (writes both .wasm and .json to temp files, then atomically renames) */
-  command(src: string, e: { wasm: string; json: string }): { argv: string[]; finish: (stdout: Buffer | string) => Record<string, number> } {
+  command(src: string, e: { wasm: string; json: string }): { argv: string[]; finish: (stdout: Buffer | string) => Record<string, number>; cleanup: () => void } {
     const uniq = `${process.pid}.${Math.random().toString(36).slice(2)}`;
     const tmpWasm = `${e.wasm}.${uniq}.tmp`;
     const tmpJson = `${e.json}.${uniq}.tmp`;
+    const cleanup = () => {
+      fs.rmSync(tmpWasm, { force: true });
+      fs.rmSync(tmpJson, { force: true });
+    };
     fs.mkdirSync(this.dir, { recursive: true });
     return {
       argv: [src, "-o", tmpWasm],
+      cleanup,
       finish: (out) => {
-        const parsed = JSON.parse(out.toString());
         try {
+          const parsed = JSON.parse(out.toString());
           fs.writeFileSync(tmpJson, out);
           fs.renameSync(tmpWasm, e.wasm);
           fs.renameSync(tmpJson, e.json);
+          return parsed;
         } catch (err) {
-          fs.rmSync(tmpWasm, { force: true });
-          fs.rmSync(tmpJson, { force: true });
+          cleanup();
           throw err;
         }
-        return parsed;
       },
     };
   }
@@ -120,13 +134,17 @@ export class ModuleCache {
       // never passes synthetic names (like "fd3") or unverified relative paths to fs.existsSync.
       const src = path.join(this.dir, `${e.h}.${process.pid}.${Math.random().toString(36).slice(2)}.elf.tmp`);
       fs.writeFileSync(src, elf);
+      const c = this.command(src, e);
       try {
-        const t0 = performance.now(); const c = this.command(src, e);
+        const t0 = performance.now();
         const { env } = this.translatorEnv();
         const r = spawnSync(this.tiru, c.argv, { maxBuffer: 1 << 26, env });
         if (r.error) throw r.error;
         if (r.status !== 0) throw new Error(`tiru failed on ${fsPath || "<anonymous>"}: ${r.stderr}`);
         this.translated.push({ path: fsPath, ms: performance.now() - t0, stats: c.finish(r.stdout) });
+      } catch (err) {
+        c.cleanup();
+        throw err;
       } finally {
         fs.rmSync(src, { force: true });
       }
@@ -140,9 +158,14 @@ export const sysrootMounts = (root: string): Record<string, string> => Object.fr
 /** a program from a root file system (guest path such as /usr/bin/jq), its module from the cache */
 export function rootProgram(root: string, guestPath: string, cache: ModuleCache): Program {
   const absRoot = path.resolve(root);
-  const norm = path.posix.resolve("/", guestPath);
-  const inRoot = path.join(absRoot, norm);
-  const p = guestPath.startsWith("/") ? inRoot : (fs.existsSync(inRoot) ? inRoot : guestPath);
+  let p: string;
+  if (guestPath.startsWith("/")) {
+    // Resolve through the confined walker so symlinks inside root cannot escape to host (I2).
+    p = resolveConfinedPath(nodeFs, absRoot, guestPath, true).hostPath;
+  } else {
+    const inRoot = resolveConfinedPath(nodeFs, absRoot, "/" + guestPath, true).hostPath;
+    p = fs.existsSync(inRoot) ? inRoot : guestPath;
+  }
   const elf = fs.readFileSync(p); const gm = cache.load(elf, p);
   return { mod: gm.mod, meta: gm.meta, elf, root: absRoot, mounts: sysrootMounts(absRoot), loadModule: cache.load };
 }
@@ -187,14 +210,18 @@ function prepareNode(p: Program, o: NodeRunOptions) {
   let cwd: string;
   let allowedDirs = o.extra?.allowedDirs;
   if (resolvedRoot && !unrestricted) {
-    if (o.cwd !== undefined) {
+    if (o.cwd !== undefined && o.cwd !== "/") {
       const absCwd = path.resolve(o.cwd);
       const isInsideRoot = absCwd === resolvedRoot || absCwd.startsWith(resolvedRoot + path.sep);
       if (isInsideRoot) {
-        cwd = "/" + path.relative(resolvedRoot, absCwd).replace(/\\/g, "/");
-      } else {
+        const rel = path.relative(resolvedRoot, absCwd).replace(/\\/g, "/");
+        cwd = rel ? "/" + rel : "/";
+      } else if (absCwd !== "/" && path.parse(absCwd).root !== absCwd) {
+        // Grant only this specific non-root directory; NEVER grant host "/" (fixes C1).
         cwd = absCwd;
         allowedDirs = [...(allowedDirs ?? []), absCwd];
+      } else {
+        cwd = "/";
       }
     } else {
       cwd = "/";
@@ -245,6 +272,7 @@ async function main() {
     const t2 = performance.now(); const c2 = process.cpuUsage();
     const options: NodeRunOptions = {
       argv: [env.TIRU_ARGV0 ?? elfPath, ...gargs],
+      cwd: process.cwd(),
       env: ["PATH=/bin", "HOME=/", "TZ=UTC", "LC_ALL=C", ...(env.TIRU_ENV ? env.TIRU_ENV.split(",") : [])],
       stdin: env.TIRU_STDIN ? { path: path.resolve(env.TIRU_STDIN) } : stdinReader,
       tty: !!env.TIRU_TTY, cpuMonotonic: !!env.TIRU_CPUCLOCK, wallCpu: !!env.TIRU_WALL, stdout, stderr,

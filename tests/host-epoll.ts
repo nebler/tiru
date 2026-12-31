@@ -42,7 +42,7 @@ assert.equal(sys(22, epfd, 200, 0, 0, 0, 0), abi.E.INVAL); // maxevents <= 0
 assert.equal(sys(22, epfd, 0, 4, 0, 0, 0), abi.E.FAULT); // NULL events ptr
 assert.equal(sys(22, epfd, 200, 4, 0, 100, 4), abi.E.INVAL); // wrong sigsetsize
 
-// 3. Pipe + eventfd + regular file level-triggered readiness
+// 3. Regular files return EPERM; pipe + eventfd level-triggered readiness
 assert.equal(sys(59, 64, abi.O_NONBLOCK), 0);
 const pr = host.dv.getInt32(64, true);
 const pw = host.dv.getInt32(68, true);
@@ -52,15 +52,12 @@ host.u8.set(new TextEncoder().encode("/data.txt\0"), 120);
 const fileFd = sys(56, abi.AT_FDCWD, 120, abi.O_RDONLY, 0);
 assert(fileFd >= 3);
 
+// Linux rejects epoll_ctl(ADD) on regular files with EPERM
+assert.equal(sys(21, epfd, abi.EPOLL_CTL_ADD, fileFd, putEvent(100, abi.EPOLLIN, 0x3333n)), abi.E.PERM);
+
 assert.equal(sys(21, epfd, abi.EPOLL_CTL_ADD, pr, putEvent(100, abi.EPOLLIN, 0xaaaabbbbccccddddn)), 0);
 assert.equal(sys(21, epfd, abi.EPOLL_CTL_ADD, pr, putEvent(100, abi.EPOLLIN, 1n)), abi.E.EXIST);
 assert.equal(sys(21, epfd, abi.EPOLL_CTL_ADD, efd, putEvent(100, abi.EPOLLIN, 0x2222n)), 0);
-assert.equal(sys(21, epfd, abi.EPOLL_CTL_ADD, fileFd, putEvent(100, abi.EPOLLIN, 0x3333n)), 0);
-
-// Regular file is immediately ready; pipe and eventfd are not yet ready
-assert.equal(sys(22, epfd, 400, 4, 0, 0, 0), 1);
-assert.deepEqual(readEvent(400), { events: abi.EPOLLIN, data: 0x3333n });
-assert.equal(sys(21, epfd, abi.EPOLL_CTL_DEL, fileFd, 0), 0);
 assert.equal(sys(22, epfd, 400, 4, 0, 0, 0), 0);
 
 // Write to pipe and eventfd (semaphore mode: add 2, two reads of 1 each)
@@ -73,6 +70,13 @@ assert.equal(sys(22, epfd, 400, 4, 0, 0, 0), 2);
 assert.deepEqual(readEvent(400), { events: abi.EPOLLIN, data: 0xaaaabbbbccccddddn });
 assert.deepEqual(readEvent(416), { events: abi.EPOLLIN, data: 0x2222n });
 
+// maxevents=1 rotates start cursor so consecutive waits visit both ready fds without starvation
+assert.equal(sys(22, epfd, 400, 1, 0, 0, 0), 1);
+const first = readEvent(400).data;
+assert.equal(sys(22, epfd, 400, 1, 0, 0, 0), 1);
+const second = readEvent(400).data;
+assert.notEqual(first, second, "maxevents=1 starved the second ready fd");
+
 // Drain eventfd in semaphore mode: first read returns 1 (still readable), second returns 1 (now empty)
 assert.equal(sys(63, efd, 520, 8), 8);
 assert.equal(host.dv.getBigUint64(520, true), 1n);
@@ -81,6 +85,36 @@ assert.equal(sys(63, efd, 520, 8), 8);
 assert.equal(host.dv.getBigUint64(520, true), 1n);
 assert.equal(sys(63, efd, 520, 8), abi.E.AGAIN);
 assert.equal(sys(22, epfd, 400, 4, 0, 0, 0), 1); // only pipe remains ready
+
+// 3b. I7: eventfd exact BigInt overflow bound 0xfffffffffffffffen
+const efdMax = sys(19, 0, abi.EFD_NONBLOCK);
+assert(efdMax >= 3);
+host.dv.setBigUint64(512, 0xfffffffffffffffen, true);
+assert.equal(sys(64, efdMax, 512, 8), 8);
+host.dv.setBigUint64(512, 1n, true);
+assert.equal(sys(64, efdMax, 512, 8), abi.E.AGAIN); // cannot exceed 0xfffffffffffffffen!
+// And EPOLLOUT is not reported when count === 0xfffffffffffffffen
+assert.equal(sys(21, epfd, abi.EPOLL_CTL_ADD, efdMax, putEvent(100, abi.EPOLLOUT, 0x8888n)), 0);
+assert.equal(sys(22, epfd, 400, 4, 0, 0, 0), 1); // only pipe is ready, NOT efdMax EPOLLOUT
+assert.equal(sys(21, epfd, abi.EPOLL_CTL_DEL, efdMax, 0), 0);
+assert.equal(sys(57, efdMax), 0);
+
+// 3c. I8: epoll entries keyed by (ofd, fd): dup + close + fd reuse does not cause bogus EEXIST
+assert.equal(sys(59, 64, abi.O_NONBLOCK), 0);
+const p2r = host.dv.getInt32(64, true);
+const p2w = host.dv.getInt32(68, true);
+const dupR = sys(23, p2r);
+assert.equal(sys(21, epfd, abi.EPOLL_CTL_ADD, p2r, putEvent(100, abi.EPOLLIN, 0x1010n)), 0);
+assert.equal(sys(57, p2r), 0); // old ofd still alive via dupR!
+assert.equal(sys(59, 64, abi.O_NONBLOCK), 0);
+const p3r = host.dv.getInt32(64, true); // reuses fd number p2r!
+const p3w = host.dv.getInt32(68, true);
+assert.equal(p3r, p2r);
+assert.equal(sys(21, epfd, abi.EPOLL_CTL_ADD, p3r, putEvent(100, abi.EPOLLIN, 0x2020n)), 0);
+assert.equal(sys(57, dupR), 0);
+assert.equal(sys(57, p2w), 0);
+assert.equal(sys(57, p3r), 0);
+assert.equal(sys(57, p3w), 0);
 
 // 4. Edge-triggered (EPOLLET) and EPOLLONESHOT behavior
 assert.equal(sys(21, epfd, abi.EPOLL_CTL_MOD, pr, putEvent(100, abi.EPOLLIN | abi.EPOLLET, 0x99n)), 0);
@@ -107,5 +141,46 @@ assert.equal(sys(22, epfd, 400, 4, 0, 0, 0), 1);
 assert((readEvent(400).events & abi.EPOLLHUP) !== 0);
 assert.equal(sys(57, pr), 0); // close last fd of reader -> auto-removed from epoll
 assert.equal(sys(22, epfd, 400, 4, 0, 0, 0), 0);
+
+// 6. I6: epoll_pwait and blocking eventfd integrate with cooperative mode (`parked`)
+{
+  const coopHost = new LinuxHost({
+    elf: new Uint8Array(0), meta: { entry: 0, brk: 0 }, argv: ["coop-ep"], stdout: () => {},
+  });
+  coopHost.u8 = new Uint8Array(8192);
+  coopHost.dv = new DataView(coopHost.u8.buffer);
+  const csys = (nr: number, a0: number | bigint = 0n, a1: number | bigint = 0n, a2: number | bigint = 0n, a3: number | bigint = 0n, a4: number | bigint = 0n, a5: number | bigint = 0n) =>
+    coopHost.sys(BigInt(nr), BigInt(a0), BigInt(a1), BigInt(a2), BigInt(a3), BigInt(a4), BigInt(a5));
+  const cep = Number(csys(20, 0));
+  const cefd = Number(csys(19, 0, 0)); // blocking eventfd
+  coopHost.dv.setUint32(100, abi.EPOLLIN, true);
+  coopHost.dv.setBigUint64(108, 0xabcdefn, true);
+  assert.equal(csys(21, cep, abi.EPOLL_CTL_ADD, cefd, 100), 0n);
+
+  // Simulate cooperative scheduler: polling wakes a writer that writes 3n to cefd
+  let polls = 0;
+  (coopHost as unknown as { parked: unknown }).parked = {
+    poll: () => {
+      if (polls++ > 0) return undefined;
+      return Promise.resolve().then(() => {
+        coopHost.dv.setBigUint64(300, 3n, true);
+        assert.equal(csys(64, cefd, 300, 8), 8n);
+        return 0n;
+      });
+    },
+    wait: () => Promise.resolve(0n),
+    wake: () => 0,
+  };
+  const evCount = await csys(22, cep, 400, 4, -1, 0, 0);
+  assert.equal(evCount, 1n);
+  assert.equal(coopHost.dv.getBigUint64(408, true), 0xabcdefn);
+  // Drain cefd (now 0), then blocking read suspends via parked.poll() and succeeds after writer writes 5n
+  assert.equal(csys(63, cefd, 500, 8), 8n);
+  assert.equal(coopHost.dv.getBigUint64(500, true), 3n);
+  polls = 0;
+  const rd = await csys(63, cefd, 500, 8);
+  assert.equal(rd, 8n);
+  assert.equal(coopHost.dv.getBigUint64(500, true), 3n);
+}
 
 console.log("host-epoll.ts: PASS");

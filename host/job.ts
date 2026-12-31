@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { parentPort } from "node:worker_threads";
-import type { GuestModule } from "./core.ts";
+import { resolveConfinedPath, type GuestModule } from "./core.ts";
 import { MemFs } from "./memfs.ts";
 import { ModuleCache, nodeFs, runNode, sysrootMounts } from "./node.ts";
 import { failure, type Job } from "./runner.ts";
@@ -59,9 +59,8 @@ function execute(j: Job) {
   const absRoot = j.root ? path.resolve(j.root) : undefined;
   const mounts = absRoot ? sysrootMounts(absRoot) : undefined;
   const cwd = j.cwd ?? (absRoot ? "/" : j.hostFiles ? process.cwd() : "/");
-  const normProg = path.posix.resolve("/", j.program);
   const file = absRoot && j.program.startsWith("/")
-    ? path.join(absRoot, normProg) : path.resolve(j.program);
+    ? resolveConfinedPath(nodeFs, absRoot, j.program, true).hostPath : path.resolve(j.program);
   const st = fs.statSync(file);
   if (!st.isFile() || st.size > 64 << 20) throw Error("expected a regular ELF up to 64 MiB");
   const elf = fs.readFileSync(file);

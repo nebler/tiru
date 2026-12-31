@@ -145,4 +145,6 @@ export class MemFs implements FsLike {
     const n = this.mk(false); n.link = target; n.mode = 0o120777; this.nodes.set(q, n);
   }
   utimesSync(p: string, at: number, mt: number) { const n = this.get(p); n.atimeMs = at * 1000; n.mtimeMs = mt * 1000; }
+  lutimesSync(p: string, at: number, mt: number) { const n = this.get(p, true); n.atimeMs = at * 1000; n.mtimeMs = mt * 1000; }
+  futimesSync(h: number, at: number, mt: number) { const n = this.fd(h).node; n.atimeMs = at * 1000; n.mtimeMs = mt * 1000; }
 }

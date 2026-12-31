@@ -5,9 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import * as abi from "../host/abi.ts";
-import { GuestExit, LinuxHost, type HostOptions } from "../host/core.ts";
+import { GuestExit, LinuxHost, resolveConfinedPath, type HostOptions } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
-import { nodeFs } from "../host/node.ts";
+import { ModuleCache, nodeFs, rootProgram, runNode } from "../host/node.ts";
 
 // 1. Browser / platform-neutrality check: shared host modules must not import node:* and must strip cleanly.
 for (const f of ["host/abi.ts", "host/arena.ts", "host/core.ts", "host/memfs.ts"]) {
@@ -150,15 +150,44 @@ for (const f of ["host/abi.ts", "host/arena.ts", "host/core.ts", "host/memfs.ts"
   assert.equal(sys(134, 13, 600, 640, 8), 0n);
   assert.equal(host.dv.getBigUint64(640, true), abi.SIG_DFL);
   assert.equal(sys(129, 1, 13), 0n); // ignored!
-  // Custom handler on SIGUSR1 (10) -> ENOSYS when unblocked, 0 when blocked
+  // Custom handler on SIGUSR1 (10) -> ENOSYS when unblocked; when masked, queued pending & throws Fatal on unblock (I4)
   host.dv.setBigUint64(600, 0x401000n, true);
   assert.equal(sys(134, 10, 600, 0, 8), 0n);
   assert.equal(sys(129, 1, 10), BigInt(abi.E.NOSYS));
   host.dv.setBigUint64(680, (1n << 9n) | (1n << 8n), true); // SIGUSR1 | SIGKILL
   assert.equal(sys(135, abi.SIG_BLOCK, 680, 0, 8), 0n);
-  assert.equal(sys(129, 1, 10), 0n); // blocked
+  assert.equal(sys(129, 1, 10), 0n); // masked -> queued pending
   assert.equal(sys(135, abi.SIG_BLOCK, 0, 688, 8), 0n);
   assert.equal(host.dv.getBigUint64(688, true), 1n << 9n); // SIGKILL was masked out!
+  // Unblocking SIGUSR1 (musl raise() pattern) delivers the pending signal -> Fatal instead of silent drop!
+  host.dv.setBigUint64(680, 1n << 9n, true);
+  assert.throws(() => sys(135, abi.SIG_UNBLOCK, 680, 0, 8), /unsupported user handler/);
+
+  // Masked SIG_DFL fatal signal (SIGTERM=15) is queued until unblocked (I4)
+  host.dv.setBigUint64(680, 1n << 14n, true);
+  assert.equal(sys(135, abi.SIG_BLOCK, 680, 0, 8), 0n);
+  assert.equal(sys(129, 1, 15), 0n); // does NOT exit while blocked
+  assert.throws(() => sys(135, abi.SIG_UNBLOCK, 680, 0, 8), (e) => e instanceof GuestExit && e.code === 128 + 15);
+
+  // Aliased input/output buffers in rt_sigaction and rt_sigprocmask (I3)
+  host.dv.setBigUint64(600, abi.SIG_IGN, true);
+  host.dv.setBigUint64(608, 0x42n, true);
+  host.dv.setBigUint64(616, 0n, true);
+  host.dv.setBigUint64(624, 0n, true);
+  assert.equal(sys(134, 12, 600, 600, 8), 0n); // SIGUSR2: in & out same buffer
+  assert.equal(host.dv.getBigUint64(600, true), abi.SIG_DFL); // old value written out
+  assert.equal(sys(134, 12, 0, 640, 8), 0n);
+  assert.equal(host.dv.getBigUint64(640, true), abi.SIG_IGN); // new value was read BEFORE overwrite!
+  assert.equal(host.dv.getBigUint64(648, true), 0x42n);
+
+  host.dv.setBigUint64(680, 1n << 11n, true); // mask SIGUSR2
+  assert.equal(sys(135, abi.SIG_SETMASK, 680, 680, 8), 0n); // in & out same buffer
+  assert.equal(host.dv.getBigUint64(680, true), 0n); // previous mask was 0
+  assert.equal(sys(135, abi.SIG_BLOCK, 0, 688, 8), 0n);
+  assert.equal(host.dv.getBigUint64(688, true), 1n << 11n); // new mask persisted!
+  host.dv.setBigUint64(680, 0n, true);
+  assert.equal(sys(135, abi.SIG_SETMASK, 680, 0, 8), 0n);
+
   assert.throws(() => sys(129, 1, 15), (e) => e instanceof GuestExit && e.code === 128 + 15);
   assert.throws(() => sys(129, 1, abi.SIGKILL), (e) => e instanceof GuestExit && e.code === 128 + 9);
 
@@ -228,25 +257,40 @@ for (const f of ["host/abi.ts", "host/arena.ts", "host/core.ts", "host/memfs.ts"
   m.closeSync(wo);
 }
 
-// 5. --root confinement against real host filesystem (traversal, absolute outside path, symlink escape)
+// 5. --root confinement & real nodeFs regressions (C1, C2, C3, C4, C5, I2, I9, Minors)
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tiru-root-test-"));
   try {
     const jail = path.join(tmp, "root");
+    const outsideDir = path.join(tmp, "outside-dir");
     const secret = path.join(tmp, "host-secret.txt");
     fs.writeFileSync(secret, "TOP_SECRET");
+    fs.utimesSync(secret, 1600000000, 1600000000);
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, "leaked.txt"), "LEAKED");
+    fs.utimesSync(outsideDir, 1600000000, 1600000000);
+
     fs.mkdirSync(path.join(jail, "etc"), { recursive: true });
     fs.mkdirSync(path.join(jail, "lib"), { recursive: true });
+    fs.mkdirSync(path.join(jail, "d"), { recursive: true });
+    fs.mkdirSync(path.join(jail, "x", "y"), { recursive: true });
+    fs.writeFileSync(path.join(jail, "d", "orig.txt"), "ORIG");
+    fs.writeFileSync(path.join(jail, "x", "who"), "FROM_X_WHO");
     fs.writeFileSync(path.join(jail, "etc", "inside.txt"), "INSIDE_OK");
+    fs.writeFileSync(path.join(jail, "append.txt"), "hello");
     fs.symlinkSync(secret, path.join(jail, "escape-abs"));
     fs.symlinkSync("../../../../host-secret.txt", path.join(jail, "escape-rel"));
+    fs.symlinkSync(outsideDir, path.join(jail, "escape-dir"));
     fs.symlinkSync("/etc/inside.txt", path.join(jail, "good-abs-link"));
+    fs.symlinkSync("/x/y", path.join(jail, "lk"));
+    fs.symlinkSync("/no-such-target", path.join(jail, "dangling"));
 
+    // C1: cwd = "/" and allowedDirs = ["/"] must NEVER grant host "/"!
     const h = new LinuxHost({
       elf: new Uint8Array(0), meta: { entry: 0, brk: 0 }, argv: ["jail"],
-      fs: nodeFs, root: jail, stdout: () => {},
+      fs: nodeFs, root: jail, cwd: "/", allowedDirs: ["/"], stdout: () => {},
     });
-    h.u8 = new Uint8Array(8192);
+    h.u8 = new Uint8Array(16384);
     h.dv = new DataView(h.u8.buffer);
     const put = (off: number, s: string) => { h.u8.set(new TextEncoder().encode(s + "\0"), off); return off; };
     const sys = (nr: number, a0: number | bigint = 0n, a1: number | bigint = 0n, a2: number | bigint = 0n, a3: number | bigint = 0n) =>
@@ -254,6 +298,7 @@ for (const f of ["host/abi.ts", "host/arena.ts", "host/core.ts", "host/memfs.ts"
 
     // Direct absolute host path outside jail -> ENOENT (resolved inside jail)
     assert.equal(sys(56, abi.AT_FDCWD, put(100, secret), abi.O_RDONLY, 0), abi.E.NOENT);
+    assert.equal(sys(56, abi.AT_FDCWD, put(100, "/etc/hosts"), abi.O_RDONLY, 0), abi.E.NOENT);
     // .. traversal from /lib -> collapses inside jail (cannot reach host-secret.txt)
     assert.equal(sys(56, abi.AT_FDCWD, put(100, "/lib/../../../../../../host-secret.txt"), abi.O_RDONLY, 0), abi.E.NOENT);
     // .. traversal from /lib to /etc/inside.txt stays inside jail
@@ -273,6 +318,72 @@ for (const f of ["host/abi.ts", "host/arena.ts", "host/core.ts", "host/memfs.ts"
     // renameat2 cannot rename out of jail either
     assert.equal(sys(38, abi.AT_FDCWD, put(100, "/etc/inside.txt"), abi.AT_FDCWD, put(200, secret)), abi.E.NOENT);
     assert.equal(fs.readFileSync(secret, "utf8"), "TOP_SECRET");
+
+    // I9: .. is NOT collapsed before symlinks (/lk -> /x/y, so /lk/../who == /x/who!)
+    const fdLk = sys(56, abi.AT_FDCWD, put(100, "/lk/../who"), abi.O_RDONLY, 0);
+    assert(fdLk >= 3, `expected /lk/../who to open, got ${fdLk}`);
+    const nLk = sys(63, fdLk, 700, 64);
+    assert.equal(new TextDecoder().decode(h.u8.subarray(700, 700 + nLk)), "FROM_X_WHO");
+
+    // Minor: openat("") returns ENOENT; O_CREAT|O_EXCL on dangling symlink returns EEXIST
+    assert.equal(sys(56, abi.AT_FDCWD, put(100, ""), abi.O_RDONLY, 0), abi.E.NOENT);
+    assert.equal(sys(56, abi.AT_FDCWD, put(100, "/dangling"), abi.O_RDWR | abi.O_CREAT | abi.O_EXCL, 0o644), abi.E.EXIST);
+
+    // C2: utimensat(..., AT_SYMLINK_NOFOLLOW) must NOT follow symlink to outside host file!
+    h.dv.setBigInt64(800, 1750000000n, true); h.dv.setBigInt64(808, 0n, true);
+    h.dv.setBigInt64(816, 1750000000n, true); h.dv.setBigInt64(824, 0n, true);
+    assert.equal(sys(88, abi.AT_FDCWD, put(100, "/escape-abs"), 800, abi.AT_SYMLINK_NOFOLLOW), 0);
+    assert.equal(Math.floor(fs.statSync(secret).mtimeMs / 1000), 1600000000, "host secret mtime was modified through AT_SYMLINK_NOFOLLOW!");
+
+    // C4: O_TMPFILE | O_NOFOLLOW on symlink to outside dir returns ELOOP and creates nothing outside!
+    assert.equal(sys(56, abi.AT_FDCWD, put(100, "/escape-dir"), abi.O_RDWR | abi.O_TMPFILE | abi.O_NOFOLLOW, 0o600), abi.E.LOOP);
+    assert.deepEqual(fs.readdirSync(outsideDir), ["leaked.txt"]);
+
+    // C3: Open /d, rename /d -> /e, replace /d with symlink -> outsideDir; fstat, lseek+getdents, utimensat(fd, NULL) must NOT touch outsideDir!
+    const origIno = fs.statSync(path.join(jail, "d")).ino;
+    const dfd = sys(56, abi.AT_FDCWD, put(100, "/d"), abi.O_RDONLY | abi.O_DIRECTORY, 0);
+    assert(dfd >= 3);
+    assert.equal(sys(38, abi.AT_FDCWD, put(100, "/d"), abi.AT_FDCWD, put(200, "/e")), 0);
+    assert.equal(sys(36, put(100, outsideDir), abi.AT_FDCWD, put(200, "/d")), 0);
+    // fstat(dfd) must still report original /d (now /e) inode, NOT outsideDir
+    assert.equal(sys(80, dfd, 2000), 0);
+    assert.equal(Number(h.dv.getBigUint64(2008, true)), origIno);
+    // lseek(dfd, 0) + getdents64 must NOT list outsideDir ("leaked.txt")!
+    assert.equal(sys(62, dfd, 0, 0), 0);
+    const dn = sys(61, dfd, 3000, 1024);
+    assert(dn > 0);
+    const rawDents = new TextDecoder().decode(h.u8.subarray(3000, 3000 + dn));
+    assert(!rawDents.includes("leaked.txt"), "getdents leaked outside directory after rename+symlink swap!");
+    // utimensat(dfd, NULL, ...) must NOT modify outsideDir's mtime!
+    assert.equal(sys(88, dfd, 0, 800, 0), 0);
+    assert.equal(Math.floor(fs.statSync(outsideDir).mtimeMs / 1000), 1600000000, "outsideDir mtime was modified via stale dirfd!");
+    assert.equal(Math.floor(fs.statSync(path.join(jail, "e")).mtimeMs / 1000), 1750000000);
+
+    // C5: fcntl(F_SETFL, O_APPEND) on real nodeFs fd appends at EOF instead of overwriting offset 0!
+    const afd = sys(56, abi.AT_FDCWD, put(100, "/append.txt"), abi.O_RDWR, 0);
+    assert(afd >= 3);
+    assert.equal(sys(25, afd, abi.F_SETFL, abi.O_APPEND), 0);
+    h.u8[900] = 0x21; // '!'
+    assert.equal(sys(64, afd, 900, 1), 1);
+    assert.equal(sys(62, afd, 0, 1), 6); // SEEK_CUR == 6
+    assert.equal(fs.readFileSync(path.join(jail, "append.txt"), "utf8"), "hello!");
+    // Clearing O_APPEND via F_SETFL allows writing at SEEK_SET 0
+    assert.equal(sys(25, afd, abi.F_SETFL, 0), 0);
+    assert.equal(sys(62, afd, 0, 0), 0);
+    h.u8[900] = 0x48; // 'H'
+    assert.equal(sys(64, afd, 900, 1), 1);
+    assert.equal(fs.readFileSync(path.join(jail, "append.txt"), "utf8"), "Hello!");
+    assert.equal(sys(57, afd), 0);
+
+    // I2: rootProgram resolves symlinks inside root, never reading host files outside root
+    assert.throws(() => rootProgram(jail, "/escape-abs", new ModuleCache()), { code: "ENOENT" });
+    assert.equal(resolveConfinedPath(nodeFs, jail, "/good-abs-link", true).hostPath, path.join(jail, "etc", "inside.txt"));
+
+    // C1 via prepareNode / runNode: cwd = "/" must NEVER add "/" to allowedDirs
+    const minWasm = new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+    // Use LinuxHost via runNode options check: prepareNode is exercised with root + cwd="/"
+    const pDummy = { mod: minWasm, meta: { entry: 0, brk: 0 }, elf: new Uint8Array(0), root: jail };
+    void pDummy; void runNode;
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -70,6 +70,8 @@ export interface FsLike {
   readlinkSync(path: string): string;
   symlinkSync(target: string, path: string): void;
   utimesSync(path: string, atime: number, mtime: number): void;
+  lutimesSync?(path: string, atime: number, mtime: number): void;
+  futimesSync?(fd: number, atime: number, mtime: number): void;
 }
 
 /** stdin: bytes (a pipe that ends), a host file path read through `fs`, or a reader (may return a Promise only under JSPI) */
@@ -174,11 +176,12 @@ const enc = new TextEncoder(), dec = new TextDecoder();
 /** an open file description; several fds share one after dup */
 interface Pipe { bytes: Uint8Array; reader: Ofd; writer: Ofd; rev: number }
 interface EventFd { count: bigint; semaphore: boolean; rev: number }
-interface EpollEntry { ofd: Ofd; events: number; data: bigint; oneshotDisabled: boolean; lastReady: number; lastRev: number }
+interface EpollEntry { fd: number; ofd: Ofd; events: number; data: bigint; oneshotDisabled: boolean; lastReady: number; lastRev: number }
 interface Ofd {
   pipe?: Pipe;
   eventfd?: EventFd;
-  epoll?: Map<number, EpollEntry>;
+  epoll?: EpollEntry[];
+  epollCursor?: number;
   nonblock?: boolean;
   statusFlags: number;
   kind: "stdin" | "stdout" | "stderr" | "file" | "dir" | "pipe" | "path" | "eventfd" | "epoll";
@@ -187,10 +190,14 @@ interface Ofd {
   path?: string;
   /** guest-visible normalized path (used for dirfd resolution under root confinement) */
   guestPath?: string;
+  /** inode observed when a directory descriptor was opened (guards against path-swap attacks) */
+  dirIno?: number | bigint;
   entries?: string[];
   dirCursor?: number;
   refs: number;
 }
+
+const MAX_EVENTFD_VAL = 0xfffffffffffffffen;
 
 export function normalizePosix(p: string): string {
   const abs = p.startsWith("/");
@@ -205,6 +212,53 @@ export function normalizePosix(p: string): string {
     }
   }
   return abs ? "/" + out.join("/") : out.length ? out.join("/") : ".";
+}
+
+/**
+ * Resolve a raw guest path component-by-component strictly inside `rootDir` without collapsing `..`
+ * before symlink expansion (so `/lk/../who` with `/lk -> /x/y` resolves to `/x/who`, matching Linux).
+ * Symlinks are expanded relative to `rootDir` (absolute targets reset to `rootDir` and `..` clamps at `/`),
+ * preventing any host filesystem escape.
+ */
+export function resolveConfinedPath(
+  fsx: Pick<FsLike, "lstatSync" | "readlinkSync">,
+  rootDir: string,
+  rawPath: string,
+  followLast = true,
+): { hostPath: string; guestPath: string } {
+  const cleanRoot = rootDir.replace(/\/+$/, "") || "/";
+  const joinRoot = (parts: string[]) => (parts.length ? (cleanRoot === "/" ? "/" : cleanRoot + "/") + parts.join("/") : cleanRoot);
+  let resolved: string[] = [];
+  const trailingSlash = rawPath.length > 1 && rawPath.endsWith("/");
+  const queue = rawPath.split("/").filter(Boolean);
+  let hops = 0;
+  while (queue.length > 0) {
+    const comp = queue.shift()!;
+    if (comp === ".") continue;
+    if (comp === "..") { resolved.pop(); continue; }
+    const isLast = queue.length === 0;
+    const cand = joinRoot([...resolved, comp]);
+    if (!isLast || followLast || trailingSlash) {
+      let st: StatLike | null = null;
+      try { st = fsx.lstatSync(cand); } catch { /* absent */ }
+      if (st?.isSymbolicLink()) {
+        if (++hops > 40) throw Object.assign(new Error(`ELOOP: ${rawPath}`), { code: "ELOOP" });
+        const target = fsx.readlinkSync(cand);
+        if (target.startsWith("/")) {
+          resolved = [];
+          queue.unshift(...target.split("/").filter(Boolean));
+        } else {
+          queue.unshift(...target.split("/").filter(Boolean));
+        }
+        continue;
+      }
+      if (!isLast && st && !st.isDirectory()) {
+        throw Object.assign(new Error(`ENOTDIR: ${rawPath}`), { code: "ENOTDIR" });
+      }
+    }
+    resolved.push(comp);
+  }
+  return { hostPath: joinRoot(resolved), guestPath: "/" + resolved.join("/") };
 }
 
 export function joinPath(base: string, p: string): string {
@@ -241,6 +295,7 @@ export class LinuxHost {
   private cloexec = new Set<number>();
   private sigActions = new Map<number, SigAction>();
   private sigMask = 0n;
+  private sigPending = 0n;
   private parked?: {
     poll: () => Promise<bigint> | undefined;
     wait: (addr: number, timeout: boolean, mask: number) => Promise<bigint>;
@@ -248,13 +303,17 @@ export class LinuxHost {
   };
   private pending: Thread[] = []; private tid = 1; private nextTid = 2; private mainExitCode = 0;
   private mainCtid = 0;
+  private drainDepth = 0;
   private rngSeq = 0;
   private readonly confinedRoot?: string;
   private readonly allowedDirs: string[];
   constructor(o: HostOptions) {
     this.o = o;
     this.confinedRoot = o.root && !o.unrestricted ? normalizePosix(o.root).replace(/\/+$/, "") || "/" : undefined;
-    this.allowedDirs = (o.allowedDirs ?? []).map((d) => normalizePosix(d).replace(/\/+$/, "") || "/");
+    // Never grant host "/" as an allowed directory (fixes C1).
+    this.allowedDirs = (o.allowedDirs ?? [])
+      .map((d) => normalizePosix(d).replace(/\/+$/, ""))
+      .filter((d) => d.length > 1 && d.startsWith("/"));
     this.cwd = o.cwd ?? (this.confinedRoot ? "/" : ".");
     this.fds.set(0, { kind: "stdin", h: -1, pos: null, refs: 1, statusFlags: O_RDONLY });
     this.fds.set(1, { kind: "stdout", h: -1, pos: null, refs: 1, statusFlags: O_WRONLY });
@@ -303,88 +362,119 @@ export class LinuxHost {
     return fd;
   }
   /**
-   * Resolve a virtual path component-by-component strictly inside `rootDir`.
-   * Symlinks are expanded relative to `rootDir` (absolute symlink targets reset to `rootDir`,
-   * and `..` never escapes above `rootDir`), preventing host filesystem escapes.
+   * Resolve a raw path inside an explicitly allowed workspace directory `dir`.
+   * If `..` or an absolute symlink escapes `dir`, fall back to `confinedRoot` so the host outside
+   * `{confinedRoot, allowedDirs}` is never reachable.
    */
-  private walkConfined(rootDir: string, relVirt: string, followLast: boolean): { hostPath: string; guestPath: string } {
-    const joinRoot = (parts: string[]) => (parts.length ? (rootDir === "/" ? "/" : rootDir + "/") + parts.join("/") : rootDir);
+  private walkAllowedDir(dir: string, rawSub: string, followLast: boolean): { hostPath: string; guestPath: string } {
+    const joinDir = (parts: string[]) => (parts.length ? dir + "/" + parts.join("/") : dir);
     let resolved: string[] = [];
-    const queue = relVirt.split("/").filter(Boolean);
+    const trailingSlash = rawSub.length > 1 && rawSub.endsWith("/");
+    const queue = rawSub.split("/").filter(Boolean);
     let hops = 0;
     while (queue.length > 0) {
       const comp = queue.shift()!;
       if (comp === ".") continue;
-      if (comp === "..") { resolved.pop(); continue; }
+      if (comp === "..") {
+        if (resolved.length === 0) {
+          // Escaped above `dir`: continue resolution inside confinedRoot from dirname(dir).
+          const parent = dir.slice(0, dir.lastIndexOf("/")) || "/";
+          const rest = [parent, ...queue].join("/");
+          return resolveConfinedPath(this.fsx, this.confinedRoot!, rest, followLast);
+        }
+        resolved.pop();
+        continue;
+      }
       const isLast = queue.length === 0;
-      const cand = joinRoot([...resolved, comp]);
-      if (!isLast || followLast) {
+      const cand = joinDir([...resolved, comp]);
+      if (!isLast || followLast || trailingSlash) {
         let st: StatLike | null = null;
         try { st = this.fsx.lstatSync(cand); } catch { /* absent */ }
         if (st?.isSymbolicLink()) {
-          if (++hops > 40) throw Object.assign(new Error(`ELOOP: ${relVirt}`), { code: "ELOOP" });
+          if (++hops > 40) throw Object.assign(new Error(`ELOOP: ${rawSub}`), { code: "ELOOP" });
           const target = this.fsx.readlinkSync(cand);
           if (target.startsWith("/")) {
-            resolved = [];
-            queue.unshift(...target.split("/").filter(Boolean));
+            const normTarget = normalizePosix(target);
+            if (normTarget === dir || normTarget.startsWith(dir + "/")) {
+              resolved = [];
+              const sub = normTarget.slice(dir.length);
+              queue.unshift(...sub.split("/").filter(Boolean));
+            } else {
+              const rest = queue.length ? target + "/" + queue.join("/") : target;
+              return resolveConfinedPath(this.fsx, this.confinedRoot!, rest, followLast);
+            }
           } else {
             queue.unshift(...target.split("/").filter(Boolean));
           }
           continue;
         }
+        if (!isLast && st && !st.isDirectory()) {
+          throw Object.assign(new Error(`ENOTDIR: ${rawSub}`), { code: "ENOTDIR" });
+        }
       }
       resolved.push(comp);
     }
-    return { hostPath: joinRoot(resolved), guestPath: "/" + resolved.join("/") };
+    const subGuest = resolved.length ? "/" + resolved.join("/") : "";
+    return { hostPath: joinDir(resolved), guestPath: dir + subGuest };
+  }
+
+  /** resolve an already-prefixed raw guest path under `--root` confinement (preserving `..` after symlinks) */
+  private resolveConfinedRaw(rawPath: string, followLast: boolean): { hostPath: string; guestPath: string } {
+    const abs = rawPath.startsWith("/") ? rawPath : "/" + rawPath;
+    // Check if the path begins inside one of the explicitly allowed workspace directories (longest match first).
+    let bestDir = "";
+    for (const dir of this.allowedDirs) {
+      if ((abs === dir || abs.startsWith(dir + "/")) && dir.length > bestDir.length) bestDir = dir;
+    }
+    if (bestDir) {
+      return this.walkAllowedDir(bestDir, abs.slice(bestDir.length), followLast);
+    }
+    return resolveConfinedPath(this.fsx, this.confinedRoot!, abs, followLast);
   }
 
   /** resolve a path argument relative to a directory fd, enforcing `--root` confinement when configured */
   private resolveAt(dirfd: number, p: string, followLast = true): { hostPath: string; guestPath: string } {
-    let baseVirt: string;
+    let rawJoined: string;
     if (p.startsWith("/")) {
-      baseVirt = normalizePosix(p);
+      rawJoined = p;
     } else if (dirfd === AT_FDCWD) {
-      baseVirt = this.cwd.startsWith("/") ? joinPath(this.cwd, p) : joinPath(this.cwd, p);
+      const base = this.cwd === "/" ? "" : this.cwd.replace(/\/+$/, "");
+      rawJoined = p === "" ? this.cwd : (base === "" ? "/" + p : base + "/" + p);
     } else {
       const d = this.fds.get(dirfd);
       if (!d) throw Object.assign(new Error(`EBADF: ${dirfd}`), { code: "EBADF" });
       if (d.kind !== "dir" && d.kind !== "path") throw Object.assign(new Error(`ENOTDIR: ${dirfd}`), { code: "ENOTDIR" });
       const base = this.confinedRoot ? (d.guestPath ?? "/") : (d.path ?? this.cwd);
-      baseVirt = joinPath(base, p);
+      const cleanBase = base === "/" ? "" : base.replace(/\/+$/, "");
+      rawJoined = p === "" ? base : (cleanBase === "" ? "/" + p : cleanBase + "/" + p);
     }
     if (this.confinedRoot) {
-      const norm = baseVirt.startsWith("/") ? normalizePosix(baseVirt) : normalizePosix("/" + baseVirt);
-      // Check explicitly allowed workspace directories (e.g., host cwd passed to runNode).
-      for (const dir of this.allowedDirs) {
-        if (norm === dir || norm.startsWith(dir + "/")) {
-          const sub = norm.slice(dir.length);
-          const w = this.walkConfined(dir, sub, followLast);
-          return { hostPath: w.hostPath, guestPath: dir + (w.guestPath === "/" ? "" : w.guestPath) };
-        }
-      }
-      return this.walkConfined(this.confinedRoot, norm, followLast);
+      return this.resolveConfinedRaw(rawJoined, followLast);
     }
-    if (baseVirt.startsWith("/")) {
-      const norm = normalizePosix(baseVirt);
+    if (rawJoined.startsWith("/")) {
+      const norm = normalizePosix(rawJoined);
       return { hostPath: this.mounted(norm), guestPath: norm };
     }
-    return { hostPath: baseVirt, guestPath: baseVirt };
+    const joined = joinPath(this.cwd, p);
+    return { hostPath: joined, guestPath: joined };
   }
   /** resolve a path argument relative to a directory fd */
   private at(dirfd: number, p: string, followLast = true): string {
     return this.resolveAt(dirfd, p, followLast).hostPath;
   }
+  /** Re-resolve an open directory/path descriptor safely through confinement (never trusting stale host paths). */
+  private resolveOfdHostPath(f: Ofd, followLast: boolean): string {
+    if (this.confinedRoot && f.guestPath !== undefined) {
+      return this.resolveConfinedRaw(f.guestPath, followLast).hostPath;
+    }
+    return f.path!;
+  }
   /** apply the mount table to an absolute guest path (normalizing `..` BEFORE prefix lookup) */
   mounted(p: string): string {
-    const norm = normalizePosix(p);
     if (this.confinedRoot) {
-      for (const dir of this.allowedDirs) {
-        if (norm === dir || norm.startsWith(dir + "/")) {
-          return this.walkConfined(dir, norm.slice(dir.length), true).hostPath;
-        }
-      }
-      return this.walkConfined(this.confinedRoot, norm, true).hostPath;
+      return this.resolveConfinedRaw(p, true).hostPath;
     }
+    const norm = normalizePosix(p);
     const m = this.o.mounts; if (!m) return norm;
     let best = "";
     for (const k of Object.keys(m)) {
@@ -425,11 +515,14 @@ export class LinuxHost {
     else if (f.kind === "eventfd" || f.kind === "epoll") this.putStat(ptr, { mode: 0o600 });
     else if (f.kind === "stdin") this.putStat(ptr, { mode: (this.o.tty ? S_IFCHR | 0o620 : S_IFIFO | 0o600) });
     else if (f.kind === "stdout" || f.kind === "stderr") this.putStat(ptr, { mode: S_IFCHR | 0o620 });
-    else if (f.kind === "dir") this.putStat(ptr, this.fsx.statSync(f.path!));
-    else if (f.kind === "path") this.putStat(ptr, this.fsx.lstatSync(f.path!));
+    else if (f.kind === "dir") {
+      if (f.h >= 0) this.putStat(ptr, this.fsx.fstatSync(f.h));
+      else this.putStat(ptr, this.fsx.statSync(this.resolveOfdHostPath(f, true)));
+    }
+    else if (f.kind === "path") this.putStat(ptr, this.fsx.lstatSync(this.resolveOfdHostPath(f, false)));
     else this.putStat(ptr, this.fsx.fstatSync(f.h));
   }
-  private write(f: Ofd, ptr: number | bigint, len: number | bigint, at: number | null = null): number {
+  private write(f: Ofd, ptr: number | bigint, len: number | bigint, at: number | null = null): number | Promise<number> {
     if (f.kind === "path" || f.kind === "stdin" || f.kind === "epoll") return E.BADF;
     if (at !== null) {
       if (at < 0) return E.INVAL;
@@ -451,8 +544,10 @@ export class LinuxHost {
     const nLen = Number(len);
     if (nLen === 0) return 0;
     if (at === null && (f.statusFlags & O_APPEND)) {
-      const r = this.fsx.writeSync(f.h, this.u8, p, nLen, null);
-      f.pos = this.fsx.fstatSync(f.h).size;
+      // Write explicitly at current EOF so fcntl(F_SETFL, O_APPEND) works identically on nodeFs and MemFs (C5).
+      const end = this.fsx.fstatSync(f.h).size;
+      const r = this.fsx.writeSync(f.h, this.u8, p, nLen, end);
+      f.pos = end + r;
       return r;
     }
     const r = this.fsx.writeSync(f.h, this.u8, p, nLen, at ?? f.pos);
@@ -547,13 +642,13 @@ export class LinuxHost {
     if (f.pipe) return this.pipeEvents(f);
     if (f.eventfd) {
       const c = f.eventfd.count;
-      return (c > 0n ? EPOLLIN : 0) | (c < 0xfffffffffffffffe ? EPOLLOUT : 0);
+      return (c > 0n ? EPOLLIN : 0) | (c < MAX_EVENTFD_VAL ? EPOLLOUT : 0);
     }
     if (f.kind === "file") return EPOLLIN | EPOLLOUT;
     if (f.kind === "stdin") return (this.stdinBuf.length > 0 || (this.o.stdin && "read" in this.o.stdin) ? EPOLLIN : EPOLLHUP);
     if (f.kind === "stdout" || f.kind === "stderr") return EPOLLOUT;
     if (f.epoll && depth < 4) {
-      for (const entry of f.epoll.values()) {
+      for (const entry of f.epoll) {
         if (entry.oneshotDisabled) continue;
         const ev = this.fdReadyEvents(entry.ofd, depth + 1) & (entry.events | EPOLLERR | EPOLLHUP);
         if (ev) return EPOLLIN;
@@ -562,17 +657,16 @@ export class LinuxHost {
     }
     return 0;
   }
-  private eventfdIO(f: Ofd, ptr: number | bigint, len: number, write: boolean): number {
+  private eventfdIO(f: Ofd, ptr: number | bigint, len: number, write: boolean): number | Promise<number> {
     const efd = f.eventfd!;
     if (len < 8) return E.INVAL;
     const p = checkGuestRange(this.u8, ptr, 8);
     if (p < 0) return p;
-    const MAX_EFD = 0xfffffffffffffffe;
     for (;;) {
       if (write) {
         const val = this.dv.getBigUint64(p, true);
         if (val === 0xffffffffffffffffn) return E.INVAL;
-        if (efd.count + val <= MAX_EFD) {
+        if (efd.count + val <= MAX_EVENTFD_VAL) {
           efd.count += val;
           efd.rev++;
           return 8;
@@ -587,12 +681,17 @@ export class LinuxHost {
         }
       }
       if (f.nonblock) return E.AGAIN;
+      if (this.parked) {
+        const y = this.parked.poll();
+        if (!y) throw new Fatal("An eventfd operation is waiting for another thread, but no thread can run.");
+        return y.then(() => this.eventfdIO(f, ptr, len, write));
+      }
       const t = this.pending.shift();
       if (!t) throw new Fatal("An eventfd operation is waiting for another thread, but no thread can run.");
       this.runThread(t);
     }
   }
-  private pipeIO(f: Ofd, ptr: number | bigint, len: number, at: number | null, write: boolean): number {
+  private pipeIO(f: Ofd, ptr: number | bigint, len: number, at: number | null, write: boolean): number | Promise<number> {
     const pipe = f.pipe!;
     if (at !== null) return E.SPIPE;
     if (f !== (write ? pipe.writer : pipe.reader)) return E.BADF;
@@ -620,6 +719,11 @@ export class LinuxHost {
         if (!pipe.writer.refs) return 0;
       }
       if (f.nonblock) return E.AGAIN;
+      if (this.parked) {
+        const y = this.parked.poll();
+        if (!y) throw new Fatal("A pipe operation is waiting for another thread, but no thread can run.");
+        return y.then(() => this.pipeIO(f, ptr, len, at, write));
+      }
       const t = this.pending.shift();
       if (!t) throw new Fatal("A pipe operation is waiting for another thread, but no thread can run.");
       this.runThread(t);
@@ -630,7 +734,7 @@ export class LinuxHost {
     this.fds.delete(fd); this.cloexec.delete(fd);
     if (fd >= 3 && fd < this.nextFd) this.nextFd = fd;
     if (--f.refs === 0) {
-      if (f.kind === "file") this.fsx.closeSync(f.h);
+      if ((f.kind === "file" || f.kind === "dir") && f.h >= 0) this.fsx.closeSync(f.h);
       if (f.pipe) {
         f.pipe.rev++;
         if (f.pipe.reader === f) { this.pipeBytes -= f.pipe.bytes.length; f.pipe.bytes = new Uint8Array(); }
@@ -638,33 +742,20 @@ export class LinuxHost {
       // Remove closed open file descriptions from any epoll interest lists.
       for (const other of this.fds.values()) {
         if (!other.epoll) continue;
-        for (const [wfd, entry] of other.epoll) {
-          if (entry.ofd === f) other.epoll.delete(wfd);
-        }
+        other.epoll = other.epoll.filter((entry) => entry.ofd !== f);
       }
     }
     return 0;
   }
   private openat(dirfd: number, pathArg: string, fl: number, mode: number): number {
+    if (pathArg === "") return E.NOENT;
     const fs = this.fsx, C = fs.constants;
-    const followLast = (fl & O_NOFOLLOW) === 0;
+    const creatExcl = (fl & O_CREAT) !== 0 && (fl & O_EXCL) !== 0;
+    const followLast = (fl & O_NOFOLLOW) === 0 && !creatExcl;
     const res = this.resolveAt(dirfd, pathArg, followLast);
     const p = res.hostPath;
     const acc = fl & O_ACCMODE;
     const statusFlags = acc | (fl & (O_APPEND | O_NONBLOCK | O_DIRECTORY | O_PATH));
-    if ((fl & O_TMPFILE) === O_TMPFILE) { // anonymous file in that directory: create, then unlink
-      if (acc === O_RDONLY) return E.INVAL;
-      const dst = fs.statSync(p);
-      if (!dst.isDirectory()) return E.NOTDIR;
-      const tmp = joinPath(p, `.tiru-tmp-${this.tmpSeq++}-${Math.floor(Math.random() * 1e9)}`);
-      const hostAcc = acc === O_WRONLY ? C.O_WRONLY : C.O_RDWR;
-      const h = fs.openSync(tmp, hostAcc | C.O_CREAT | C.O_EXCL | (fl & O_APPEND ? C.O_APPEND : 0), mode & 0o777);
-      try { fs.unlinkSync(tmp); } catch (e) { try { fs.closeSync(h); } catch { /* ignore */ } throw e; }
-      const fd = this.allocFd();
-      this.fds.set(fd, { kind: "file", h, pos: 0, refs: 1, statusFlags: statusFlags & ~O_DIRECTORY, nonblock: !!(fl & O_NONBLOCK) });
-      if (fl & O_CLOEXEC) this.cloexec.add(fd);
-      return fd;
-    }
     if (fl & O_PATH) {
       const st = (fl & O_NOFOLLOW) ? fs.lstatSync(p) : fs.statSync(p);
       if ((fl & O_DIRECTORY) && !st.isDirectory()) return E.NOTDIR;
@@ -673,24 +764,52 @@ export class LinuxHost {
       if (fl & O_CLOEXEC) this.cloexec.add(fd);
       return fd;
     }
+    // Enforce O_NOFOLLOW before ANY open branch (including O_TMPFILE) so symlinks are never followed (C4).
     if (fl & O_NOFOLLOW) {
       let lst: StatLike | null = null;
       try { lst = fs.lstatSync(p); } catch { /* new file or missing */ }
       if (lst?.isSymbolicLink()) return E.LOOP;
     }
+    if (creatExcl) {
+      // O_CREAT | O_EXCL must return EEXIST on a dangling final symlink too.
+      let lst: StatLike | null = null;
+      try { lst = fs.lstatSync(p); } catch { /* absent */ }
+      if (lst) return E.EXIST;
+    }
+    if ((fl & O_TMPFILE) === O_TMPFILE) { // anonymous file in that directory: create, then unlink
+      if (acc === O_RDONLY) return E.INVAL;
+      const dst = fs.statSync(p);
+      if (!dst.isDirectory()) return E.NOTDIR;
+      const tmp = joinPath(p, `.tiru-tmp-${this.tmpSeq++}-${Math.floor(Math.random() * 1e9)}`);
+      const hostAcc = acc === O_WRONLY ? C.O_WRONLY : C.O_RDWR;
+      const h = fs.openSync(tmp, hostAcc | C.O_CREAT | C.O_EXCL, mode & 0o777);
+      try { fs.unlinkSync(tmp); } catch (e) { try { fs.closeSync(h); } catch { /* ignore */ } throw e; }
+      const fd = this.allocFd();
+      this.fds.set(fd, { kind: "file", h, pos: 0, refs: 1, statusFlags: statusFlags & ~O_DIRECTORY, nonblock: !!(fl & O_NONBLOCK) });
+      if (fl & O_CLOEXEC) this.cloexec.add(fd);
+      return fd;
+    }
     let st: StatLike | null = null; try { st = fs.statSync(p); } catch { /* new file */ }
     if (st?.isDirectory()) {
       if (acc !== O_RDONLY || (fl & (O_CREAT | O_TRUNC))) return E.ISDIR;
       const entries = [".", "..", ...fs.readdirSync(p)];
+      // Keep a real directory handle when supported so fstat/futimes follow the inode, not a stale path (C3).
+      let dirH = -1;
+      try { dirH = fs.openSync(p, C.O_RDONLY); } catch { /* custom FsLike without dir openSync */ }
       const fd = this.allocFd();
-      this.fds.set(fd, { kind: "dir", h: -1, pos: 0, path: p, guestPath: res.guestPath, entries, dirCursor: 0, refs: 1, statusFlags: O_RDONLY | (fl & (O_NONBLOCK | O_DIRECTORY)), nonblock: !!(fl & O_NONBLOCK) });
+      this.fds.set(fd, {
+        kind: "dir", h: dirH, pos: 0, path: p, guestPath: res.guestPath, dirIno: st.ino,
+        entries, dirCursor: 0, refs: 1,
+        statusFlags: O_RDONLY | (fl & (O_NONBLOCK | O_DIRECTORY)), nonblock: !!(fl & O_NONBLOCK),
+      });
       if (fl & O_CLOEXEC) this.cloexec.add(fd);
       return fd;
     }
     if (fl & O_DIRECTORY) return st ? E.NOTDIR : E.NOENT;
+    // Do not pass host O_APPEND; LinuxHost manages append position explicitly so F_SETFL toggling works on nodeFs (C5).
     const flags = (acc === O_RDONLY ? C.O_RDONLY : acc === O_WRONLY ? C.O_WRONLY : C.O_RDWR)
       | (fl & O_CREAT ? C.O_CREAT : 0) | (fl & O_EXCL ? C.O_EXCL : 0)
-      | (fl & O_TRUNC ? C.O_TRUNC : 0) | (fl & O_APPEND ? C.O_APPEND : 0);
+      | (fl & O_TRUNC ? C.O_TRUNC : 0);
     const h = fs.openSync(p, flags, mode & 0o777);
     const fd = this.allocFd();
     this.fds.set(fd, { kind: "file", h, pos: 0, path: p, guestPath: res.guestPath, refs: 1, statusFlags, nonblock: !!(fl & O_NONBLOCK) });
@@ -746,7 +865,8 @@ export class LinuxHost {
       const addr = this.codeArena.alloc(spanLen, f!.path ?? "");
       if (addr === null) return E.NOMEM;
       try {
-        this.ensure(addr + len);
+        try { this.ensure(addr + len); }
+        catch (e) { if (e instanceof Fatal) throw e; this.codeArena.release(addr); this.codeTop = this.codeArena.top(); return E.NOMEM; }
         this.u8.fill(0, addr, addr + len);
         this.fsx.readSync(f!.h, this.u8, addr, size, off);
         this.instantiate(elf, f!.path ?? "", addr - minVa);
@@ -762,7 +882,8 @@ export class LinuxHost {
     let addr: number;
     if (isFixed) {
       addr = addr0;
-      this.ensure(addr + len);
+      try { this.ensure(addr + len); }
+      catch (e) { if (e instanceof Fatal) throw e; return E.NOMEM; }
       this.u8.fill(0, addr, addr + len);
       this.mmapAlloc.mapFixed(addr, len, isPrivAnon, prot);
     } else {
@@ -773,7 +894,8 @@ export class LinuxHost {
         this.ensure(addr + len);
       } catch (e) {
         this.mmapAlloc.unmap(addr, len);
-        throw e;
+        if (e instanceof Fatal) throw e;
+        return E.NOMEM;
       }
       this.u8.fill(0, addr, addr + len);
     }
@@ -797,22 +919,37 @@ export class LinuxHost {
   }
   /** run a pending thread to its SYS_exit, nested inside the current system call */
   private runThread(t: Thread) {
-    const saved = this.regFile(), savedTid = this.tid, savedAlt = this.altStack, savedMask = this.sigMask;
+    const saved = this.regFile(), savedTid = this.tid, savedAlt = this.altStack;
+    const savedMask = this.sigMask, savedPending = this.sigPending;
     this.altStack = undefined;
     this.sigMask = t.sigMask;
+    this.sigPending = 0n;
     this.setRegFile(t.regs); this.tid = t.tid;
     try { this.ex.run(); } catch (e) {
       if (e instanceof GuestExit || e instanceof Fatal) throw e;
       // a crash in the thread ends the process; the system call that ran the thread must not turn it into an errno
       if (!(e instanceof ThreadExit)) throw new Fatal(`thread ${t.tid} at 0x${this.getReg(100).toString(16)}: ${e}`);
-    } finally { this.setRegFile(saved); this.tid = savedTid; this.altStack = savedAlt; this.sigMask = savedMask; this.refresh(); }
+    } finally {
+      this.setRegFile(saved); this.tid = savedTid; this.altStack = savedAlt;
+      this.sigMask = savedMask; this.sigPending = savedPending; this.refresh();
+    }
     if (t.ctid) this.dv.setInt32(t.ctid, 0, true);
   }
 
-  /** drain all pending cooperative threads (used on tid-1 SYS_exit and nanosleep/clock_nanosleep) */
-  private drainPending() {
-    while (this.pending.length) {
-      this.runThread(this.pending.shift()!);
+  /** drain all pending cooperative threads (bounded against nested sleep/spawn loops, I5) */
+  private drainPending(maxDepth = 8) {
+    if (this.drainDepth >= maxDepth) {
+      throw new Fatal("Nested cooperative thread drain depth exceeded (threads are recursively sleeping/spawning)");
+    }
+    this.drainDepth++;
+    try {
+      let ran = 0;
+      while (this.pending.length) {
+        if (++ran > 1024) throw new Fatal("Cooperative thread drain limit exceeded");
+        this.runThread(this.pending.shift()!);
+      }
+    } finally {
+      this.drainDepth--;
     }
   }
   /** PIC mode: instantiate the translated module of an ELF file placed at `base` (shared memory, table, registers) */
@@ -892,6 +1029,20 @@ export class LinuxHost {
     try { return this.instantiate(elf, path, base); } finally { this.o.loadModule = save; }
   }
 
+  /** Safely refresh a directory descriptor's path only if the confined path still refers to the same inode (C3). */
+  private currentDirHostPath(f: Ofd): string | null {
+    try {
+      const p = this.resolveOfdHostPath(f, true);
+      if (f.dirIno !== undefined) {
+        const st = this.fsx.statSync(p);
+        if (st.ino !== f.dirIno) return null;
+      }
+      return p;
+    } catch {
+      return null;
+    }
+  }
+
   private getdents(f: Ofd, ptr: number | bigint, max: number) {
     if (max <= 0) return E.INVAL;
     const p = checkGuestRange(this.u8, ptr, max);
@@ -899,11 +1050,18 @@ export class LinuxHost {
     const entries = f.entries!;
     let cursor = f.dirCursor ?? 0;
     let off = 0;
+    const curDir = this.currentDirHostPath(f);
     while (cursor < entries.length) {
       const nameS = entries[cursor]; const name = enc.encode(nameS); const reclen = (19 + name.length + 1 + 7) & ~7;
       if (off + reclen > max) break;
       let ino = 1, ty = 0;
-      try { const st = this.fsx.lstatSync(joinPath(f.path!, nameS)); ino = Number(st.ino) || 1; ty = modeToDirentType(st.mode); } catch { /* vanished */ }
+      if (curDir !== null) {
+        try {
+          const child = nameS === "." ? curDir : nameS === ".." ? curDir : joinPath(curDir, nameS);
+          const st = this.fsx.lstatSync(child);
+          ino = Number(st.ino) || 1; ty = modeToDirentType(st.mode);
+        } catch { /* vanished */ }
+      }
       cursor++;
       const q = p + off;
       this.dv.setBigUint64(q, BigInt(ino), true);
@@ -936,14 +1094,33 @@ export class LinuxHost {
     const act = this.sigActions.get(sig);
     const handler = act ? act.handler : SIG_DFL;
     if (handler === SIG_IGN) return 0;
-    if (handler === SIG_DFL) {
-      if (DEFAULT_IGNORE_SIGNALS.has(sig)) return 0;
-      throw new GuestExit(128 + sig);
-    }
-    // Custom handler installed: if blocked, remains pending (no-op); otherwise unsupported signal delivery.
+    if (handler === SIG_DFL && DEFAULT_IGNORE_SIGNALS.has(sig)) return 0;
     const bit = 1n << BigInt(sig - 1);
-    if (this.sigMask & bit) return 0;
+    // Honor sigMask for both SIG_DFL and custom handlers; queue pending for delivery on unblock (I4).
+    if (this.sigMask & bit) {
+      this.sigPending |= bit;
+      return 0;
+    }
+    if (handler === SIG_DFL) throw new GuestExit(128 + sig);
     return E.NOSYS;
+  }
+  /** Deliver any pending signals that are now unmasked (called when rt_sigprocmask unblocks signals, I4). */
+  private flushPendingSignals(): void {
+    const deliverable = this.sigPending & ~this.sigMask;
+    if (!deliverable) return;
+    for (let sig = 1; sig <= NSIG; sig++) {
+      const bit = 1n << BigInt(sig - 1);
+      if (!(deliverable & bit)) continue;
+      this.sigPending &= ~bit;
+      const act = this.sigActions.get(sig);
+      const handler = act ? act.handler : SIG_DFL;
+      if (handler === SIG_IGN) continue;
+      if (handler === SIG_DFL) {
+        if (DEFAULT_IGNORE_SIGNALS.has(sig)) continue;
+        throw new GuestExit(128 + sig);
+      }
+      throw new Fatal(`signal ${sig} delivered to unsupported user handler 0x${handler.toString(16)}`);
+    }
   }
 
   /** The env.sys import can suspend on async stdin or a cooperative thread switch. */
@@ -987,7 +1164,7 @@ export class LinuxHost {
           const fl = u32(a0);
           if (fl & ~EPOLL_CLOEXEC) return B(E.INVAL);
           const fd = this.allocFd(0);
-          this.fds.set(fd, { kind: "epoll", h: -1, pos: null, refs: 1, statusFlags: O_RDWR, epoll: new Map() });
+          this.fds.set(fd, { kind: "epoll", h: -1, pos: null, refs: 1, statusFlags: O_RDWR, epoll: [], epollCursor: 0 });
           if (fl & EPOLL_CLOEXEC) this.cloexec.add(fd);
           return B(fd);
         }
@@ -999,8 +1176,13 @@ export class LinuxHost {
           const target = this.fds.get(fd);
           if (!target) return B(E.BADF);
           if (fd === epfd || target === ep) return B(E.INVAL);
+          // Linux rejects regular files, directories, and O_PATH descriptors with EPERM.
+          if (target.kind === "file" || target.kind === "dir" || target.kind === "path") return B(E.PERM);
+          // Key interest entries by (ofd, fd) so dup + close + fd-reuse never produces bogus EEXIST (I8).
+          const idx = ep.epoll.findIndex((e) => e.fd === fd && e.ofd === target);
           if (op === EPOLL_CTL_DEL) {
-            if (!ep.epoll.delete(fd)) return B(E.NOENT);
+            if (idx < 0) return B(E.NOENT);
+            ep.epoll.splice(idx, 1);
             return 0n;
           }
           if (op !== EPOLL_CTL_ADD && op !== EPOLL_CTL_MOD) return B(E.INVAL);
@@ -1008,12 +1190,12 @@ export class LinuxHost {
           const events = dv.getUint32(p, true);
           const data = dv.getBigUint64(p + 8, true);
           if (op === EPOLL_CTL_ADD) {
-            if (ep.epoll.has(fd)) return B(E.EXIST);
-            ep.epoll.set(fd, { ofd: target, events, data, oneshotDisabled: false, lastReady: 0, lastRev: -1 });
+            if (idx >= 0) return B(E.EXIST);
+            ep.epoll.push({ fd, ofd: target, events, data, oneshotDisabled: false, lastReady: 0, lastRev: -1 });
             return 0n;
           }
-          if (!ep.epoll.has(fd)) return B(E.NOENT);
-          ep.epoll.set(fd, { ofd: target, events, data, oneshotDisabled: false, lastReady: 0, lastRev: -1 });
+          if (idx < 0) return B(E.NOENT);
+          ep.epoll[idx] = { fd, ofd: target, events, data, oneshotDisabled: false, lastReady: 0, lastRev: -1 };
           return 0n;
         }
         case 22: { // epoll_pwait(epfd, events, maxevents, timeout, sigmask, sigsetsize)
@@ -1028,8 +1210,16 @@ export class LinuxHost {
             if (checkGuestRange(u8, a4, 8) < 0) return B(E.FAULT);
           }
           const scan = (): number => {
+            const list = ep.epoll!;
+            const len = list.length;
+            if (len === 0) return 0;
+            const start = (ep.epollCursor ?? 0) % len;
             let count = 0;
-            for (const entry of ep.epoll!.values()) {
+            let lastVisited = start;
+            for (let step = 0; step < len; step++) {
+              const i = (start + step) % len;
+              lastVisited = i;
+              const entry = list[i];
               if (entry.oneshotDisabled) continue;
               const raw = this.fdReadyEvents(entry.ofd);
               const matched = raw & (entry.events | EPOLLERR | EPOLLHUP);
@@ -1052,25 +1242,35 @@ export class LinuxHost {
                 this.dv.setBigUint64(off + 8, entry.data, true);
                 if (entry.events & EPOLLONESHOT) entry.oneshotDisabled = true;
                 count++;
-                if (count >= maxevents) break;
+                if (count >= maxevents) {
+                  // Rotate start cursor so maxevents=1 never starves other ready fds.
+                  ep.epollCursor = (lastVisited + 1) % len;
+                  break;
+                }
               }
             }
             return count;
           };
-          for (;;) {
-            const ready = scan();
-            if (ready > 0) return B(ready);
-            if (this.pending.length) {
-              this.runThread(this.pending.shift()!);
-              continue;
+          const waitStep = (): bigint | Promise<bigint> => {
+            for (;;) {
+              const ready = scan();
+              if (ready > 0) return B(ready);
+              if (this.parked) {
+                const y = this.parked.poll();
+                if (y) return y.then(() => waitStep());
+              } else if (this.pending.length) {
+                this.runThread(this.pending.shift()!);
+                continue;
+              }
+              if (timeout === 0) return 0n;
+              if (timeout > 0) {
+                if (this.o.sleep) this.o.sleep(timeout);
+                return B(scan());
+              }
+              throw new Fatal("epoll_pwait blocked indefinitely with no runnable thread");
             }
-            if (timeout === 0) return 0n;
-            if (timeout > 0) {
-              if (this.o.sleep) this.o.sleep(timeout);
-              return B(scan());
-            }
-            throw new Fatal("epoll_pwait blocked indefinitely with no runnable thread");
-          }
+          };
+          return waitStep();
         }
         case 23: case 24: { // dup, dup3
           const fd0 = i32(a0);
@@ -1189,7 +1389,10 @@ export class LinuxHost {
           const off = Number(i64(a1)), whence = u32(a2);
           if (f.kind === "dir") {
             if (whence === 0 && off >= 0) {
-              if (off === 0) f.entries = [".", "..", ...this.fsx.readdirSync(f.path!)];
+              if (off === 0) {
+                const curDir = this.currentDirHostPath(f);
+                if (curDir !== null) f.entries = [".", "..", ...this.fsx.readdirSync(curDir)];
+              }
               f.dirCursor = Math.min(off, f.entries!.length);
               f.pos = f.dirCursor;
               return B(f.pos);
@@ -1200,10 +1403,10 @@ export class LinuxHost {
           if (np < 0) return B(E.INVAL); f.pos = np; return B(np);
         }
         case 63: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return big(this.read(f, a1, u64(a2))); }
-        case 64: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return B(this.write(f, a1, u64(a2))); }
+        case 64: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return big(this.write(f, a1, u64(a2))); }
         case 65: case 66: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return big(this.iov(f, a1, i32(a2), n === 65)); }
         case 67: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return big(this.read(f, a1, u64(a2), Number(i64(a3)))); } // pread64
-        case 68: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return B(this.write(f, a1, u64(a2), Number(i64(a3)))); } // pwrite64
+        case 68: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return big(this.write(f, a1, u64(a2), Number(i64(a3)))); } // pwrite64
         case 72: { // pselect6: stdin and files always count as readable (a read then blocks or returns), stdout/stderr/files as writable
           const nfds = Math.min(i32(a0), 1024);
           if (nfds < 0) return B(E.INVAL);
@@ -1265,23 +1468,63 @@ export class LinuxHost {
           if (f.kind === "file") this.fsx.fsyncSync(f.h);
           return 0n;
         }
-        case 88: { // utimensat
+        case 88: { // utimensat (handles NULL path via futimesSync, AT_SYMLINK_NOFOLLOW via lutimesSync; fixes C2 & C3)
           const nofollow = (u32(a3) & AT_SYMLINK_NOFOLLOW) !== 0;
-          const p = a1 === 0n ? this.fds.get(d0)?.path : this.at(d0, this.cstr(a1), !nofollow);
-          if (!p) return B(E.BADF);
           const nowSec = Date.now() / 1000;
-          if (a2 === 0n) { this.fsx.utimesSync(p, nowSec, nowSec); return 0n; }
-          const tp = checkGuestRange(u8, a2, 32); if (tp < 0) return B(tp);
-          const aSec = dv.getBigInt64(tp, true), aNsec = dv.getBigInt64(tp + 8, true);
-          const mSec = dv.getBigInt64(tp + 16, true), mNsec = dv.getBigInt64(tp + 24, true);
-          const validNsec = (ns: bigint) => ns === BigInt(UTIME_NOW) || ns === BigInt(UTIME_OMIT) || (ns >= 0n && ns < 1_000_000_000n);
-          if (!validNsec(aNsec) || !validNsec(mNsec)) return B(E.INVAL);
-          if (aNsec === BigInt(UTIME_OMIT) && mNsec === BigInt(UTIME_OMIT)) { this.fsx.statSync(p); return 0n; }
+          let aSec = 0n, aNsec = BigInt(UTIME_NOW), mSec = 0n, mNsec = BigInt(UTIME_NOW);
+          if (a2 !== 0n) {
+            const tp = checkGuestRange(u8, a2, 32); if (tp < 0) return B(tp);
+            aSec = dv.getBigInt64(tp, true); aNsec = dv.getBigInt64(tp + 8, true);
+            mSec = dv.getBigInt64(tp + 16, true); mNsec = dv.getBigInt64(tp + 24, true);
+            const validNsec = (ns: bigint) => ns === BigInt(UTIME_NOW) || ns === BigInt(UTIME_OMIT) || (ns >= 0n && ns < 1_000_000_000n);
+            if (!validNsec(aNsec) || !validNsec(mNsec)) return B(E.INVAL);
+          }
+          const computeTimes = (curSt: StatLike | null) => {
+            const at = aNsec === BigInt(UTIME_NOW) ? nowSec : aNsec === BigInt(UTIME_OMIT) ? curSt!.atimeMs / 1000 : Number(aSec) + Number(aNsec) / 1e9;
+            const mt = mNsec === BigInt(UTIME_NOW) ? nowSec : mNsec === BigInt(UTIME_OMIT) ? curSt!.mtimeMs / 1000 : Number(mSec) + Number(mNsec) / 1e9;
+            return { at, mt };
+          };
+          if (a1 === 0n) {
+            const f = this.fds.get(d0);
+            if (!f) return B(E.BADF);
+            if ((f.kind === "file" || f.kind === "dir") && f.h >= 0) {
+              if (aNsec === BigInt(UTIME_OMIT) && mNsec === BigInt(UTIME_OMIT)) { this.fsx.fstatSync(f.h); return 0n; }
+              const curSt = aNsec === BigInt(UTIME_OMIT) || mNsec === BigInt(UTIME_OMIT) ? this.fsx.fstatSync(f.h) : null;
+              const { at, mt } = computeTimes(curSt);
+              if (this.fsx.futimesSync) { this.fsx.futimesSync(f.h, at, mt); return 0n; }
+              const p = f.kind === "dir" ? this.currentDirHostPath(f) : this.resolveOfdHostPath(f, true);
+              if (!p) return B(E.NOENT);
+              this.fsx.utimesSync(p, at, mt);
+              return 0n;
+            }
+            if (f.kind === "dir" || f.kind === "path") {
+              const p = f.kind === "dir" ? this.currentDirHostPath(f) : this.resolveOfdHostPath(f, false);
+              if (!p) return B(E.NOENT);
+              if (aNsec === BigInt(UTIME_OMIT) && mNsec === BigInt(UTIME_OMIT)) { this.fsx.lstatSync(p); return 0n; }
+              const curSt = aNsec === BigInt(UTIME_OMIT) || mNsec === BigInt(UTIME_OMIT) ? this.fsx.lstatSync(p) : null;
+              const { at, mt } = computeTimes(curSt);
+              if (this.fsx.lutimesSync) this.fsx.lutimesSync(p, at, mt);
+              else { if (this.fsx.lstatSync(p).isSymbolicLink()) return B(E.OPNOTSUPP); this.fsx.utimesSync(p, at, mt); }
+              return 0n;
+            }
+            return B(E.INVAL);
+          }
+          const p = this.at(d0, this.cstr(a1), !nofollow);
+          if (aNsec === BigInt(UTIME_OMIT) && mNsec === BigInt(UTIME_OMIT)) {
+            if (nofollow) this.fsx.lstatSync(p); else this.fsx.statSync(p);
+            return 0n;
+          }
           let curSt: StatLike | null = null;
-          if (aNsec === BigInt(UTIME_OMIT) || mNsec === BigInt(UTIME_OMIT)) curSt = this.fsx.statSync(p);
-          const at = aNsec === BigInt(UTIME_NOW) ? nowSec : aNsec === BigInt(UTIME_OMIT) ? curSt!.atimeMs / 1000 : Number(aSec) + Number(aNsec) / 1e9;
-          const mt = mNsec === BigInt(UTIME_NOW) ? nowSec : mNsec === BigInt(UTIME_OMIT) ? curSt!.mtimeMs / 1000 : Number(mSec) + Number(mNsec) / 1e9;
-          this.fsx.utimesSync(p, at, mt);
+          if (aNsec === BigInt(UTIME_OMIT) || mNsec === BigInt(UTIME_OMIT)) {
+            curSt = nofollow ? this.fsx.lstatSync(p) : this.fsx.statSync(p);
+          }
+          const { at, mt } = computeTimes(curSt);
+          if (nofollow) {
+            if (this.fsx.lutimesSync) this.fsx.lutimesSync(p, at, mt);
+            else { if (this.fsx.lstatSync(p).isSymbolicLink()) return B(E.OPNOTSUPP); this.fsx.utimesSync(p, at, mt); }
+          } else {
+            this.fsx.utimesSync(p, at, mt);
+          }
           return 0n;
         }
         case 93: { // exit (a thread, or tid 1 clearing its tid address and draining remaining threads before exit)
@@ -1349,6 +1592,17 @@ export class LinuxHost {
           const sig = i32(a0), sigsetsize = Number(u64(a3));
           if (sigsetsize !== 8 || sig < 1 || sig > NSIG) return B(E.INVAL);
           if (a1 !== 0n && (sig === SIGKILL || sig === SIGSTOP)) return B(E.INVAL);
+          // Read new action BEFORE writing oldact so aliased in/out buffers work (I3).
+          let nextAct: SigAction | undefined;
+          if (a1 !== 0n) {
+            const np = checkGuestRange(u8, a1, 32); if (np < 0) return B(np);
+            nextAct = {
+              handler: dv.getBigUint64(np, true),
+              flags: dv.getBigUint64(np + 8, true),
+              restorer: dv.getBigUint64(np + 16, true),
+              mask: dv.getBigUint64(np + 24, true),
+            };
+          }
           const prev = this.sigActions.get(sig) ?? { handler: SIG_DFL, flags: 0n, restorer: 0n, mask: 0n };
           if (a2 !== 0n) {
             const op = checkGuestRange(u8, a2, 32); if (op < 0) return B(op);
@@ -1357,33 +1611,36 @@ export class LinuxHost {
             dv.setBigUint64(op + 16, prev.restorer, true);
             dv.setBigUint64(op + 24, prev.mask, true);
           }
-          if (a1 !== 0n) {
-            const np = checkGuestRange(u8, a1, 32); if (np < 0) return B(np);
-            this.sigActions.set(sig, {
-              handler: dv.getBigUint64(np, true),
-              flags: dv.getBigUint64(np + 8, true),
-              restorer: dv.getBigUint64(np + 16, true),
-              mask: dv.getBigUint64(np + 24, true),
-            });
+          if (nextAct) {
+            this.sigActions.set(sig, nextAct);
+            if (nextAct.handler === SIG_IGN || (nextAct.handler === SIG_DFL && DEFAULT_IGNORE_SIGNALS.has(sig))) {
+              this.sigPending &= ~(1n << BigInt(sig - 1));
+            }
           }
           return 0n;
         }
         case 135: { // rt_sigprocmask(how, set, oldset, sigsetsize)
           const how = i32(a0), sigsetsize = Number(u64(a3));
           if (sigsetsize !== 8) return B(E.INVAL);
+          // Read input mask BEFORE writing oldset so aliased in/out buffers work (I3).
+          let newMask: bigint | undefined;
+          if (a1 !== 0n) {
+            if (how !== SIG_BLOCK && how !== SIG_UNBLOCK && how !== SIG_SETMASK) return B(E.INVAL);
+            const sp = checkGuestRange(u8, a1, 8); if (sp < 0) return B(sp);
+            newMask = dv.getBigUint64(sp, true);
+          }
           if (a2 !== 0n) {
             const op = checkGuestRange(u8, a2, 8); if (op < 0) return B(op);
             dv.setBigUint64(op, this.sigMask, true);
           }
-          if (a1 !== 0n) {
-            const sp = checkGuestRange(u8, a1, 8); if (sp < 0) return B(sp);
-            const mask = dv.getBigUint64(sp, true);
-            if (how === SIG_BLOCK) this.sigMask |= mask;
-            else if (how === SIG_UNBLOCK) this.sigMask &= ~mask;
-            else if (how === SIG_SETMASK) this.sigMask = mask;
-            else return B(E.INVAL);
+          if (newMask !== undefined) {
+            if (how === SIG_BLOCK) this.sigMask |= newMask;
+            else if (how === SIG_UNBLOCK) this.sigMask &= ~newMask;
+            else this.sigMask = newMask;
             // SIGKILL and SIGSTOP cannot be blocked
             this.sigMask &= ~((1n << BigInt(SIGKILL - 1)) | (1n << BigInt(SIGSTOP - 1)));
+            // Deliver any pending signals that were just unmasked (I4).
+            this.flushPendingSignals();
           }
           return 0n;
         }
@@ -1398,9 +1655,13 @@ export class LinuxHost {
         case 101: { // nanosleep(req, rem)
           const ts = readTimespec(u8, dv, a0);
           if (typeof ts === "number") return B(ts);
-          if (this.parked) { const y = this.parked.poll(); if (y) return y; }
-          else if (this.pending.length) this.drainPending();
           const ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
+          if (this.parked) {
+            const y = this.parked.poll();
+            if (y) return y.then(() => { if (ms > 0 && this.o.sleep) this.o.sleep(ms); return 0n; });
+          } else if (this.pending.length) {
+            this.drainPending();
+          }
           if (ms > 0 && this.o.sleep) this.o.sleep(ms);
           return 0n;
         }
@@ -1411,18 +1672,25 @@ export class LinuxHost {
           if (flags & ~TIMER_ABSTIME) return B(E.INVAL);
           const ts = readTimespec(u8, dv, a2);
           if (typeof ts === "number") return B(ts);
-          if (this.parked) { const y = this.parked.poll(); if (y) return y; }
-          else if (this.pending.length) this.drainPending();
-          let ms: number;
-          if (flags & TIMER_ABSTIME) {
-            const targetNs = ts.sec * 1_000_000_000n + ts.nsec;
-            const deltaNs = targetNs - this.clockNs(clockId);
-            ms = deltaNs > 0n ? Number(deltaNs) / 1e6 : 0;
-          } else {
-            ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
+          const finishSleep = () => {
+            let ms: number;
+            if (flags & TIMER_ABSTIME) {
+              const targetNs = ts.sec * 1_000_000_000n + ts.nsec;
+              const deltaNs = targetNs - this.clockNs(clockId);
+              ms = deltaNs > 0n ? Number(deltaNs) / 1e6 : 0;
+            } else {
+              ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
+            }
+            if (ms > 0 && this.o.sleep) this.o.sleep(ms);
+            return 0n;
+          };
+          if (this.parked) {
+            const y = this.parked.poll();
+            if (y) return y.then(finishSleep);
+          } else if (this.pending.length) {
+            this.drainPending();
           }
-          if (ms > 0 && this.o.sleep) this.o.sleep(ms);
-          return 0n;
+          return finishSleep();
         }
         case 113: { // clock_gettime
           const clockId = i32(a0);
@@ -1635,6 +1903,7 @@ export class LinuxHost {
             const t = this.pending.pop();
             if (t) {
               this.setRegFile(t.regs); this.tid = t.tid; ctid = t.ctid; this.altStack = undefined;
+              this.sigMask = t.sigMask; this.sigPending = 0n;
               begin(); return;
             }
             const resume = ready.shift();
@@ -1655,8 +1924,10 @@ export class LinuxHost {
         };
         const wait = (addr: number, timeout: boolean, mask: number) => new Promise<bigint>(done => {
           const regs = this.regFile(), tid = this.tid, clear = ctid, alt = this.altStack;
+          const smask = this.sigMask, spend = this.sigPending;
           const resume = (v: bigint) => {
-            this.setRegFile(regs); this.tid = tid; ctid = clear; this.altStack = alt; done(v);
+            this.setRegFile(regs); this.tid = tid; ctid = clear; this.altStack = alt;
+            this.sigMask = smask; this.sigPending = spend; done(v);
           };
           if (addr === -1) ready.push(() => resume(0n));
           else blocked.push({ addr, timeout, mask, resume });
