@@ -17,6 +17,7 @@ import {
   F_SETFD, F_SETFL, F_SETLK, F_SETLKW, F_UNLCK, FD_CLOEXEC,
   FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET,
   FUTEX_WAKE, FUTEX_WAKE_BITSET,
+  GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM,
   GuestFault, IOV_MAX, MADV_DONTNEED, MADV_FREE, MADV_WILLNEED,
   MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MAP_TYPE,
   NSIG, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK,
@@ -111,6 +112,21 @@ export interface HostOptions {
   /** guest path prefix -> `fs` path, longest prefix wins (e.g. {"/lib": "<sysroot>/lib", "/usr": "<sysroot>/usr"}) */
   mounts?: Record<string, string>;
   /**
+   * Confine all guest path operations inside this root directory (resolving `..` and symlinks within the root).
+   * Ignored when `unrestricted` is true.
+   */
+  root?: string;
+  /** Explicitly opt out of `--root` path confinement (use mount-prefix overlay only). */
+  unrestricted?: boolean;
+  /**
+   * Optional additional host directories accessible under their own absolute prefix even when `root` is set
+   * (e.g., a host working directory passed by `runNode` for Alpine workloads). Symlinks inside each directory
+   * cannot escape that directory.
+   */
+  allowedDirs?: string[];
+  /** Opt in to deterministic pseudo-random bytes for `getrandom` and `AT_RANDOM` (default: platform CSPRNG). */
+  deterministicRng?: boolean;
+  /**
    * PIC guests: the translated module of an ELF file the process maps (its interpreter, and every library the
    * guest's own dynamic linker mmaps). `fsPath` is the file as `fs` names it. Required when meta.pic is set.
    */
@@ -169,13 +185,30 @@ interface Ofd {
   h: number;
   pos: number | null;
   path?: string;
+  /** guest-visible normalized path (used for dirfd resolution under root confinement) */
+  guestPath?: string;
   entries?: string[];
   dirCursor?: number;
   refs: number;
 }
 
+export function normalizePosix(p: string): string {
+  const abs = p.startsWith("/");
+  const out: string[] = [];
+  for (const s of p.split("/")) {
+    if (s === "" || s === ".") continue;
+    if (s === "..") {
+      if (out.length && out[out.length - 1] !== "..") out.pop();
+      else if (!abs) out.push("..");
+    } else {
+      out.push(s);
+    }
+  }
+  return abs ? "/" + out.join("/") : out.length ? out.join("/") : ".";
+}
+
 export function joinPath(base: string, p: string): string {
-  if (p.startsWith("/")) return p;
+  if (p.startsWith("/")) return normalizePosix(p);
   const parts = (base === "" ? [] : base.split("/")).concat(p.split("/"));
   const out: string[] = [];
   for (const s of parts) { if (s === "" || s === ".") { if (!out.length && base.startsWith("/")) out.push(""); continue; } if (s === ".." && out.length && out.at(-1) !== ".." && out.at(-1) !== "") out.pop(); else out.push(s); }
@@ -214,14 +247,25 @@ export class LinuxHost {
     wake: (addr: number, count: number, mask: number) => number;
   };
   private pending: Thread[] = []; private tid = 1; private nextTid = 2; private mainExitCode = 0;
+  private mainCtid = 0;
+  private rngSeq = 0;
+  private readonly confinedRoot?: string;
+  private readonly allowedDirs: string[];
   constructor(o: HostOptions) {
-    this.o = o; this.cwd = o.cwd ?? ".";
+    this.o = o;
+    this.confinedRoot = o.root && !o.unrestricted ? normalizePosix(o.root).replace(/\/+$/, "") || "/" : undefined;
+    this.allowedDirs = (o.allowedDirs ?? []).map((d) => normalizePosix(d).replace(/\/+$/, "") || "/");
+    this.cwd = o.cwd ?? (this.confinedRoot ? "/" : ".");
     this.fds.set(0, { kind: "stdin", h: -1, pos: null, refs: 1, statusFlags: O_RDONLY });
     this.fds.set(1, { kind: "stdout", h: -1, pos: null, refs: 1, statusFlags: O_WRONLY });
     this.fds.set(2, { kind: "stderr", h: -1, pos: null, refs: 1, statusFlags: O_WRONLY });
     const si = o.stdin;
     if (si && "bytes" in si) this.stdinBuf = si.bytes;
-    if (si && "path" in si) this.fds.set(0, { kind: "file", h: this.fsx.openSync(this.at(AT_FDCWD, si.path), this.fsx.constants.O_RDONLY), pos: 0, path: si.path, refs: 1, statusFlags: O_RDONLY });
+    // Host-provided stdin file path is opened directly (like shell redirection before execve).
+    if (si && "path" in si) {
+      const hostPath = si.path.startsWith("/") ? si.path : joinPath(this.cwd, si.path);
+      this.fds.set(0, { kind: "file", h: this.fsx.openSync(hostPath, this.fsx.constants.O_RDONLY), pos: 0, path: hostPath, refs: 1, statusFlags: O_RDONLY });
+    }
   }
   private get fsx(): FsLike { if (!this.o.fs) throw Object.assign(new Error("no file system"), { code: "ENOENT" }); return this.o.fs; }
 
@@ -258,18 +302,111 @@ export class LinuxHost {
     if (min <= this.nextFd) this.nextFd = fd;
     return fd;
   }
-  /** resolve a path argument relative to a directory fd */
-  private at(dirfd: number, p: string) {
-    if (p.startsWith("/")) return this.mounted(p);
-    if (dirfd === AT_FDCWD) return joinPath(this.cwd, p);
-    const d = this.fds.get(dirfd); return joinPath(d?.path ?? this.cwd, p);
+  /**
+   * Resolve a virtual path component-by-component strictly inside `rootDir`.
+   * Symlinks are expanded relative to `rootDir` (absolute symlink targets reset to `rootDir`,
+   * and `..` never escapes above `rootDir`), preventing host filesystem escapes.
+   */
+  private walkConfined(rootDir: string, relVirt: string, followLast: boolean): { hostPath: string; guestPath: string } {
+    const joinRoot = (parts: string[]) => (parts.length ? (rootDir === "/" ? "/" : rootDir + "/") + parts.join("/") : rootDir);
+    let resolved: string[] = [];
+    const queue = relVirt.split("/").filter(Boolean);
+    let hops = 0;
+    while (queue.length > 0) {
+      const comp = queue.shift()!;
+      if (comp === ".") continue;
+      if (comp === "..") { resolved.pop(); continue; }
+      const isLast = queue.length === 0;
+      const cand = joinRoot([...resolved, comp]);
+      if (!isLast || followLast) {
+        let st: StatLike | null = null;
+        try { st = this.fsx.lstatSync(cand); } catch { /* absent */ }
+        if (st?.isSymbolicLink()) {
+          if (++hops > 40) throw Object.assign(new Error(`ELOOP: ${relVirt}`), { code: "ELOOP" });
+          const target = this.fsx.readlinkSync(cand);
+          if (target.startsWith("/")) {
+            resolved = [];
+            queue.unshift(...target.split("/").filter(Boolean));
+          } else {
+            queue.unshift(...target.split("/").filter(Boolean));
+          }
+          continue;
+        }
+      }
+      resolved.push(comp);
+    }
+    return { hostPath: joinRoot(resolved), guestPath: "/" + resolved.join("/") };
   }
-  /** apply the mount table to an absolute guest path */
+
+  /** resolve a path argument relative to a directory fd, enforcing `--root` confinement when configured */
+  private resolveAt(dirfd: number, p: string, followLast = true): { hostPath: string; guestPath: string } {
+    let baseVirt: string;
+    if (p.startsWith("/")) {
+      baseVirt = normalizePosix(p);
+    } else if (dirfd === AT_FDCWD) {
+      baseVirt = this.cwd.startsWith("/") ? joinPath(this.cwd, p) : joinPath(this.cwd, p);
+    } else {
+      const d = this.fds.get(dirfd);
+      if (!d) throw Object.assign(new Error(`EBADF: ${dirfd}`), { code: "EBADF" });
+      if (d.kind !== "dir" && d.kind !== "path") throw Object.assign(new Error(`ENOTDIR: ${dirfd}`), { code: "ENOTDIR" });
+      const base = this.confinedRoot ? (d.guestPath ?? "/") : (d.path ?? this.cwd);
+      baseVirt = joinPath(base, p);
+    }
+    if (this.confinedRoot) {
+      const norm = baseVirt.startsWith("/") ? normalizePosix(baseVirt) : normalizePosix("/" + baseVirt);
+      // Check explicitly allowed workspace directories (e.g., host cwd passed to runNode).
+      for (const dir of this.allowedDirs) {
+        if (norm === dir || norm.startsWith(dir + "/")) {
+          const sub = norm.slice(dir.length);
+          const w = this.walkConfined(dir, sub, followLast);
+          return { hostPath: w.hostPath, guestPath: dir + (w.guestPath === "/" ? "" : w.guestPath) };
+        }
+      }
+      return this.walkConfined(this.confinedRoot, norm, followLast);
+    }
+    if (baseVirt.startsWith("/")) {
+      const norm = normalizePosix(baseVirt);
+      return { hostPath: this.mounted(norm), guestPath: norm };
+    }
+    return { hostPath: baseVirt, guestPath: baseVirt };
+  }
+  /** resolve a path argument relative to a directory fd */
+  private at(dirfd: number, p: string, followLast = true): string {
+    return this.resolveAt(dirfd, p, followLast).hostPath;
+  }
+  /** apply the mount table to an absolute guest path (normalizing `..` BEFORE prefix lookup) */
   mounted(p: string): string {
-    const m = this.o.mounts; if (!m) return p;
+    const norm = normalizePosix(p);
+    if (this.confinedRoot) {
+      for (const dir of this.allowedDirs) {
+        if (norm === dir || norm.startsWith(dir + "/")) {
+          return this.walkConfined(dir, norm.slice(dir.length), true).hostPath;
+        }
+      }
+      return this.walkConfined(this.confinedRoot, norm, true).hostPath;
+    }
+    const m = this.o.mounts; if (!m) return norm;
     let best = "";
-    for (const k of Object.keys(m)) if ((p === k || p.startsWith(k.endsWith("/") ? k : k + "/")) && k.length > best.length) best = k;
-    return best ? m[best] + p.slice(best.length) : p;
+    for (const k of Object.keys(m)) {
+      const kn = normalizePosix(k);
+      if ((norm === kn || norm.startsWith(kn === "/" ? "/" : kn + "/")) && kn.length > best.length) best = k;
+    }
+    if (!best) return norm;
+    const kn = normalizePosix(best);
+    return m[best] + norm.slice(kn === "/" ? 0 : kn.length);
+  }
+  private fillRandom(dst: Uint8Array) {
+    if (this.o.deterministicRng) {
+      for (let i = 0; i < dst.length; i++) dst[i] = (this.rngSeq++ * 37 + 11) & 255;
+      return;
+    }
+    const c = globalThis.crypto;
+    if (!c || typeof c.getRandomValues !== "function") {
+      throw new Fatal("Platform CSPRNG (globalThis.crypto.getRandomValues) is unavailable");
+    }
+    for (let off = 0; off < dst.length; off += 65536) {
+      c.getRandomValues(dst.subarray(off, Math.min(off + 65536, dst.length)));
+    }
   }
   private putStat(ptr: number | bigint, st: Partial<StatLike> & { mode: number }) {
     const p = checkGuestRange(this.u8, ptr, 128);
@@ -510,7 +647,9 @@ export class LinuxHost {
   }
   private openat(dirfd: number, pathArg: string, fl: number, mode: number): number {
     const fs = this.fsx, C = fs.constants;
-    const p = this.at(dirfd, pathArg);
+    const followLast = (fl & O_NOFOLLOW) === 0;
+    const res = this.resolveAt(dirfd, pathArg, followLast);
+    const p = res.hostPath;
     const acc = fl & O_ACCMODE;
     const statusFlags = acc | (fl & (O_APPEND | O_NONBLOCK | O_DIRECTORY | O_PATH));
     if ((fl & O_TMPFILE) === O_TMPFILE) { // anonymous file in that directory: create, then unlink
@@ -530,7 +669,7 @@ export class LinuxHost {
       const st = (fl & O_NOFOLLOW) ? fs.lstatSync(p) : fs.statSync(p);
       if ((fl & O_DIRECTORY) && !st.isDirectory()) return E.NOTDIR;
       const fd = this.allocFd();
-      this.fds.set(fd, { kind: "path", h: -1, pos: null, path: p, refs: 1, statusFlags });
+      this.fds.set(fd, { kind: "path", h: -1, pos: null, path: p, guestPath: res.guestPath, refs: 1, statusFlags });
       if (fl & O_CLOEXEC) this.cloexec.add(fd);
       return fd;
     }
@@ -544,7 +683,7 @@ export class LinuxHost {
       if (acc !== O_RDONLY || (fl & (O_CREAT | O_TRUNC))) return E.ISDIR;
       const entries = [".", "..", ...fs.readdirSync(p)];
       const fd = this.allocFd();
-      this.fds.set(fd, { kind: "dir", h: -1, pos: 0, path: p, entries, dirCursor: 0, refs: 1, statusFlags: O_RDONLY | (fl & (O_NONBLOCK | O_DIRECTORY)), nonblock: !!(fl & O_NONBLOCK) });
+      this.fds.set(fd, { kind: "dir", h: -1, pos: 0, path: p, guestPath: res.guestPath, entries, dirCursor: 0, refs: 1, statusFlags: O_RDONLY | (fl & (O_NONBLOCK | O_DIRECTORY)), nonblock: !!(fl & O_NONBLOCK) });
       if (fl & O_CLOEXEC) this.cloexec.add(fd);
       return fd;
     }
@@ -554,7 +693,7 @@ export class LinuxHost {
       | (fl & O_TRUNC ? C.O_TRUNC : 0) | (fl & O_APPEND ? C.O_APPEND : 0);
     const h = fs.openSync(p, flags, mode & 0o777);
     const fd = this.allocFd();
-    this.fds.set(fd, { kind: "file", h, pos: 0, path: p, refs: 1, statusFlags, nonblock: !!(fl & O_NONBLOCK) });
+    this.fds.set(fd, { kind: "file", h, pos: 0, path: p, guestPath: res.guestPath, refs: 1, statusFlags, nonblock: !!(fl & O_NONBLOCK) });
     if (fl & O_CLOEXEC) this.cloexec.add(fd);
     return fd;
   }
@@ -992,19 +1131,19 @@ export class LinuxHost {
           }
           return B(E.NOTTY);
         }
-        case 34: { this.fsx.mkdirSync(this.at(d0, this.cstr(a1)), { mode: u32(a2) & 0o777 }); return 0n; } // mkdirat
+        case 34: { this.fsx.mkdirSync(this.at(d0, this.cstr(a1), false), { mode: u32(a2) & 0o777 }); return 0n; } // mkdirat
         case 35: { // unlinkat; musl's remove() expects EISDIR for a directory without AT_REMOVEDIR
-          const p = this.at(d0, this.cstr(a1));
+          const p = this.at(d0, this.cstr(a1), false);
           if (u32(a2) & AT_REMOVEDIR) this.fsx.rmdirSync(p); else { if (this.fsx.lstatSync(p).isDirectory()) return B(E.ISDIR); this.fsx.unlinkSync(p); }
           return 0n;
         }
-        case 36: { this.fsx.symlinkSync(this.cstr(a0), this.at(i32(a1), this.cstr(a2))); return 0n; } // symlinkat
+        case 36: { this.fsx.symlinkSync(this.cstr(a0), this.at(i32(a1), this.cstr(a2), false)); return 0n; } // symlinkat
         case 38: case 276: { // renameat, renameat2
           const flags = n === 276 ? u32(a4) : 0;
           if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE)) return B(E.INVAL);
           if ((flags & RENAME_NOREPLACE) && (flags & RENAME_EXCHANGE)) return B(E.INVAL);
           if (flags & RENAME_EXCHANGE) return B(E.NOSYS);
-          const from = this.at(d0, this.cstr(a1)), to = this.at(i32(a2), this.cstr(a3));
+          const from = this.at(d0, this.cstr(a1), false), to = this.at(i32(a2), this.cstr(a3), false);
           if (flags & RENAME_NOREPLACE) {
             let exists = false; try { this.fsx.lstatSync(to); exists = true; } catch { /* absent */ }
             if (exists) return B(E.EXIST);
@@ -1017,7 +1156,12 @@ export class LinuxHost {
           const len = i64(a1); if (len < 0n) return B(E.INVAL);
           this.fsx.ftruncateSync(f.h, Number(len)); return 0n;
         }
-        case 48: case 439: { this.fsx.accessSync(this.at(d0, this.cstr(a1)), u32(a2) & 7); return 0n; } // faccessat, faccessat2
+        case 48: case 439: {
+          const nofollow = n === 439 && (u32(a3) & AT_SYMLINK_NOFOLLOW) !== 0;
+          const p = this.at(d0, this.cstr(a1), !nofollow);
+          if (nofollow) this.fsx.lstatSync(p); else this.fsx.accessSync(p, u32(a2) & 7);
+          return 0n;
+        } // faccessat, faccessat2
         case 52: case 55: { if (!this.fds.has(i32(a0))) return B(E.BADF); return 0n; } // fchmod, fchown
         case 53: case 54: { this.cstr(a1); return 0n; } // fchmodat, fchownat
         case 56: return B(this.openat(d0, this.cstr(a1), u32(a2), u32(a3)));
@@ -1101,16 +1245,18 @@ export class LinuxHost {
           }
           return B(ready);
         }
-        case 78: { // readlinkat: real symlinks only
+        case 78: { // readlinkat: real symlinks only (do not follow final symlink!)
           const bufSz = Number(u64(a3));
           const p = checkGuestRange(u8, a2, bufSz); if (p < 0) return B(p);
-          const t = enc.encode(this.fsx.readlinkSync(this.at(d0, this.cstr(a1))));
+          const t = enc.encode(this.fsx.readlinkSync(this.at(d0, this.cstr(a1), false)));
           const k = Math.min(t.length, bufSz); u8.set(t.subarray(0, k), p); return B(k);
         }
         case 79: { // newfstatat
           const p = this.cstr(a1); const flags = u32(a3);
           if (p === "" && flags & AT_EMPTY_PATH) { const f = this.fds.get(d0); if (!f) return B(E.BADF); this.statFd(f, a2); return 0n; }
-          const q = this.at(d0, p); this.putStat(a2, flags & AT_SYMLINK_NOFOLLOW ? this.fsx.lstatSync(q) : this.fsx.statSync(q)); return 0n;
+          const nofollow = (flags & AT_SYMLINK_NOFOLLOW) !== 0;
+          const q = this.at(d0, p, !nofollow);
+          this.putStat(a2, nofollow ? this.fsx.lstatSync(q) : this.fsx.statSync(q)); return 0n;
         }
         case 80: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); this.statFd(f, a1); return 0n; } // fstat
         case 82: case 83: { // fsync, fdatasync
@@ -1120,7 +1266,8 @@ export class LinuxHost {
           return 0n;
         }
         case 88: { // utimensat
-          const p = a1 === 0n ? this.fds.get(d0)?.path : this.at(d0, this.cstr(a1));
+          const nofollow = (u32(a3) & AT_SYMLINK_NOFOLLOW) !== 0;
+          const p = a1 === 0n ? this.fds.get(d0)?.path : this.at(d0, this.cstr(a1), !nofollow);
           if (!p) return B(E.BADF);
           const nowSec = Date.now() / 1000;
           if (a2 === 0n) { this.fsx.utimesSync(p, nowSec, nowSec); return 0n; }
@@ -1137,14 +1284,22 @@ export class LinuxHost {
           this.fsx.utimesSync(p, at, mt);
           return 0n;
         }
-        case 93: { // exit (a thread, or tid 1 draining remaining threads before process exit)
+        case 93: { // exit (a thread, or tid 1 clearing its tid address and draining remaining threads before exit)
           if (this.tid !== 1) throw new ThreadExit();
+          if (this.mainCtid) {
+            const p = checkGuestRange(u8, this.mainCtid, 4);
+            if (p > 0) dv.setInt32(p, 0, true);
+          }
           if (this.parked) { this.mainExitCode = x0 & 0xff; throw new ThreadExit(); }
           this.drainPending();
           throw new GuestExit(x0 & 0xff);
         }
         case 94: throw new GuestExit(x0 & 0xff); // exit_group
-        case 96: case 178: return B(this.tid); // set_tid_address, gettid
+        case 96: { // set_tid_address
+          if (this.tid === 1) this.mainCtid = Number(u64(a0));
+          return B(this.tid);
+        }
+        case 178: return B(this.tid); // gettid
         case 172: return 1n; // getpid
         case 98: { // futex: validate alignment/value even when single-threaded; a wait that would block runs a pending thread
           const op = u32(a1) & FUTEX_CMD_MASK;
@@ -1371,10 +1526,12 @@ export class LinuxHost {
           }
           return 0n;
         }
-        case 278: { // getrandom
+        case 278: { // getrandom(buf, buflen, flags)
+          const fl = u32(a2);
+          if (fl & ~(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) return B(E.INVAL);
           const len = Number(u64(a1));
           const p = checkGuestRange(u8, a0, len); if (p < 0) return B(p);
-          for (let i = 0; i < len; i++) u8[p + i] = (i * 37 + 11) & 255;
+          if (len > 0) this.fillRandom(u8.subarray(p, p + len));
           return B(len);
         }
         case 293: return B(E.NOSYS); // rseq
@@ -1429,7 +1586,7 @@ export class LinuxHost {
     const envp = (this.o.env ?? ["PATH=/bin", "HOME=/", "TZ=UTC", "LC_ALL=C"]).map(push);
     const execfn = push(this.o.argv[0] ?? "");
     const plat = push("aarch64");
-    sp -= 16; const rnd = sp; for (let i = 0; i < 16; i++) this.u8[rnd + i] = i * 17 + 3;
+    sp -= 16; const rnd = sp; this.fillRandom(this.u8.subarray(rnd, rnd + 16));
     // AT_PHDR AT_PHENT AT_PHNUM AT_PAGESZ AT_ENTRY AT_UID AT_EUID AT_GID AT_EGID AT_HWCAP(0) AT_HWCAP2(0) AT_PLATFORM AT_CLKTCK AT_SECURE AT_RANDOM AT_EXECFN
     // AT_BASE (7) only for PIC guests, so static guests see the exact stack layout they always did
     const aux = [[3, phdr], [4, phent], [5, phnum], [6, 4096], ...(this.regs ? [[7, atBase]] : []), [9, entry], [11, 0], [12, 0], [13, 0], [14, 0], [16, 0], [26, 0], [15, plat], [17, 100], [23, 0], [25, rnd], [31, execfn], [0, 0]];

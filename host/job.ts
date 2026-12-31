@@ -25,14 +25,15 @@ function load(elf: Uint8Array, name: string) {
       const wasm = path.join(dir, "module");
       const json = path.join(dir, "meta");
       fs.writeFileSync(src, elf);
+      const { env } = cache.translatorEnv();
       const r = spawnSync(cache.tiru, [src, "-o", wasm], {
-        timeout: Math.max(1, deadline - Date.now()), killSignal: "SIGKILL", maxBuffer: 64 << 20,
+        timeout: Math.max(1, deadline - Date.now()), killSignal: "SIGKILL", maxBuffer: 64 << 20, env,
       });
       if (r.error) throw r.error;
       if (r.status !== 0) throw Error(`translation failed for ${name}: ${r.stderr.toString().slice(0, 512)}`);
       fs.writeFileSync(json, r.stdout);
-      fs.renameSync(json, e.json);
       fs.renameSync(wasm, e.wasm);
+      fs.renameSync(json, e.json);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
   const size = fs.statSync(e.wasm).size + fs.statSync(e.json).size;
@@ -55,14 +56,16 @@ function execute(j: Job) {
   if (![256, 512, 768].includes(memory) || !Number.isInteger(output) || output < 0 || output > 8 << 20)
     throw Error("invalid limits");
   if (j.root && !j.hostFiles || j.hostFiles && j.files) throw Error("incompatible file policy");
-  const mounts = j.root ? sysrootMounts(j.root) : undefined;
-  const cwd = j.cwd ?? (j.hostFiles ? process.cwd() : "/");
-  const file = mounts && mounts["/" + j.program.split("/")[1]]
-    ? path.join(j.root!, j.program) : path.resolve(j.program);
+  const absRoot = j.root ? path.resolve(j.root) : undefined;
+  const mounts = absRoot ? sysrootMounts(absRoot) : undefined;
+  const cwd = j.cwd ?? (absRoot ? "/" : j.hostFiles ? process.cwd() : "/");
+  const normProg = path.posix.resolve("/", j.program);
+  const file = absRoot && j.program.startsWith("/")
+    ? path.join(absRoot, normProg) : path.resolve(j.program);
   const st = fs.statSync(file);
   if (!st.isFile() || st.size > 64 << 20) throw Error("expected a regular ELF up to 64 MiB");
   const elf = fs.readFileSync(file);
-  const p = { ...load(elf, file), elf, mounts, loadModule: load };
+  const p = { ...load(elf, file), elf, root: absRoot, mounts, loadModule: load };
   const limits = { memory: memory << 20, output, calls: 2_000_000, unsupported() {} };
   const start = process.threadCpuUsage();
   const cpuNs = () => {

@@ -22,59 +22,129 @@ import { LinuxHost, type GuestModule, type HostOptions, type FsLike, type Stdin 
 
 const repo = path.resolve(import.meta.dirname, "..");
 
+/** Translator-affecting environment variables included in the cache key and forwarded explicitly. */
+const TRANSLATOR_ENV_KEYS = ["TIRU_COV", "TIRU_NO_FDE", "TIRU_NO_NORET", "TIRU_LD2_SCALAR"] as const;
+
 /**
- * Translated modules of the ELF files PIC guests load, keyed by the file's sha256: <dir>/<sha>.wasm and .json.
- * A miss runs tiru on the file. Compiled modules are kept in memory for the life of the cache object.
+ * Translated modules of the ELF files PIC guests load, keyed by the file's sha256, translator build stamp,
+ * and translator-affecting environment variables: <dir>/<sha>-<stamp>[-<env>].wasm and .json.
+ * A miss runs tiru on the exact hashed bytes via a temporary file. Compiled modules are kept in memory for
+ * the life of the cache object.
  */
 export class ModuleCache {
   private mem = new Map<string, GuestModule>();
-  private byPath = new Map<string, string>();
   translated: { path: string; ms: number; stats: Record<string, number> }[] = [];
   dir: string; tiru: string; private stamp = "";
-  constructor(dir = process.env.TIRU_CACHE ?? path.join(repo, "out", "modcache"), tiru = process.env.TIRU_BIN ?? path.join(repo, "target", "release", "tiru")) { this.dir = dir; this.tiru = tiru; }
-  /** cache file names for an ELF file */
-  entry(elf: Uint8Array, fsPath: string): { h: string; wasm: string; json: string } {
-    const key = `${fsPath}:${elf.length}`;
-    const h = this.byPath.get(key) ?? crypto.createHash("sha256").update(elf).digest("hex"); this.byPath.set(key, h);
-    // translations depend on the translator: the cache key includes the tiru binary's size and mtime
-    if (!this.stamp) { try { const st = fs.statSync(this.tiru); this.stamp = `${st.size.toString(36)}${Math.floor(st.mtimeMs).toString(36)}`; } catch { this.stamp = "none"; } }
-    return { h, wasm: path.join(this.dir, `${h}-${this.stamp}.wasm`), json: path.join(this.dir, `${h}-${this.stamp}.json`) };
+  private readonly envSource: Record<string, string | undefined>;
+  constructor(
+    dir = process.env.TIRU_CACHE ?? path.join(repo, "out", "modcache"),
+    tiru = process.env.TIRU_BIN ?? path.join(repo, "target", "release", "tiru"),
+    envSource: Record<string, string | undefined> = process.env,
+  ) {
+    this.dir = dir;
+    this.tiru = tiru;
+    this.envSource = envSource;
   }
-  /** delete entries made by other tiru builds */
+  /** explicit scrubbed environment for spawning `tiru` and a stable tag for cache keys */
+  translatorEnv(): { env: NodeJS.ProcessEnv; tag: string } {
+    const env: NodeJS.ProcessEnv = {};
+    for (const k of ["PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL"]) {
+      if (this.envSource[k] !== undefined) env[k] = this.envSource[k];
+    }
+    const pairs: string[] = [];
+    for (const k of TRANSLATOR_ENV_KEYS) {
+      const v = this.envSource[k];
+      if (v !== undefined && v !== "") {
+        env[k] = v;
+        pairs.push(`${k}=${v}`);
+      }
+    }
+    const tag = pairs.length ? "-" + crypto.createHash("sha256").update(pairs.join("\0")).digest("hex").slice(0, 12) : "";
+    return { env, tag };
+  }
+  /** cache file names for an ELF file (always hashes `elf` directly; never relies on stale path:length memos) */
+  entry(elf: Uint8Array, _fsPath: string): { h: string; wasm: string; json: string } {
+    const h = crypto.createHash("sha256").update(elf).digest("hex");
+    // translations depend on the translator binary and translator-affecting env vars
+    if (!this.stamp) {
+      try { const st = fs.statSync(this.tiru); this.stamp = `${st.size.toString(36)}${Math.floor(st.mtimeMs).toString(36)}`; }
+      catch { this.stamp = "none"; }
+    }
+    const { tag } = this.translatorEnv();
+    const base = `${h}-${this.stamp}${tag}`;
+    return { h, wasm: path.join(this.dir, `${base}.wasm`), json: path.join(this.dir, `${base}.json`) };
+  }
+  /** delete completed entries made by other tiru builds (ignores in-flight `.tmp` files) */
   prune(): number {
     if (!fs.existsSync(this.dir)) return 0;
     this.entry(new Uint8Array(0), "");
-    let n = 0; for (const f of fs.readdirSync(this.dir)) if (/^[0-9a-f]{64}-/.test(f) && !f.startsWith(`${f.slice(0, 64)}-${this.stamp}.`)) { fs.rmSync(path.join(this.dir, f), { force: true }); n++; }
+    let n = 0;
+    for (const f of fs.readdirSync(this.dir)) {
+      const m = /^([0-9a-f]{64})-([^.-]+)(?:-[0-9a-f]+)?\.(wasm|json)$/.exec(f);
+      if (m && m[2] !== this.stamp) {
+        fs.rmSync(path.join(this.dir, f), { force: true });
+        n++;
+      }
+    }
     return n;
   }
-  /** tiru's command line for a cache miss (writes to a unique temporary file, then renames: safe across processes) */
+  /** tiru's command line for a cache miss (writes both .wasm and .json to temp files, then atomically renames) */
   command(src: string, e: { wasm: string; json: string }): { argv: string[]; finish: (stdout: Buffer | string) => Record<string, number> } {
-    const tmp = `${e.wasm}.${process.pid}.${Math.random().toString(36).slice(2)}`;
+    const uniq = `${process.pid}.${Math.random().toString(36).slice(2)}`;
+    const tmpWasm = `${e.wasm}.${uniq}.tmp`;
+    const tmpJson = `${e.json}.${uniq}.tmp`;
     fs.mkdirSync(this.dir, { recursive: true });
-    return { argv: [src, "-o", tmp], finish: (out) => { fs.writeFileSync(e.json, out); fs.renameSync(tmp, e.wasm); return JSON.parse(out.toString()); } };
+    return {
+      argv: [src, "-o", tmpWasm],
+      finish: (out) => {
+        const parsed = JSON.parse(out.toString());
+        try {
+          fs.writeFileSync(tmpJson, out);
+          fs.renameSync(tmpWasm, e.wasm);
+          fs.renameSync(tmpJson, e.json);
+        } catch (err) {
+          fs.rmSync(tmpWasm, { force: true });
+          fs.rmSync(tmpJson, { force: true });
+          throw err;
+        }
+        return parsed;
+      },
+    };
   }
   load = (elf: Uint8Array, fsPath: string): GuestModule => {
     const e = this.entry(elf, fsPath);
-    const hit = this.mem.get(e.h); if (hit) return hit;
+    const hit = this.mem.get(e.wasm); if (hit) return hit;
     if (!fs.existsSync(e.wasm) || !fs.existsSync(e.json)) {
-      let src = fsPath;
-      if (!fs.existsSync(src)) { fs.mkdirSync(this.dir, { recursive: true }); src = path.join(this.dir, `${e.h}.elf`); fs.writeFileSync(src, elf); }
-      const t0 = performance.now(); const c = this.command(src, e);
-      const r = spawnSync(this.tiru, c.argv, { maxBuffer: 1 << 26 });
-      if (r.status !== 0) throw new Error(`tiru failed on ${fsPath}: ${r.stderr}`);
-      this.translated.push({ path: fsPath, ms: performance.now() - t0, stats: c.finish(r.stdout) });
+      fs.mkdirSync(this.dir, { recursive: true });
+      // Always translate from a temp copy of the exact hashed bytes: avoids TOCTOU races and
+      // never passes synthetic names (like "fd3") or unverified relative paths to fs.existsSync.
+      const src = path.join(this.dir, `${e.h}.${process.pid}.${Math.random().toString(36).slice(2)}.elf.tmp`);
+      fs.writeFileSync(src, elf);
+      try {
+        const t0 = performance.now(); const c = this.command(src, e);
+        const { env } = this.translatorEnv();
+        const r = spawnSync(this.tiru, c.argv, { maxBuffer: 1 << 26, env });
+        if (r.error) throw r.error;
+        if (r.status !== 0) throw new Error(`tiru failed on ${fsPath || "<anonymous>"}: ${r.stderr}`);
+        this.translated.push({ path: fsPath, ms: performance.now() - t0, stats: c.finish(r.stdout) });
+      } finally {
+        fs.rmSync(src, { force: true });
+      }
     }
     const gm = { mod: new WebAssembly.Module(fs.readFileSync(e.wasm)), meta: JSON.parse(fs.readFileSync(e.json, "utf8")) };
-    this.mem.set(e.h, gm); return gm;
+    this.mem.set(e.wasm, gm); return gm;
   };
 }
 /** mount table for an unpacked root file system */
 export const sysrootMounts = (root: string): Record<string, string> => Object.fromEntries(["/lib", "/usr", "/etc"].map((d) => [d, path.join(path.resolve(root), d.slice(1))]));
 /** a program from a root file system (guest path such as /usr/bin/jq), its module from the cache */
 export function rootProgram(root: string, guestPath: string, cache: ModuleCache): Program {
-  const p = sysrootMounts(root)["/" + guestPath.split("/")[1]] ? path.join(path.resolve(root), guestPath) : guestPath;
+  const absRoot = path.resolve(root);
+  const norm = path.posix.resolve("/", guestPath);
+  const inRoot = path.join(absRoot, norm);
+  const p = guestPath.startsWith("/") ? inRoot : (fs.existsSync(inRoot) ? inRoot : guestPath);
   const elf = fs.readFileSync(p); const gm = cache.load(elf, p);
-  return { mod: gm.mod, meta: gm.meta, elf, mounts: sysrootMounts(root), loadModule: cache.load };
+  return { mod: gm.mod, meta: gm.meta, elf, root: absRoot, mounts: sysrootMounts(absRoot), loadModule: cache.load };
 }
 
 export const nodeFs = fs as unknown as FsLike;
@@ -95,7 +165,7 @@ export interface NodeRunOptions {
   extra?: Partial<HostOptions>;
 }
 
-export interface Program { mod: WebAssembly.Module; meta: HostOptions["meta"]; elf: Uint8Array; mounts?: Record<string, string>; loadModule?: HostOptions["loadModule"] }
+export interface Program { mod: WebAssembly.Module; meta: HostOptions["meta"]; elf: Uint8Array; root?: string; mounts?: Record<string, string>; loadModule?: HostOptions["loadModule"] }
 export function loadProgram(wasmPath: string, metaPath: string, elfPath: string): Program {
   return { mod: new WebAssembly.Module(fs.readFileSync(wasmPath)), meta: JSON.parse(fs.readFileSync(metaPath, "utf8")), elf: fs.readFileSync(elfPath) };
 }
@@ -111,26 +181,55 @@ export function runNode(p: Program, o: NodeRunOptions): { code: number; stdout: 
 
 function prepareNode(p: Program, o: NodeRunOptions) {
   const out: Uint8Array[] = [], err: Uint8Array[] = [];
+  const unrestricted = o.extra?.unrestricted ?? process.env.TIRU_UNRESTRICTED === "1";
+  const deterministicRng = o.extra?.deterministicRng ?? process.env.TIRU_DETERMINISTIC_RNG === "1";
+  const resolvedRoot = p.root ? path.resolve(p.root) : undefined;
+  let cwd: string;
+  let allowedDirs = o.extra?.allowedDirs;
+  if (resolvedRoot && !unrestricted) {
+    if (o.cwd !== undefined) {
+      const absCwd = path.resolve(o.cwd);
+      const isInsideRoot = absCwd === resolvedRoot || absCwd.startsWith(resolvedRoot + path.sep);
+      if (isInsideRoot) {
+        cwd = "/" + path.relative(resolvedRoot, absCwd).replace(/\\/g, "/");
+      } else {
+        cwd = absCwd;
+        allowedDirs = [...(allowedDirs ?? []), absCwd];
+      }
+    } else {
+      cwd = "/";
+    }
+  } else {
+    cwd = path.resolve(o.cwd ?? ".");
+  }
   const host = new LinuxHost({
-    elf: p.elf, meta: p.meta, argv: o.argv, env: o.env, fs: nodeFs, cwd: path.resolve(o.cwd ?? "."),
+    ...o.extra,
+    elf: p.elf, meta: p.meta, argv: o.argv, env: o.env, fs: o.extra?.fs ?? nodeFs, cwd,
     stdout: o.stdout ?? ((b) => out.push(b)), stderr: o.stderr ?? ((b) => err.push(b)),
     stdin: o.stdin ?? { bytes: new Uint8Array(0) }, tty: o.tty,
-    cpuNs: o.wallCpu ? undefined : cpuNs, cpuMonotonic: o.cpuMonotonic, sleep, mounts: p.mounts, loadModule: p.loadModule, ...o.extra,
+    cpuNs: o.extra?.cpuNs ?? (o.wallCpu ? undefined : cpuNs), cpuMonotonic: o.cpuMonotonic, sleep: o.extra?.sleep ?? sleep,
+    root: resolvedRoot, unrestricted, allowedDirs, deterministicRng,
+    mounts: p.mounts, loadModule: p.loadModule,
   });
   return { host, out, err };
 }
 
 async function main() {
   const argv = process.argv.slice(2);
+  let unrestrictedCli = false;
+  if (argv[0] === "--unrestricted") { unrestrictedCli = true; argv.shift(); }
   const rootMode = argv[0] === "--root";
   const [wasmPath, metaPath, elfPath, ...gargs0] = rootMode ? ["", "", argv[2], ...argv.slice(3)] : argv;
   const gargs = gargs0;
-  if (!elfPath) { console.error("usage: node host/node.ts <prog.wasm> <prog.json> <prog.elf> [guest args...]\n       node host/node.ts --root <sysroot> <guest path> [guest args...]"); process.exit(2); }
+  if (!elfPath) { console.error("usage: node host/node.ts <prog.wasm> <prog.json> <prog.elf> [guest args...]\n       node host/node.ts [--unrestricted] --root <sysroot> <guest path> [guest args...]"); process.exit(2); }
   const env = process.env;
   const t0 = performance.now(); const cpu0 = process.cpuUsage();
   const cache = new ModuleCache();
   const prog = rootMode ? rootProgram(argv[1], elfPath, cache) : loadProgram(wasmPath, metaPath, elfPath);
-  if (!rootMode && prog.meta.pic) { prog.loadModule = cache.load; if (env.TIRU_ROOT) prog.mounts = sysrootMounts(env.TIRU_ROOT); }
+  if (!rootMode && prog.meta.pic) {
+    prog.loadModule = cache.load;
+    if (env.TIRU_ROOT) { prog.root = path.resolve(env.TIRU_ROOT); prog.mounts = sysrootMounts(env.TIRU_ROOT); }
+  }
   const t1 = performance.now();
   // stdout is buffered (cheap for big outputs; flushed before stderr writes and at exit)
   const ob: Uint8Array[] = []; let olen = 0;
@@ -150,6 +249,8 @@ async function main() {
       stdin: env.TIRU_STDIN ? { path: path.resolve(env.TIRU_STDIN) } : stdinReader,
       tty: !!env.TIRU_TTY, cpuMonotonic: !!env.TIRU_CPUCLOCK, wallCpu: !!env.TIRU_WALL, stdout, stderr,
       extra: {
+        unrestricted: unrestrictedCli || env.TIRU_UNRESTRICTED === "1",
+        deterministicRng: env.TIRU_DETERMINISTIC_RNG === "1",
         trace: !!env.TIRU_TRACE, strace: env.TIRU_STRACE ? (l) => stderr(Buffer.from(l + "\n")) : undefined, fntrace: Number(env.TIRU_FNTRACE ?? 0), regsOnTrap: !!env.TIRU_REGS,
         onCoverage: (a) => covHits.set(a, (covHits.get(a) ?? 0) + 1),
       },

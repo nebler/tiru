@@ -11,7 +11,7 @@ const err = (code: string, p: string) => Object.assign(new Error(`${code}: ${p}`
 export class MemFs implements FsLike {
   constants = { O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 0o100, O_EXCL: 0o200, O_TRUNC: 0o1000, O_APPEND: 0o2000 };
   private nodes = new Map<string, Node>();
-  private open = new Map<number, { node: Node; append: boolean }>();
+  private open = new Map<number, { node: Node; append: boolean; access: number }>();
   private nextFd = 1000; private nextIno = 2;
   private budget = Infinity;
   constructor(files: Record<string, Uint8Array | string> = {}, budget = Infinity) {
@@ -55,43 +55,76 @@ export class MemFs implements FsLike {
 
   openSync(p: string, flags: number, mode = 0o644) {
     const q = this.resolve(p); let n = this.nodes.get(q); const C = this.constants;
+    const access = flags & 3;
     if (n && flags & C.O_CREAT && flags & C.O_EXCL) throw err("EEXIST", p);
     if (!n) {
       if (!(flags & C.O_CREAT)) throw err("ENOENT", p);
       const par = this.nodes.get(this.parent(q)); if (!par) throw err("ENOENT", p); if (!par.dir) throw err("ENOTDIR", p);
       n = this.mk(false); n.mode = 0o100000 | (mode & 0o777); this.nodes.set(q, n);
     }
-    if (n.dir && (flags & 3) !== 0) throw err("EISDIR", p);
-    if (flags & C.O_TRUNC) n.size = 0;
-    const h = this.nextFd++; this.open.set(h, { node: n, append: !!(flags & C.O_APPEND) }); return h;
+    if (n.dir && access !== C.O_RDONLY) throw err("EISDIR", p);
+    if (flags & C.O_TRUNC) {
+      if (n.dir) throw err("EISDIR", p);
+      if (access === C.O_RDONLY) throw err("EINVAL", p);
+      n.size = 0;
+    }
+    const h = this.nextFd++; this.open.set(h, { node: n, append: !!(flags & C.O_APPEND), access }); return h;
   }
   closeSync(h: number) { this.fd(h); this.open.delete(h); }
   readSync(h: number, buf: Uint8Array, off: number, len: number, pos: number | null) {
-    const { node } = this.fd(h); if (pos === null) throw err("ESPIPE", String(h));
+    const f = this.fd(h);
+    if (f.access === this.constants.O_WRONLY) throw err("EBADF", String(h));
+    if (pos === null) throw err("ESPIPE", String(h));
+    const { node } = f;
     const k = Math.max(0, Math.min(len, node.size - pos)); buf.set(node.data.subarray(pos, pos + k), off); return k;
   }
   writeSync(h: number, buf: Uint8Array, off: number, len: number, pos: number | null) {
-    const f = this.fd(h); const at = f.append || pos === null ? f.node.size : pos;
+    const f = this.fd(h);
+    if (f.access === this.constants.O_RDONLY) throw err("EBADF", String(h));
+    const at = f.append || pos === null ? f.node.size : pos;
     this.grow(f.node, at + len); f.node.data.set(buf.subarray(off, off + len), at); f.node.mtimeMs = Date.now(); return len;
   }
   fstatSync(h: number) { return this.stat(this.fd(h).node); }
   statSync(p: string) { return this.stat(this.get(p)); }
   lstatSync(p: string) { return this.stat(this.get(p, true)); }
-  ftruncateSync(h: number, len: number) { const n = this.fd(h).node; if (len > n.size) this.grow(n, len); else n.size = len; }
+  ftruncateSync(h: number, len: number) {
+    const f = this.fd(h);
+    if (f.access === this.constants.O_RDONLY) throw err("EINVAL", String(h));
+    if (len < 0) throw err("EINVAL", String(h));
+    const n = f.node;
+    if (len > n.size) this.grow(n, len); else n.size = len;
+  }
   fsyncSync(h: number) { this.fd(h); }
-  unlinkSync(p: string) { const n = this.get(p, true); if (n.dir) throw err("EISDIR", p); this.nodes.delete(this.norm(p)); }
+  unlinkSync(p: string) { const q = this.norm(p); const n = this.get(q, true); if (n.dir) throw err("EISDIR", p); this.nodes.delete(q); }
   rmdirSync(p: string) {
     const q = this.norm(p); const n = this.get(p); if (!n.dir) throw err("ENOTDIR", p);
+    if (q === "/") throw err("EBUSY", p);
     if (this.readdirSync(q).length) throw err("ENOTEMPTY", p); this.nodes.delete(q);
   }
   mkdirSync(p: string, opts: { mode: number }) {
     const q = this.norm(p); if (this.nodes.has(q)) throw err("EEXIST", p);
-    if (!this.nodes.get(this.parent(q))?.dir) throw err("ENOENT", p);
+    const par = this.nodes.get(this.parent(q));
+    if (!par) throw err("ENOENT", p);
+    if (!par.dir) throw err("ENOTDIR", p);
     const n = this.mk(true); n.mode = 0o040000 | (opts.mode & 0o777); this.nodes.set(q, n);
   }
   renameSync(a: string, b: string) {
     const qa = this.norm(a), qb = this.norm(b);
     const node = this.get(qa, true);
+    const dstParent = this.nodes.get(this.parent(qb));
+    if (!dstParent) throw err("ENOENT", b);
+    if (!dstParent.dir) throw err("ENOTDIR", b);
+    if (qa === qb) return;
+    if (node.dir && (qb === qa || qb.startsWith(qa + "/"))) throw err("EINVAL", b);
+    const existing = this.nodes.get(qb);
+    if (existing) {
+      if (node.dir && !existing.dir) throw err("ENOTDIR", b);
+      if (!node.dir && existing.dir) throw err("EISDIR", b);
+      if (node.dir && existing.dir) {
+        if (this.readdirSync(qb).length) throw err("ENOTEMPTY", b);
+        this.nodes.delete(qb);
+      }
+    }
     // Only directories need their descendants moved. Keep open handles
     // pointing at the same node, even when replacing an existing name.
     if (!node.dir) { this.nodes.delete(qa); this.nodes.set(qb, node); return; }
@@ -106,7 +139,9 @@ export class MemFs implements FsLike {
   readlinkSync(p: string): string { const n = this.get(p, true); if (n.link === undefined) throw err("EINVAL", p); return n.link; }
   symlinkSync(target: string, p: string) {
     const q = this.norm(p); if (this.nodes.has(q)) throw err("EEXIST", p);
-    if (!this.nodes.get(this.parent(q))?.dir) throw err("ENOENT", p);
+    const par = this.nodes.get(this.parent(q));
+    if (!par) throw err("ENOENT", p);
+    if (!par.dir) throw err("ENOTDIR", p);
     const n = this.mk(false); n.link = target; n.mode = 0o120777; this.nodes.set(q, n);
   }
   utimesSync(p: string, at: number, mt: number) { const n = this.get(p); n.atimeMs = at * 1000; n.mtimeMs = mt * 1000; }
