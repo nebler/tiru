@@ -135,7 +135,7 @@ import { MemFs } from "../host/memfs.ts";
   assert.equal(host.codeArena.occupied().length, 0);
 }
 
-// 4. Cooperative thread drain on tid-1 SYS_exit and on nanosleep
+// 4. Cooperative thread drain on tid-1 SYS_exit, 12+ sleeping workers, and stop-flag worker pattern
 {
   const ran: number[] = [];
   const host = new LinuxHost({
@@ -146,32 +146,43 @@ import { MemFs } from "../host/memfs.ts";
   host.dv = new DataView(host.mem.buffer);
   const globals: Record<string, { value: number | bigint }> = {};
   for (let i = 0; i < 104; i++) globals["g" + i] = { value: i >= 32 && i < 36 ? 0 : 0n };
+  host.dv.setBigInt64(100, 0n, true);
+  host.dv.setBigInt64(108, 1000n, true);
   host.ex = {
     ...globals,
     run() {
       const tid = Number(host.sys(178n, 0n, 0n, 0n, 0n, 0n, 0n));
+      // Each worker sleeps once, records its tid, and exits with SYS_exit(0)
+      assert.equal(host.sys(101n, 100n, 0n, 0n, 0n, 0n, 0n), 0n);
       ran.push(tid);
-      // Worker exits with SYS_exit(0)
       host.sys(93n, 0n, 0n, 0n, 0n, 0n, 0n);
     },
   };
 
-  // Spawn worker 1, then call nanosleep -> worker 1 must be drained!
-  const tid2 = Number(host.sys(220n, 0x100n, 0x2000n, 0n, 0n, 0n, 0n));
-  assert.equal(tid2, 2);
-  host.dv.setBigInt64(100, 0n, true);
-  host.dv.setBigInt64(108, 1000n, true);
-  assert.equal(host.sys(101n, 100n, 0n, 0n, 0n, 0n, 0n), 0n);
-  assert.deepEqual(ran, [2]);
+  // 12 workers that each sleep once and are joined via futex (must NOT hit depth cap!)
+  const ctids: number[] = [];
+  for (let i = 0; i < 12; i++) {
+    const ctid = 512 + i * 8;
+    const tid = Number(host.sys(220n, 0x100n | 0x200000n | 0x1000000n, 0x2000n, 0n, 0n, BigInt(ctid), 0n));
+    assert.equal(tid, 2 + i);
+    ctids.push(ctid);
+  }
+  for (const ctid of ctids) {
+    while (host.dv.getInt32(ctid, true) !== 0) {
+      const cur = host.dv.getInt32(ctid, true);
+      host.sys(98n, BigInt(ctid), BigInt(abi.FUTEX_WAIT), BigInt(cur), 0n, 0n, 0n);
+    }
+  }
+  assert.equal(ran.length, 12);
 
-  // Register tid-1 clear-child-tid via set_tid_address; SYS_exit must clear it before draining worker 2!
+  // Register tid-1 clear-child-tid via set_tid_address; SYS_exit must clear it and drain remaining worker
   host.dv.setInt32(256, 1, true);
   assert.equal(host.sys(96n, 256n, 0n, 0n, 0n, 0n, 0n), 1n);
-  const tid3 = Number(host.sys(220n, 0x100n, 0x3000n, 0n, 0n, 0n, 0n));
-  assert.equal(tid3, 3);
+  const tidLast = Number(host.sys(220n, 0x100n, 0x3000n, 0n, 0n, 0n, 0n));
+  assert.equal(tidLast, 14);
   assert.throws(() => host.sys(93n, 0n, 0n, 0n, 0n, 0n, 0n));
   assert.equal(host.dv.getInt32(256, true), 0);
-  assert.deepEqual(ran, [2, 3]);
+  assert.equal(ran.length, 13);
 }
 
 // 5. Failed memory.grow during mmap returns -ENOMEM (not -EINVAL) and rolls back VMA
@@ -185,9 +196,11 @@ import { MemFs } from "../host/memfs.ts";
   assert.equal(host.mmapAlloc.live().length, 0);
 }
 
-// 6. Nested recursive sleep/spawn drain terminates with Fatal instead of hanging (I5)
+// 6. Stop-flag worker pattern: worker loops `while (!stop) usleep(...)`; main sleeps, sets stop=1, joins
 {
-  const host = new LinuxHost({ elf: new Uint8Array(0), meta: { entry: 0, brk: 0 }, argv: ["nest"], stdout: () => {} });
+  let stop = false;
+  let workerDone = false;
+  const host = new LinuxHost({ elf: new Uint8Array(0), meta: { entry: 0, brk: 0 }, argv: ["stopflag"], stdout: () => {} });
   host.mem = new WebAssembly.Memory({ initial: 2 });
   host.u8 = new Uint8Array(host.mem.buffer);
   host.dv = new DataView(host.mem.buffer);
@@ -198,14 +211,25 @@ import { MemFs } from "../host/memfs.ts";
   host.ex = {
     ...globals,
     run() {
-      // Every worker spawns another worker and sleeps!
-      host.sys(220n, 0x100n, 0x2000n, 0n, 0n, 0n, 0n);
-      host.sys(101n, 100n, 0n, 0n, 0n, 0n, 0n);
+      let spins = 0;
+      while (!stop) {
+        if (++spins > 100) throw new Error("stop-flag worker hung!");
+        host.sys(101n, 100n, 0n, 0n, 0n, 0n, 0n);
+      }
+      workerDone = true;
       host.sys(93n, 0n, 0n, 0n, 0n, 0n, 0n);
     },
   };
-  host.sys(220n, 0x100n, 0x2000n, 0n, 0n, 0n, 0n);
-  assert.throws(() => host.sys(101n, 100n, 0n, 0n, 0n, 0n, 0n), /Nested cooperative thread drain depth exceeded/);
+  const ctid = 512;
+  assert.equal(Number(host.sys(220n, 0x100n | 0x200000n | 0x1000000n, 0x2000n, 0n, 0n, BigInt(ctid), 0n)), 2);
+  // Main sleeps first (must NOT enter worker while stop===false), sets stop=1, then joins via futex
+  assert.equal(host.sys(101n, 100n, 0n, 0n, 0n, 0n, 0n), 0n);
+  stop = true;
+  while (host.dv.getInt32(ctid, true) !== 0) {
+    const cur = host.dv.getInt32(ctid, true);
+    host.sys(98n, BigInt(ctid), BigInt(abi.FUTEX_WAIT), BigInt(cur), 0n, 0n, 0n);
+  }
+  assert.equal(workerDone, true);
 }
 
 console.log("host-arena.ts: PASS");

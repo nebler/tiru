@@ -455,8 +455,8 @@ export class LinuxHost {
       const norm = normalizePosix(rawJoined);
       return { hostPath: this.mounted(norm), guestPath: norm };
     }
-    const joined = joinPath(this.cwd, p);
-    return { hostPath: joined, guestPath: joined };
+    const norm = normalizePosix(rawJoined);
+    return { hostPath: norm, guestPath: norm };
   }
   /** resolve a path argument relative to a directory fd */
   private at(dirfd: number, p: string, followLast = true): string {
@@ -936,16 +936,12 @@ export class LinuxHost {
     if (t.ctid) this.dv.setInt32(t.ctid, 0, true);
   }
 
-  /** drain all pending cooperative threads (bounded against nested sleep/spawn loops, I5) */
-  private drainPending(maxDepth = 8) {
-    if (this.drainDepth >= maxDepth) {
-      throw new Fatal("Nested cooperative thread drain depth exceeded (threads are recursively sleeping/spawning)");
-    }
+  /** drain all pending cooperative threads iteratively (used on tid-1 SYS_exit) */
+  private drainPending() {
+    if (this.drainDepth > 0) return;
     this.drainDepth++;
     try {
-      let ran = 0;
       while (this.pending.length) {
-        if (++ran > 1024) throw new Fatal("Cooperative thread drain limit exceeded");
         this.runThread(this.pending.shift()!);
       }
     } finally {
@@ -1251,20 +1247,49 @@ export class LinuxHost {
             }
             return count;
           };
+          const deadline = timeout > 0 ? Date.now() + timeout : 0;
+          let yieldedZero = false;
           const waitStep = (): bigint | Promise<bigint> => {
             for (;;) {
               const ready = scan();
               if (ready > 0) return B(ready);
               if (this.parked) {
+                if (timeout === 0) {
+                  if (!yieldedZero) {
+                    yieldedZero = true;
+                    const y = this.parked.poll();
+                    if (y) return y.then(() => B(scan()));
+                  }
+                  return 0n;
+                }
+                if (timeout > 0) {
+                  if (Date.now() >= deadline) return 0n;
+                  const y = this.parked.poll();
+                  if (y) {
+                    return y.then(() => {
+                      const r = scan();
+                      if (r > 0) return B(r);
+                      if (Date.now() >= deadline) return 0n;
+                      if (this.o.sleep) this.o.sleep(Math.min(1, Math.max(0, deadline - Date.now())));
+                      return waitStep();
+                    });
+                  }
+                  const rem = deadline - Date.now();
+                  if (rem > 0 && this.o.sleep) this.o.sleep(rem);
+                  return B(scan());
+                }
                 const y = this.parked.poll();
                 if (y) return y.then(() => waitStep());
-              } else if (this.pending.length) {
+                throw new Fatal("epoll_pwait blocked indefinitely with no runnable thread");
+              }
+              if (this.pending.length) {
                 this.runThread(this.pending.shift()!);
                 continue;
               }
               if (timeout === 0) return 0n;
               if (timeout > 0) {
-                if (this.o.sleep) this.o.sleep(timeout);
+                const rem = deadline - Date.now();
+                if (rem > 0 && this.o.sleep) this.o.sleep(rem);
                 return B(scan());
               }
               throw new Fatal("epoll_pwait blocked indefinitely with no runnable thread");
@@ -1657,10 +1682,15 @@ export class LinuxHost {
           if (typeof ts === "number") return B(ts);
           const ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
           if (this.parked) {
+            const deadline = ms > 0 ? Date.now() + ms : 0;
             const y = this.parked.poll();
-            if (y) return y.then(() => { if (ms > 0 && this.o.sleep) this.o.sleep(ms); return 0n; });
-          } else if (this.pending.length) {
-            this.drainPending();
+            if (y) {
+              return y.then(() => {
+                const rem = deadline ? deadline - Date.now() : 0;
+                if (rem > 0 && this.o.sleep) this.o.sleep(rem);
+                return 0n;
+              });
+            }
           }
           if (ms > 0 && this.o.sleep) this.o.sleep(ms);
           return 0n;
@@ -1672,25 +1702,29 @@ export class LinuxHost {
           if (flags & ~TIMER_ABSTIME) return B(E.INVAL);
           const ts = readTimespec(u8, dv, a2);
           if (typeof ts === "number") return B(ts);
-          const finishSleep = () => {
-            let ms: number;
+          const computeMs = () => {
             if (flags & TIMER_ABSTIME) {
               const targetNs = ts.sec * 1_000_000_000n + ts.nsec;
               const deltaNs = targetNs - this.clockNs(clockId);
-              ms = deltaNs > 0n ? Number(deltaNs) / 1e6 : 0;
-            } else {
-              ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
+              return deltaNs > 0n ? Number(deltaNs) / 1e6 : 0;
             }
-            if (ms > 0 && this.o.sleep) this.o.sleep(ms);
-            return 0n;
+            return Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
           };
           if (this.parked) {
+            const ms0 = computeMs();
+            const deadline = (flags & TIMER_ABSTIME) ? 0 : (ms0 > 0 ? Date.now() + ms0 : 0);
             const y = this.parked.poll();
-            if (y) return y.then(finishSleep);
-          } else if (this.pending.length) {
-            this.drainPending();
+            if (y) {
+              return y.then(() => {
+                const rem = (flags & TIMER_ABSTIME) ? computeMs() : (deadline ? deadline - Date.now() : 0);
+                if (rem > 0 && this.o.sleep) this.o.sleep(rem);
+                return 0n;
+              });
+            }
           }
-          return finishSleep();
+          const ms = computeMs();
+          if (ms > 0 && this.o.sleep) this.o.sleep(ms);
+          return 0n;
         }
         case 113: { // clock_gettime
           const clockId = i32(a0);

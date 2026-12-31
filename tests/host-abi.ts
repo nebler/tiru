@@ -389,4 +389,38 @@ for (const f of ["host/abi.ts", "host/arena.ts", "host/core.ts", "host/memfs.ts"
   }
 }
 
+// 6. Unconfined relative dirfd preserves base directory when cwd is "."
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tiru-reldirfd-"));
+  const prevCwd = process.cwd();
+  try {
+    fs.mkdirSync(path.join(tmp, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "sub", "f"), "SUB_FILE");
+    fs.writeFileSync(path.join(tmp, "f"), "ROOT_FILE");
+    process.chdir(tmp);
+
+    const h = new LinuxHost({
+      elf: new Uint8Array(0), meta: { entry: 0, brk: 0 }, argv: ["rel"],
+      fs: nodeFs, cwd: ".", stdout: () => {},
+    });
+    h.u8 = new Uint8Array(4096);
+    h.dv = new DataView(h.u8.buffer);
+    const put = (off: number, s: string) => { h.u8.set(new TextEncoder().encode(s + "\0"), off); return off; };
+    const sys = (nr: number, a0: number | bigint = 0n, a1: number | bigint = 0n, a2: number | bigint = 0n, a3: number | bigint = 0n) =>
+      Number(h.sys(BigInt(nr), BigInt(a0), BigInt(a1), BigInt(a2), BigInt(a3), 0n, 0n));
+
+    const dfd = sys(56, abi.AT_FDCWD, put(100, "sub"), abi.O_RDONLY | abi.O_DIRECTORY, 0);
+    assert(dfd >= 3);
+    const ffd = sys(56, dfd, put(100, "f"), abi.O_RDONLY, 0);
+    assert(ffd >= 3, `expected openat(sub, "f") to succeed, got ${ffd}`);
+    const n = sys(63, ffd, 500, 64);
+    assert.equal(new TextDecoder().decode(h.u8.subarray(500, 500 + n)), "SUB_FILE");
+    assert.equal(sys(57, ffd), 0);
+    assert.equal(sys(57, dfd), 0);
+  } finally {
+    process.chdir(prevCwd);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 console.log("host-abi.ts: PASS");

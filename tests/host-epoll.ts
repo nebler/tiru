@@ -181,6 +181,26 @@ assert.equal(sys(22, epfd, 400, 4, 0, 0, 0), 0);
   const rd = await csys(63, cefd, 500, 8);
   assert.equal(rd, 8n);
   assert.equal(coopHost.dv.getBigUint64(500, true), 3n);
+
+  // Two cooperative threads polling epoll_pwait with timeout=0 and timeout=5 must NOT livelock
+  let peerPolls = 0;
+  (coopHost as unknown as { parked: unknown }).parked = {
+    poll: () => {
+      peerPolls++;
+      return Promise.resolve(0n);
+    },
+    wait: () => Promise.resolve(0n),
+    wake: () => 0,
+  };
+  const r0 = await csys(22, cep, 400, 4, 0, 0, 0);
+  assert.equal(r0, 0n);
+  assert.equal(peerPolls, 1, "timeout=0 should yield at most once when nothing is ready");
+
+  const t0 = Date.now();
+  const r5 = await csys(22, cep, 400, 4, 5, 0, 0);
+  const elapsed = Date.now() - t0;
+  assert.equal(r5, 0n);
+  assert(elapsed < 1000, `timeout=5 took too long (${elapsed}ms)`);
 }
 
 console.log("host-epoll.ts: PASS");
