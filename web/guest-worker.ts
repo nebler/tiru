@@ -6,6 +6,7 @@
 // Atomics.wait on a SharedArrayBuffer until the page writes a line into it (needs a cross-origin isolated page).
 import { LinuxHost } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
+import { fetchOk } from "./net.ts";
 
 interface Local { t: "local"; cooperative: boolean; file: File | string; inputs: File[]; run: RunMsg }
 interface Load { t: "load"; base: string }
@@ -51,7 +52,7 @@ self.onmessage = async (ev: MessageEvent<Load | RunMsg | Local>) => {
   if (m.t === "load") {
     try {
       const t0 = performance.now();
-      const [w, e, j] = await Promise.all(["prog.wasm", "prog.elf", "meta.json"].map((f) => fetch(m.base + f).then((r) => { if (!r.ok) throw new Error(`${f}: HTTP ${r.status}`); return r.arrayBuffer(); })));
+      const [w, e, j] = await Promise.all(["prog.wasm", "prog.elf", "meta.json"].map((f) => fetchOk(m.base + f).then((r) => r.arrayBuffer())));
       const t1 = performance.now();
       mod = await WebAssembly.compile(w);
       elf = new Uint8Array(e); meta = JSON.parse(new TextDecoder().decode(j));
@@ -63,60 +64,67 @@ self.onmessage = async (ev: MessageEvent<Load | RunMsg | Local>) => {
 };
 
 async function runOne(m: RunMsg, local = false) {
-  let fs = m.fsId ? fss.get(m.fsId) : undefined;
-  if (!fs) { fs = new MemFs({}, local ? 32 << 20 : Infinity); if (m.fsId) fss.set(m.fsId, fs); }
-  for (const [p, d] of Object.entries(m.files ?? {})) fs.writeFile(p, typeof d === "string" ? b64(d) : d);
-  // output: coalesced, posted at most every 40 ms while the guest runs (it never yields)
-  let out: { fd: number; b: Uint8Array }[] = []; let last = performance.now();
-  const flush = () => {
-    if (!out.length) return;
-    for (const fd of [1, 2]) {
-      const parts = out.filter((o) => o.fd === fd); if (!parts.length) continue;
-      const n = parts.reduce((s, o) => s + o.b.length, 0); const b = new Uint8Array(n); let k = 0;
-      for (const o of parts) { b.set(o.b, k); k += o.b.length; }
-      post({ t: "out", id: m.id, fd, b }, [b.buffer]);
-    }
-    out = []; last = performance.now();
-  };
-  const emit = (fd: number) => (b: Uint8Array) => { out.push({ fd, b }); if (performance.now() - last > 40) flush(); };
-  let stdin: any = { bytes: m.stdin ?? new Uint8Array(0) };
-  if (m.sab) {
-    const ctrl = new Int32Array(m.sab, 0, 2), data = new Uint8Array(m.sab, 8); // ctrl[0]: 1 = line ready; ctrl[1]: length, -1 = EOF
-    let pending = new Uint8Array(0);
-    stdin = { read: (max: number) => {
-      if (!pending.length) {
-        flush(); post({ t: "wait", id: m.id });
-        Atomics.wait(ctrl, 0, 0);
-        const n = ctrl[1]; pending = n < 0 ? new Uint8Array(0) : data.slice(0, n);
-        Atomics.store(ctrl, 0, 0); post({ t: "running", id: m.id });
-        if (n < 0) return pending;
-      }
-      const r = pending.subarray(0, max); pending = pending.subarray(r.length); return r;
-    } };
-  }
-  const missing = new Set<number>();
-  const host = new LinuxHost({
-    limits: local ? { memory: 512 << 20, calls: 100000, output: 65536,
-      unsupported(n) { if (missing.size < 8) missing.add(n); } } : undefined,
-    elf, meta, argv: m.argv, env: m.env, fs, cwd: m.cwd ?? "/", tty: m.tty, winsize: m.winsize, stdin,
-    stdout: emit(1), stderr: emit(2),
-    sleep: sleepCell ? (ms) => { Atomics.wait(sleepCell, 0, 0, ms); } : undefined,
-  });
-  const t0 = performance.now();
-  let code: number, failure: string | undefined;
   try {
-    if (local && meta.cooperative && !meta.pic) code = await host.runCooperative(mod);
-    else {
-      if (meta.pic) host.bootDynamic({ mod, meta });
-      else host.boot(new WebAssembly.Instance(mod, host.imports()));
-      code = host.run();
+    let fs = m.fsId ? fss.get(m.fsId) : undefined;
+    if (!fs) { fs = new MemFs({}, local ? 32 << 20 : Infinity); if (m.fsId) fss.set(m.fsId, fs); }
+    for (const [p, d] of Object.entries(m.files ?? {})) fs.writeFile(p, typeof d === "string" ? b64(d) : d);
+    // output: coalesced, posted at most every 40 ms while the guest runs (it never yields)
+    let out: { fd: number; b: Uint8Array }[] = []; let last = performance.now();
+    const flush = () => {
+      if (!out.length) return;
+      for (const fd of [1, 2]) {
+        const parts = out.filter((o) => o.fd === fd); if (!parts.length) continue;
+        const n = parts.reduce((s, o) => s + o.b.length, 0); const b = new Uint8Array(n); let k = 0;
+        for (const o of parts) { b.set(o.b, k); k += o.b.length; }
+        post({ t: "out", id: m.id, fd, b }, [b.buffer]);
+      }
+      out = []; last = performance.now();
+    };
+    const emit = (fd: number) => (b: Uint8Array) => { out.push({ fd, b }); if (performance.now() - last > 40) flush(); };
+    let stdin: any = { bytes: m.stdin ?? new Uint8Array(0) };
+    if (m.sab) {
+      const ctrl = new Int32Array(m.sab, 0, 2), data = new Uint8Array(m.sab, 8); // ctrl[0]: 1 = chunk ready; ctrl[1]: length, -1 = EOF
+      let pending = new Uint8Array(0);
+      stdin = { read: (max: number) => {
+        if (!pending.length) {
+          flush(); post({ t: "wait", id: m.id });
+          while (Atomics.load(ctrl, 0) === 0) Atomics.wait(ctrl, 0, 0);
+          const n = Atomics.load(ctrl, 1);
+          pending = n < 0 ? new Uint8Array(0) : data.slice(0, n);
+          Atomics.store(ctrl, 0, 0);
+          post({ t: "ack", id: m.id });
+          post({ t: "running", id: m.id });
+          if (n < 0) return pending;
+        }
+        const r = pending.subarray(0, max); pending = pending.subarray(r.length); return r;
+      } };
     }
-    failure = host.failure;
+    const missing = new Set<number>();
+    const host = new LinuxHost({
+      limits: local ? { memory: 512 << 20, calls: 100000, output: 65536,
+        unsupported(n) { if (missing.size < 8) missing.add(n); } } : undefined,
+      elf, meta, argv: m.argv, env: m.env, fs, cwd: m.cwd ?? "/", tty: m.tty, winsize: m.winsize, stdin,
+      stdout: emit(1), stderr: emit(2),
+      sleep: sleepCell ? (ms) => { Atomics.wait(sleepCell, 0, 0, ms); } : undefined,
+    });
+    const t0 = performance.now();
+    let code: number, failure: string | undefined;
+    try {
+      if (local && meta.cooperative && !meta.pic) code = await host.runCooperative(mod);
+      else {
+        if (meta.pic) host.bootDynamic({ mod, meta });
+        else host.boot(new WebAssembly.Instance(mod, host.imports()));
+        code = host.run();
+      }
+      failure = host.failure;
+    }
+    catch (e) { failure = String(e); emit(2)(new TextEncoder().encode(`[host] ${e}\n`)); code = 70; }
+    const ms = performance.now() - t0;
+    flush();
+    const files: Record<string, Uint8Array> = {};
+    for (const p of m.readBack ?? []) { try { files[p] = fs.readFile(p).slice(); } catch { /* missing */ } }
+    post({ t: "exit", id: m.id, code, ms, files, failure, missing: [...missing] });
+  } catch (e) {
+    post({ t: "error", id: m.id, msg: String(e) });
   }
-  catch (e) { failure = String(e); emit(2)(new TextEncoder().encode(`[host] ${e}\n`)); code = 70; }
-  const ms = performance.now() - t0;
-  flush();
-  const files: Record<string, Uint8Array> = {};
-  for (const p of m.readBack ?? []) { try { files[p] = fs.readFile(p).slice(); } catch { /* missing */ } }
-  post({ t: "exit", id: m.id, code, ms, files, failure, missing: [...missing] });
 }

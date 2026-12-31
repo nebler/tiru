@@ -2,11 +2,12 @@
 // next to the Wasm tiru emitted for it. Data comes from `tiru --map` (built into data/<prog>/map/ by web/build.ts):
 // per-instruction guest pc → Wasm offset marks, glue spans (register flushes/reloads around calls, the return-pc
 // check, entry loads), blocks with successors and loop headers, and the resolved jump tables.
-// Hovering a row highlights its counterpart; clicking scrolls the other side to it. Both panes are virtualised
-// (fixed row height, chunks rendered when they come into view), so 30,000-instruction functions stay usable.
+// Hovering a row highlights its counterpart; clicking scrolls the other side to it. Both panes use windowed
+// virtualization (only visible rows ± overscan stay in the DOM), so 90,000-instruction functions stay fast.
+import { fetchOk } from "./net.ts";
 
 type IndexRow = [idx: number, name: string, entry: number, insns: number, bytes: number, blocks: number, tables: number, irr: number, glue: number, shard: number];
-interface Fn { idx: number; entry: number; name: string; start: number; end: number; pairs: number[]; spans: number[]; bb: [number | null, number | null, string, number, number[]][]; jt: number[][]; irr: number; dispatch: number; ins: [number, string][]; body: string }
+interface Fn { idx: number; entry: number; name: string; start: number; end: number; pairs: number[]; spans: number[]; bb: [number | null, number | null, string, number, number[]][]; jt: number[][]; irr: number; dispatch: number; ins: [number, string][]; body?: string }
 
 // ---------------------------------------------------------------- Wasm decoder for the opcodes tiru emits
 const NUM = ("i32.eqz i32.eq i32.ne i32.lt_s i32.lt_u i32.gt_s i32.gt_u i32.le_s i32.le_u i32.ge_s i32.ge_u " +
@@ -63,37 +64,96 @@ export function decode(b: Uint8Array, fnName: (i: number) => string): Ins[] {
   return ins;
 }
 
-// ---------------------------------------------------------------- virtual pane
-const ROW = 20, CHUNK = 150;
+// ---------------------------------------------------------------- windowed virtual pane
+const ROW = 20, OVERSCAN = 30;
 class Pane {
-  el: HTMLElement; rows: number; render: (i: number) => string; private io: IntersectionObserver; private chunks: HTMLElement[] = []; private hl = new Set<number>();
+  el: HTMLElement;
+  rows: number;
+  render: (i: number) => string;
+  private spacer: HTMLElement;
+  private win: HTMLElement;
+  private first = -1;
+  private last = -1;
+  private hl = new Set<number>();
+  private raf = 0;
+  private ro: ResizeObserver | null = null;
+  private onScroll: () => void;
+
   constructor(el: HTMLElement, rows: number, render: (i: number) => string) {
-    this.el = el; this.rows = rows; this.render = render; el.textContent = "";
-    this.io = new IntersectionObserver((es) => { for (const e of es) if (e.isIntersecting) this.fill(+(e.target as HTMLElement).dataset.c!); }, { root: el, rootMargin: "600px 0px" });
-    for (let c = 0; c * CHUNK < rows; c++) {
-      const d = document.createElement("div"); d.className = "chunk"; d.dataset.c = String(c);
-      d.style.height = `${Math.min(CHUNK, rows - c * CHUNK) * ROW}px`; el.append(d); this.chunks.push(d); this.io.observe(d);
+    this.el = el; this.rows = rows; this.render = render;
+    el.textContent = "";
+    el.scrollTop = 0;
+    el.scrollLeft = 0;
+    this.spacer = document.createElement("div");
+    this.spacer.className = "vspacer";
+    this.spacer.style.height = `${rows * ROW}px`;
+    this.win = document.createElement("div");
+    this.win.className = "vwin";
+    this.spacer.append(this.win);
+    el.append(this.spacer);
+
+    this.onScroll = () => {
+      if (this.raf) return;
+      this.raf = requestAnimationFrame(() => { this.raf = 0; this.paint(); });
+    };
+    el.addEventListener("scroll", this.onScroll, { passive: true });
+    if (typeof ResizeObserver !== "undefined") {
+      this.ro = new ResizeObserver(() => this.paint());
+      this.ro.observe(el);
     }
+    this.paint();
   }
-  private fill(c: number) {
-    const d = this.chunks[c]; if (d.dataset.done) return; d.dataset.done = "1";
-    let h = ""; for (let i = c * CHUNK; i < Math.min(this.rows, (c + 1) * CHUNK); i++) h += this.render(i);
-    d.innerHTML = h; this.io.unobserve(d);
-    for (const i of this.hl) if (Math.floor(i / CHUNK) === c) this.row(i)?.classList.add("hl");
+
+  private paint() {
+    const h = this.el.clientHeight || 620;
+    const first = Math.max(0, Math.floor(this.el.scrollTop / ROW) - OVERSCAN);
+    const last = Math.min(this.rows, Math.ceil((this.el.scrollTop + h) / ROW) + OVERSCAN);
+    if (first === this.first && last === this.last) return;
+    this.first = first; this.last = last;
+    let html = "";
+    for (let i = first; i < last; i++) html += this.render(i);
+    this.win.style.top = `${first * ROW}px`;
+    this.win.innerHTML = html;
+    for (const i of this.hl) if (i >= first && i < last) this.row(i)?.classList.add("hl");
   }
-  row(i: number): HTMLElement | null { const d = this.chunks[Math.floor(i / CHUNK)]; return d?.dataset.done ? (d.children[i % CHUNK] as HTMLElement) : null; }
+
+  row(i: number): HTMLElement | null {
+    if (i < this.first || i >= this.last) return null;
+    return (this.win.children[i - this.first] as HTMLElement) ?? null;
+  }
+
   highlight(rows: number[]) {
     for (const i of this.hl) this.row(i)?.classList.remove("hl");
-    this.hl = new Set(rows); for (const i of rows) this.row(i)?.classList.add("hl");
+    this.hl = new Set(rows);
+    for (const i of rows) this.row(i)?.classList.add("hl");
   }
-  visible(i: number) { const top = i * ROW; return top >= this.el.scrollTop && top + ROW <= this.el.scrollTop + this.el.clientHeight; }
-  scrollTo(i: number) { const top = i * ROW - this.el.clientHeight / 3; this.el.scrollTo({ top: Math.max(0, top), behavior: "smooth" }); }
-  destroy() { this.io.disconnect(); }
+
+  visible(i: number) {
+    const top = i * ROW;
+    return top >= this.el.scrollTop && top + ROW <= this.el.scrollTop + this.el.clientHeight;
+  }
+
+  scrollTo(i: number) {
+    const top = Math.max(0, i * ROW - this.el.clientHeight / 3);
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    this.el.scrollTo({ top, behavior: reduced ? "auto" : "smooth" });
+  }
+
+  destroy() {
+    this.el.removeEventListener("scroll", this.onScroll);
+    if (this.raf) { cancelAnimationFrame(this.raf); this.raf = 0; }
+    this.ro?.disconnect();
+    this.el.onmouseover = null;
+    this.el.onmouseleave = null;
+    this.el.onclick = null;
+    this.el.textContent = "";
+  }
 }
 
 // ---------------------------------------------------------------- the view
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 const hex = (n: number) => n.toString(16);
+const MAX_INDENT = 10;
 const GLUE = ["", "flush", "reload", "pccheck", "entry"];
 const GLUE_LABEL = ["", "register flush", "register reload", "return-pc check", "entry load"];
 const TERM: Record<string, string> = { j: "jump", c: "conditional", t: "jump table", i: "indirect tail jump", r: "return", x: "trap", h: "halt", s: "switch", tj: "to shared dispatch" };
@@ -101,55 +161,148 @@ const TERM: Record<string, string> = { j: "jump", c: "conditional", t: "jump tab
 export class XlateView {
   private root: HTMLElement;
   private prog = "";
+  private currentIdx = -1;
   private index: IndexRow[] = [];
   private shards = new Map<number, Promise<Fn[]>>();
+  private wasmBufs = new Map<string, Promise<Uint8Array>>();
   private names = new Map<number, string>();
   private panes: Pane[] = [];
+  private openReq = 0;
+  private showReq = 0;
+  private dwell = 0;
   private q: (s: string) => HTMLElement;
+
   constructor(root: HTMLElement) {
     this.root = root; this.q = (s) => root.querySelector(s) as HTMLElement;
     (this.q(".x-search") as HTMLInputElement).addEventListener("input", () => this.list());
     (this.q(".x-filter") as HTMLSelectElement).addEventListener("change", () => this.list());
-    this.q(".x-list").addEventListener("click", (e) => { const li = (e.target as HTMLElement).closest("[data-idx]") as HTMLElement | null; if (li) this.show(+li.dataset.idx!); });
+    this.q(".x-list").addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest("[data-idx]") as HTMLElement | null;
+      if (btn) void this.show(+btn.dataset.idx!);
+    });
   }
+
+  private clearDwell() {
+    if (this.dwell) { clearTimeout(this.dwell); this.dwell = 0; }
+  }
+
   async open(prog: string, fn?: string) {
-    if (prog !== this.prog) {
-      this.prog = prog; this.shards.clear();
-      this.q(".x-list").innerHTML = `<li class="muted">loading ${esc(prog)} map…</li>`;
-      this.index = await fetch(`data/${prog}/map/index.json`).then((r) => r.json());
-      this.names = new Map(this.index.map((r) => [r[0], r[1]]));
+    const req = ++this.openReq;
+    this.showReq++;
+    this.clearDwell();
+    try {
+      if (prog !== this.prog) {
+        this.q(".x-list").innerHTML = `<li class="muted x-msg">loading ${esc(prog)} map…</li>`;
+        const idxData: IndexRow[] = await fetchOk(`data/${prog}/map/index.json`).then((r) => r.json());
+        if (req !== this.openReq) return;
+        this.prog = prog;
+        this.currentIdx = -1;
+        this.shards.clear();
+        this.index = idxData;
+        this.names = new Map(this.index.map((r) => [r[0], r[1]]));
+      }
+      this.list();
+      const pick = this.index.find((r) => r[1] === fn) ?? this.pickDefault();
+      if (pick) await this.show(pick[0]);
+    } catch (e) {
+      if (req !== this.openReq) return;
+      this.q(".x-list").innerHTML = `<li class="x-msg err">could not load ${esc(prog)} map (${esc(e instanceof Error ? e.message : String(e))})</li>`;
+      this.q(".x-title").innerHTML = `<span class="err">failed to load map</span>`;
     }
-    this.list();
-    const pick = this.index.find((r) => r[1] === fn) ?? this.pickDefault();
-    await this.show(pick[0]);
   }
+
   /** a mid-sized function with a resolved jump table, to show the interesting parts at once */
   private pickDefault(): IndexRow {
     const pref: Record<string, string> = { lua: "luaV_finishOp", sqlite3: "sqlite3VdbeSerialGet", jq: "sub_4f0b30", qjs: "JS_CallInternal" };
     return this.index.find((r) => r[1] === pref[this.prog]) ?? this.index.filter((r) => r[6] > 0 && r[3] > 40 && r[3] < 160).sort((a, b) => a[3] - b[3])[0] ?? this.index[0];
   }
+
   private list() {
     const s = (this.q(".x-search") as HTMLInputElement).value.trim().toLowerCase();
     const f = (this.q(".x-filter") as HTMLSelectElement).value;
     let rows = this.index.filter((r) => (!s || r[1].toLowerCase().includes(s) || hex(r[2]).includes(s.replace(/^0x/, ""))) && (f !== "jt" || r[6] > 0) && (f !== "irr" || r[7] > 0));
-    rows = rows.sort((a, b) => (f === "glue" ? b[8] / b[4] - a[8] / a[4] : b[4] - a[4]));
+    rows = rows.sort((a, b) => (f === "glue" ? b[8] / Math.max(1, b[4]) - a[8] / Math.max(1, a[4]) : b[4] - a[4]));
     const shown = rows.slice(0, 250);
     this.q(".x-count").textContent = `${rows.length} of ${this.index.length} functions${rows.length > shown.length ? ", largest 250 shown" : ""}`;
-    this.q(".x-list").innerHTML = shown.map((r) => `<li data-idx="${r[0]}"><span class="fn">${esc(r[1])}</span><span class="sz">${r[3]} → ${fmtB(r[4])}${r[6] ? ' <b class="tag jt">JT</b>' : ""}${r[7] ? ' <b class="tag irr">IRR</b>' : ""}</span></li>`).join("");
+    this.q(".x-list").innerHTML = shown.map((r) => {
+      const on = r[0] === this.currentIdx;
+      return `<li class="${on ? "on" : ""}"><button type="button" data-idx="${r[0]}" aria-current="${on ? "true" : "false"}"><span class="fn">${esc(r[1])}</span><span class="sz">${r[3]} → ${fmtB(r[4])}${r[6] ? ' <b class="tag jt">JT</b>' : ""}${r[7] ? ' <b class="tag irr">IRR</b>' : ""}</span></button></li>`;
+    }).join("");
   }
-  private shard(n: number) { if (!this.shards.has(n)) this.shards.set(n, fetch(`data/${this.prog}/map/${n}.json`).then((r) => r.json())); return this.shards.get(n)!; }
+
+  private shard(prog: string, n: number) {
+    if (!this.shards.has(n)) {
+      const p = fetchOk(`data/${prog}/map/${n}.json`).then((r) => r.json()).catch((e) => {
+        if (this.prog === prog) this.shards.delete(n);
+        throw e;
+      });
+      this.shards.set(n, p);
+    }
+    return this.shards.get(n)!;
+  }
+
+  private wasmBytes(prog: string): Promise<Uint8Array> {
+    if (!this.wasmBufs.has(prog)) {
+      const p = fetchOk(`data/${prog}/prog.wasm`).then((r) => r.arrayBuffer()).then((b) => new Uint8Array(b)).catch((e) => {
+        this.wasmBufs.delete(prog);
+        throw e;
+      });
+      this.wasmBufs.set(prog, p);
+    }
+    return this.wasmBufs.get(prog)!;
+  }
 
   async show(idx: number) {
-    const row = this.index.find((r) => r[0] === idx)!;
-    const f = (await this.shard(row[9])).find((x) => x.idx === idx)!;
-    for (const li of this.root.querySelectorAll(".x-list li")) li.classList.toggle("on", (li as HTMLElement).dataset.idx === String(idx));
-    const body = Uint8Array.from(atob(f.body), (c) => c.charCodeAt(0));
+    const req = ++this.showReq;
+    const prog = this.prog;
+    this.clearDwell();
+    const row = this.index.find((r) => r[0] === idx);
+    if (!row) return;
+    let f: Fn | undefined;
+    let body: Uint8Array;
+    try {
+      const list = await this.shard(prog, row[9]);
+      if (req !== this.showReq || prog !== this.prog) return;
+      f = list.find((x) => x.idx === idx);
+      if (!f) return;
+      if (f.body) {
+        body = Uint8Array.from(atob(f.body), (c) => c.charCodeAt(0));
+      } else {
+        const full = await this.wasmBytes(prog);
+        if (req !== this.showReq || prog !== this.prog) return;
+        body = full.subarray(f.start, f.end);
+      }
+    } catch (e) {
+      if (req !== this.showReq) return;
+      this.q(".x-title").innerHTML = `<span class="err">failed to load ${esc(row[1])}: ${esc(e instanceof Error ? e.message : String(e))}</span>`;
+      return;
+    }
+
+    this.currentIdx = idx;
+    for (const btn of this.root.querySelectorAll<HTMLElement>(".x-list [data-idx]")) {
+      const on = btn.dataset.idx === String(idx);
+      btn.setAttribute("aria-current", String(on));
+      btn.parentElement?.classList.toggle("on", on);
+    }
+
     const ins = decode(body, (i) => "$" + (this.names.get(i) ?? (i === 0 ? "sys (Linux system call)" : i === 1 ? "trap" : i === 2 ? "umulh" : i === 3 ? "smulh" : `f${i}`)));
     // marks: each owns the Wasm bytes up to the next mark (in offset order)
     const marks: { pc: number; off: number }[] = [];
     for (let i = 0; i < f.pairs.length; i += 2) marks.push({ pc: f.pairs[i], off: f.pairs[i + 1] });
     marks.sort((a, b) => a.off - b.off || a.pc - b.pc);
-    const glueAt = (off: number) => { for (let i = 0; i < f.spans.length; i += 3) if (off >= f.spans[i] && off < f.spans[i + 1]) return f.spans[i + 2]; return 0; };
+    // O(N + S) precomputed glue map across sorted spans
+    const glueMap = new Uint8Array(ins.length);
+    if (f.spans.length) {
+      const sp: [number, number, number][] = [];
+      for (let i = 0; i < f.spans.length; i += 3) sp.push([f.spans[i], f.spans[i + 1], f.spans[i + 2]]);
+      sp.sort((a, b) => a[0] - b[0]);
+      let si = 0;
+      for (let k = 0; k < ins.length; k++) {
+        const off = ins[k].off;
+        while (si < sp.length && sp[si][1] <= off) si++;
+        if (si < sp.length && off >= sp[si][0] && off < sp[si][1]) glueMap[k] = sp[si][2];
+      }
+    }
     const owner: number[] = []; const wasmRowsOf = new Map<number, number[]>(); const bytesOf = new Map<number, number>();
     let mi = -1;
     ins.forEach((w, k) => {
@@ -173,16 +326,19 @@ export class XlateView {
     const renderL = (i: number) => {
       const l = left[i];
       if (l.pc === null) {
-        const b = f.bb[l.block!]; const succ = b[4].map((s) => blockOfStart.has(s) ? `<a data-goto="${blockOfStart.get(s)}">B${s}</a>` : `B${s}*`).join(" ");
+        const b = f!.bb[l.block!]; const succ = b[4].map((s) => blockOfStart.has(s) ? `<button type="button" class="bl-link" data-goto="${blockOfStart.get(s)}">B${s}</button>` : `B${s}*`).join(" ");
         return `<div class="r bh"><span class="bl">B${l.block}</span>${b[3] ? ' <b class="tag loop">loop header</b>' : ""} <span class="muted">${TERM[b[2]] ?? b[2]}${succ ? " → " : ""}</span>${succ}</div>`;
       }
       if (l.pc === -1) return `<div class="r" data-pc="-1"><span class="ad"></span><span class="note">function entry</span><span class="by">${bytesOf.get(-1) ?? 0} B</span></div>`;
       const by = bytesOf.get(l.pc) ?? 0; const t = jtAt.get(l.pc), an = anchorAt.get(l.pc);
-      return `<div class="r${by ? "" : " fused"}" data-pc="${l.pc}"><span class="ad">${hex(f.entry + l.pc)}</span><span class="ia">${esc(text.get(l.pc) ?? "?")}</span>${t ? tag(t) : ""}${an && !t ? '<b class="tag jt" title="loads the jump-table entry">table load</b>' : ""}<span class="by">${by ? by + " B" : "fused"}</span></div>`;
+      return `<div class="r${by ? "" : " fused"}" data-pc="${l.pc}"><span class="ad">${hex(f!.entry + l.pc)}</span><span class="ia">${esc(text.get(l.pc) ?? "?")}</span>${t ? tag(t) : ""}${an && !t ? '<b class="tag jt" title="loads the jump-table entry">table load</b>' : ""}<span class="by">${by ? by + " B" : "fused"}</span></div>`;
     };
     const renderW = (k: number) => {
-      const w = ins[k]; const g = glueAt(w.off);
-      return `<div class="r w ${GLUE[g]} k-${w.kind}" data-k="${k}" data-pc="${owner[k]}"${g ? ` title="${GLUE_LABEL[g]}"` : ""}><span class="ad">${hex(f.start + w.off)}</span><span class="ia">${"  ".repeat(Math.max(0, w.depth - 1))}${esc(w.text)}</span></div>`;
+      const w = ins[k]; const g = glueMap[k];
+      const d = Math.max(0, w.depth - 1);
+      const indent = "  ".repeat(Math.min(d, MAX_INDENT));
+      const dp = d > MAX_INDENT ? `<span class="dp" title="nesting depth ${d}">d${d}</span> ` : "";
+      return `<div class="r w ${GLUE[g]} k-${w.kind}" data-k="${k}" data-pc="${owner[k]}"${g ? ` title="${GLUE_LABEL[g]}"` : ""}><span class="ad">${hex(f!.start + w.off)}</span><span class="ia">${indent}${dp}${esc(w.text)}</span></div>`;
     };
     for (const p of this.panes) p.destroy();
     const pl = new Pane(this.q(".x-left"), left.length, renderL), pw = new Pane(this.q(".x-wasm"), ins.length, renderW);
@@ -194,24 +350,27 @@ export class XlateView {
       if (scroll === "l" && lr !== undefined) pl.scrollTo(lr);
     };
     // hover highlights; if the counterpart is out of view, the other pane follows after a short dwell
-    let dwell = 0;
     for (const [el, side] of [[pl.el, "w"], [pw.el, "l"]] as const) {
       el.onmouseover = (e) => {
         const r = (e.target as HTMLElement).closest("[data-pc]") as HTMLElement | null; if (!r) return;
-        const pc = +r.dataset.pc!; link(pc, null); clearTimeout(dwell);
-        dwell = setTimeout(() => {
-          const other = side === "w" ? pw : pl; const rows = side === "w" ? wasmRowsOf.get(pc) ?? [] : [leftRowOf.get(pc)].filter((x) => x !== undefined) as number[];
+        const pc = +r.dataset.pc!; link(pc, null); this.clearDwell();
+        this.dwell = setTimeout(() => {
+          this.dwell = 0;
+          if (req !== this.showReq) return;
+          const other = side === "w" ? pw : pl;
+          const rows = side === "w" ? wasmRowsOf.get(pc) ?? [] : [leftRowOf.get(pc)].filter((x) => x !== undefined) as number[];
           if (rows.length && !rows.some((i) => other.visible(i))) other.el.scrollTo({ top: Math.max(0, rows[0] * ROW - other.el.clientHeight / 3) });
         }, 180) as unknown as number;
       };
+      el.onmouseleave = () => this.clearDwell();
       el.onclick = (e) => {
         const a = (e.target as HTMLElement).closest("[data-goto]") as HTMLElement | null;
-        if (a) { const pc = +a.dataset.goto!; link(pc, null); pl.scrollTo(leftRowOf.get(pc)!); return; }
+        if (a) { const pc = +a.dataset.goto!; const lr = leftRowOf.get(pc); if (lr !== undefined) { link(pc, null); pl.scrollTo(lr); } return; }
         const r = (e.target as HTMLElement).closest("[data-pc]") as HTMLElement | null; if (r) link(+r.dataset.pc!, side);
       };
     }
     // summary
-    let glue = [0, 0, 0, 0, 0]; for (let i = 0; i < f.spans.length; i += 3) glue[f.spans[i + 2]] += f.spans[i + 1] - f.spans[i];
+    const glue = [0, 0, 0, 0, 0]; for (let i = 0; i < f.spans.length; i += 3) glue[f.spans[i + 2]] += f.spans[i + 1] - f.spans[i];
     const code = body.length, g = glue.reduce((a, b) => a + b, 0);
     const loops = f.bb.filter((b) => b[3]).length;
     this.q(".x-title").innerHTML = `<b>${esc(f.name)}</b> <span class="muted">0x${hex(f.entry)} · wasm func ${f.idx} · module offset 0x${hex(f.start)}</span>`;
@@ -220,7 +379,7 @@ export class XlateView {
       `${order.length} basic blocks${added ? ` (+${added} added by the translator)` : ""}, ${loops} loop header${loops === 1 ? "" : "s"}`,
       f.jt.length ? `${f.jt.length} resolved jump table${f.jt.length > 1 ? "s" : ""}` : "no jump tables",
       f.irr ? "irreducible control flow, repaired" : "reducible",
-      `register-sync glue: ${(100 * g / code).toFixed(0)}% of bytes (flush ${fmtB(glue[1])}, reload ${fmtB(glue[2] + glue[4])}, pc check ${fmtB(glue[3])})`,
+      `register-sync glue: ${(code ? (100 * g / code) : 0).toFixed(0)}% of bytes (flush ${fmtB(glue[1])}, reload ${fmtB(glue[2] + glue[4])}, pc check ${fmtB(glue[3])})`,
     ].map((s) => `<li>${s}</li>`).join("");
     (globalThis as any).xlateReady = { prog: this.prog, fn: f.name, left: left.length, wasm: ins.length, unknown: ins.filter((i) => i.text.startsWith("??")).length, depth: ins.at(-1)?.depth };
   }

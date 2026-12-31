@@ -36,14 +36,14 @@
 <section id="run" class="wrap">
   <div class="shead"><h2>Run them</h2><p>Each module is fetched only when you open its tab (1–6 MB). Everything runs in your browser; nothing is sent anywhere.
     <span class="mode">stdin: <b id="mode"></b> <a id="mode-switch" href="#"></a></span></p></div>
-  <div class="tabs" role="tablist">
-    <button role="tab" data-prog="sqlite3" aria-selected="true">sqlite3</button>
-    <button role="tab" data-prog="jq">jq</button>
-    <button role="tab" data-prog="lua">Lua</button>
-    <button role="tab" data-prog="qjs">QuickJS</button>
+  <div class="tabs" role="tablist" aria-label="Programs">
+    <button type="button" role="tab" id="tab-sqlite3" data-prog="sqlite3" aria-selected="true" aria-controls="panel-sqlite3" tabindex="0">sqlite3</button>
+    <button type="button" role="tab" id="tab-jq" data-prog="jq" aria-selected="false" aria-controls="panel-jq" tabindex="-1">jq</button>
+    <button type="button" role="tab" id="tab-lua" data-prog="lua" aria-selected="false" aria-controls="panel-lua" tabindex="-1">Lua</button>
+    <button type="button" role="tab" id="tab-qjs" data-prog="qjs" aria-selected="false" aria-controls="panel-qjs" tabindex="-1">QuickJS</button>
   </div>
 
-  <div class="panel" data-panel="sqlite3">
+  <div class="panel" id="panel-sqlite3" role="tabpanel" aria-labelledby="tab-sqlite3" data-panel="sqlite3">
     <div class="grid2">
       <div class="side">
         <h3>sqlite3 3.54.1 shell</h3>
@@ -63,7 +63,7 @@
     </div>
   </div>
 
-  <div class="panel" data-panel="jq" hidden>
+  <div class="panel" id="panel-jq" role="tabpanel" aria-labelledby="tab-jq" data-panel="jq" hidden>
     <div class="grid2">
       <div class="side">
         <h3>jq 1.8.1, the release binary</h3>
@@ -90,7 +90,7 @@
     </div>
   </div>
 
-  <div class="panel" data-panel="lua" hidden>
+  <div class="panel" id="panel-lua" role="tabpanel" aria-labelledby="tab-lua" data-panel="lua" hidden>
     <div class="grid2">
       <div class="side">
         <h3>Lua 5.4 interpreter</h3>
@@ -109,7 +109,7 @@
     </div>
   </div>
 
-  <div class="panel" data-panel="qjs" hidden>
+  <div class="panel" id="panel-qjs" role="tabpanel" aria-labelledby="tab-qjs" data-panel="qjs" hidden>
     <div class="grid2">
       <div class="side">
         <h3>QuickJS 2025-04-26</h3>
@@ -182,8 +182,8 @@
       <div class="x-title"></div>
       <ul class="x-facts"></ul>
       <div class="x-cols">
-        <div><h4>arm64 <span class="muted">(llvm-objdump of the ELF)</span></h4><div class="x-left pane"></div></div>
-        <div><h4>Wasm <span class="muted">(module offset)</span></h4><div class="x-wasm pane"></div></div>
+        <div><h3>arm64 <span class="muted">(llvm-objdump of the ELF)</span></h3><div class="x-left pane"></div></div>
+        <div><h3>Wasm <span class="muted">(module offset)</span></h3><div class="x-wasm pane"></div></div>
       </div>
     </div>
   </div>

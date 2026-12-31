@@ -1,6 +1,7 @@
 // A small terminal for guest output: UTF-8 decoding across writes, SGR colours, and the line-editing escapes the
 // REPLs use (CR, BS, cursor left/right, erase to end of line). Enough for sqlite3, Lua and QuickJS's own REPL.
 const COLORS = ["k", "r", "g", "y", "b", "m", "c", "w"];
+const MAX_COL = 4096;
 interface Cell { ch: string; cls: string }
 
 export class Term {
@@ -36,14 +37,19 @@ export class Term {
     const s = typeof data === "string" ? data : this.dec.decode(data, { stream: true });
     const frag = document.createDocumentFragment();
     for (const ch of s) {
-      if (this.esc) { this.esc += ch; if (/[@-~]/.test(ch) && this.esc.length > 2 || this.esc.length > 24) { this.csi(this.esc); this.esc = ""; } continue; }
+      if (this.esc) {
+        this.esc += ch;
+        if (this.esc.length === 2 && ch !== "[" && ch !== "]") { this.esc = ""; continue; }
+        if (this.esc[1] === "]" && (ch === "\x07" || this.esc.endsWith("\x1b\\") || this.esc.length > 256)) { this.esc = ""; continue; }
+        if (this.esc[1] === "[" && ((/[@-~]/.test(ch) && this.esc.length > 2) || this.esc.length > 32)) { this.csi(this.esc); this.esc = ""; }
+        continue;
+      }
       if (ch === "\x1b") { this.esc = ch; continue; }
       if (ch === "\n") { frag.append(this.render(true)); this.line = []; this.col = 0; continue; }
       if (ch === "\r") { this.col = 0; continue; }
       if (ch === "\b") { this.col = Math.max(0, this.col - 1); continue; }
       if (ch === "\x07" || ch < " " && ch !== "\t") continue;
-      this.line[this.col] = { ch, cls: cls || this.cls };
-      this.col++;
+      if (this.col < MAX_COL) { this.line[this.col] = { ch, cls: cls || this.cls }; this.col++; }
     }
     if (frag.childNodes.length) { this.el.insertBefore(frag, this.cur); this.trim(); }
     this.paint(this.cur, this.line);
@@ -56,15 +62,19 @@ export class Term {
     if (fin === "m") {
       for (const a of args.map((x) => (Number.isNaN(x) ? 0 : x))) {
         if (a === 0 || a === 39) this.cls = a === 0 ? "" : this.cls.replace(/ ?f-\w+/, "");
-        else if (a === 1) this.cls += " bold";
+        else if (a === 1) { if (!/\bbold\b/.test(this.cls)) this.cls += " bold"; }
         else if (a >= 30 && a <= 37) this.cls = this.cls.replace(/ ?f-\w+/, "") + ` f-${COLORS[a - 30]}`;
         else if (a >= 90 && a <= 97) this.cls = this.cls.replace(/ ?f-\w+/, "") + ` f-${COLORS[a - 90]}`;
       }
       this.cls = this.cls.trim();
     } else if (fin === "D") this.col = Math.max(0, this.col - n);
-    else if (fin === "C") this.col += n;
-    else if (fin === "K" || fin === "J") this.line.length = Math.min(this.line.length, this.col);
-    else if (fin === "G") this.col = Math.max(0, n - 1);
+    else if (fin === "C") this.col = Math.min(MAX_COL, this.col + n);
+    else if (fin === "K" || fin === "J") {
+      const mode = Number.isNaN(args[0]) ? 0 : args[0];
+      if (mode === 2) { this.line = []; this.col = 0; }
+      else if (mode === 1) { for (let i = 0; i <= Math.min(this.col, this.line.length - 1); i++) this.line[i] = { ch: " ", cls: "" }; }
+      else this.line.length = Math.min(this.line.length, this.col);
+    } else if (fin === "G") this.col = Math.max(0, Math.min(MAX_COL, n - 1));
   }
   private render(done: boolean): HTMLElement { const d = document.createElement("div"); d.className = "tl"; this.paint(d, this.line, done); this.lines++; return d; }
   private paint(d: HTMLElement, cells: Cell[], done = false) {

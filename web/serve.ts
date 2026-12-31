@@ -20,19 +20,36 @@ const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".j
 const compressible = new Set([".html", ".js", ".mjs", ".wasm", ".json", ".css", ".svg", ".elf", ".db"]);
 
 if (!fs.existsSync(path.join(site, "index.html"))) { console.error("out/site/index.html missing: run node web/build.ts first"); process.exit(1); }
-http.createServer((req, res) => {
-  const url = new URL(req.url ?? "/", "http://x");
-  let p = path.normalize(path.join(site, decodeURIComponent(url.pathname)));
-  if (!p.startsWith(site)) { res.writeHead(403).end(); return; }
-  if (fs.existsSync(p) && fs.statSync(p).isDirectory()) p = path.join(p, "index.html");
-  if (!fs.existsSync(p)) { res.writeHead(404).end("not found"); return; }
-  const ext = path.extname(p); const st = fs.statSync(p);
-  const headers: Record<string, string> = { "content-type": types[ext] ?? "application/octet-stream", "cache-control": "no-cache" };
-  if (isolate) { headers["cross-origin-opener-policy"] = "same-origin"; headers["cross-origin-embedder-policy"] = "require-corp"; }
-  let body: Buffer;
-  if (compressible.has(ext) && /gzip/.test(String(req.headers["accept-encoding"]))) {
-    let c = gz.get(p); if (!c || c.mtime !== st.mtimeMs) { c = { mtime: st.mtimeMs, body: zlib.gzipSync(fs.readFileSync(p), { level: 6 }) }; gz.set(p, c); }
-    body = c.body; headers["content-encoding"] = "gzip";
-  } else body = fs.readFileSync(p);
-  res.writeHead(200, headers).end(body);
-}).listen(port, "127.0.0.1", () => console.log(`http://127.0.0.1:${port}/${isolate ? "" : "  (no COOP/COEP)"}`));
+const server = http.createServer((req, res) => {
+  try {
+    const url = new URL(req.url ?? "/", "http://x");
+    let pathname: string;
+    try { pathname = decodeURIComponent(url.pathname); }
+    catch { res.writeHead(400).end("bad request"); return; }
+    let p = path.resolve(site, "." + pathname);
+    if (p !== site && !p.startsWith(site + path.sep)) { res.writeHead(403).end(); return; }
+    if (fs.existsSync(p) && fs.statSync(p).isDirectory()) p = path.join(p, "index.html");
+    if (!fs.existsSync(p)) { res.writeHead(404).end("not found"); return; }
+    const ext = path.extname(p); const st = fs.statSync(p);
+    const headers: Record<string, string> = {
+      "content-type": types[ext] ?? "application/octet-stream",
+      "cache-control": "no-cache",
+      "x-content-type-options": "nosniff",
+      "cross-origin-resource-policy": "same-origin",
+    };
+    if (isolate) { headers["cross-origin-opener-policy"] = "same-origin"; headers["cross-origin-embedder-policy"] = "require-corp"; }
+    let body: Buffer;
+    if (compressible.has(ext) && /gzip/.test(String(req.headers["accept-encoding"]))) {
+      let c = gz.get(p); if (!c || c.mtime !== st.mtimeMs) { c = { mtime: st.mtimeMs, body: zlib.gzipSync(fs.readFileSync(p), { level: 6 }) }; gz.set(p, c); }
+      body = c.body; headers["content-encoding"] = "gzip"; headers["vary"] = "Accept-Encoding";
+    } else body = fs.readFileSync(p);
+    res.writeHead(200, headers).end(body);
+  } catch (e) {
+    if (!res.headersSent) res.writeHead(500).end(String(e));
+  }
+});
+server.listen(port, "127.0.0.1", () => {
+  const addr = server.address();
+  const actual = typeof addr === "object" && addr ? addr.port : port;
+  console.log(`http://127.0.0.1:${actual}/${isolate ? "" : "  (no COOP/COEP)"}`);
+});

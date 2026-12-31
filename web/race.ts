@@ -2,6 +2,7 @@
 // an aarch64 emulator + JIT, in its own Worker when the page is cross-origin isolated). unkernel's browser build is
 // loaded from vendor/unkernel/ if web/build.ts found it; otherwise only the recorded numbers are shown.
 import { Guest } from "./guest.ts";
+import { fetchOk } from "./net.ts";
 
 const WORKLOADS = [
   { id: "lua", prog: "lua", label: "Lua: fib(30), recursive", args: ["-e", "local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end print(fib(30))"] },
@@ -26,7 +27,10 @@ async function boot(note: (s: string) => void) {
     vm = v; (globalThis as any).showcase.race.bootMs = bootMs;
     note(`unkernel booted in ${fmt(bootMs)} (download + kernel boot; not counted below)`);
     return v;
-  })();
+  })().catch((e) => {
+    booting = null;
+    throw e;
+  });
   return booting;
 }
 
@@ -43,36 +47,56 @@ export function initRace() {
     const lane = (id: string, frac: number, label: string) => { ($(`#lane-${id}`)).style.width = `${Math.max(2, frac * 100)}%`; $(`#t-${id}`).textContent = label; };
     lane("tiru", 0, "–"); lane("emu", 0, "–");
     const g = new Guest(w.prog);
-    let emu: any = null;
+    let tick: ReturnType<typeof setInterval> | undefined;
     try {
-      const [, v] = await Promise.all([g.load(), boot(note).catch((e) => { note(`unkernel unavailable here (${e.message ?? e}); see the recorded numbers below`); return null; })]);
+      let emu: any = null;
+      const [, v] = await Promise.all([
+        g.load(),
+        boot(note).catch((e) => { note(`unkernel unavailable here (${e.message ?? e}); see the recorded numbers below`); return null; }),
+      ]);
       emu = v;
       if (emu && !shipped.has(w.prog)) {
-        const elf = new Uint8Array(await fetch(`data/${w.prog}/prog.elf`).then((r) => r.arrayBuffer()));
+        const elf = new Uint8Array(await fetchOk(`data/${w.prog}/prog.elf`).then((r) => r.arrayBuffer()));
         await emu.mount(`/mnt/${w.prog}`, { [w.prog]: elf });
         await emu.exec("sh", ["-c", `cp /mnt/${w.prog}/${w.prog} /tmp/ && chmod +x /tmp/${w.prog}`]);
         shipped.add(w.prog);
       }
-    } catch (e) { note(String(e)); }
-    // both start now; each side reports its own wall time
-    const t0 = performance.now(); let done = 0; const res: Record<string, number> = {};
-    const tick = setInterval(() => {
-      const el = performance.now() - t0; const slow = Math.max(el, ...Object.values(res));
-      for (const id of ["tiru", "emu"]) if (!(id in res) && (id === "tiru" || emu)) lane(id, Math.min(0.97, el / Math.max(slow * 1.15, 1000)), fmt(el) + "…");
-    }, 50);
-    const finish = (id: string, ms: number, text: string) => {
-      res[id] = ms; done++; out.textContent += `${id === "tiru" ? "tiru     " : "unkernel "} ${fmt(ms).padStart(8)}  ${text.trim().replace(/\s*\n\s*/g, " ")}\n`;
-      const slow = Math.max(...Object.values(res));
-      for (const [k, v] of Object.entries(res)) lane(k, v / slow, fmt(v));
-    };
-    let tiruOut = "";
-    const tStart = performance.now();
-    const tiru = g.run({ argv: [w.prog, ...w.args] }, (_fd, b) => { tiruOut += new TextDecoder().decode(b); }).then((r) => finish("tiru", performance.now() - tStart, `${tiruOut.trim()} (exit ${r.code})`));
-    const kern = emu ? (async () => { const t = performance.now(); const r = await emu.exec(`/tmp/${w.prog}`, w.args); finish("emu", performance.now() - t, `${(r.stdout + r.stderr).trim()} (exit ${r.exitCode})`); })() : Promise.resolve();
-    await Promise.all([tiru, kern]); clearInterval(tick);
-    if (res.emu) note(`unkernel ÷ tiru: ${(res.emu / res.tiru).toFixed(1)}× on this machine, now (tiru includes compiling the functions it touches)`);
-    st.runs.push({ workload: w.id, ...res });
-    g.terminate(); btn.disabled = false;
+      // both start now; each side reports its own wall time
+      const t0 = performance.now(); const res: Record<string, number> = {};
+      tick = setInterval(() => {
+        const el = performance.now() - t0; const slow = Math.max(el, ...Object.values(res));
+        for (const id of ["tiru", "emu"]) if (!(id in res) && (id === "tiru" || emu)) lane(id, Math.min(0.97, el / Math.max(slow * 1.15, 1000)), fmt(el) + "…");
+      }, 50);
+      const finish = (id: string, ms: number, text: string) => {
+        res[id] = ms; out.textContent += `${id === "tiru" ? "tiru     " : "unkernel "} ${fmt(ms).padStart(8)}  ${text.trim().replace(/\s*\n\s*/g, " ")}\n`;
+        const slow = Math.max(...Object.values(res));
+        for (const [k, v] of Object.entries(res)) lane(k, v / slow, fmt(v));
+      };
+      let tiruOut = "", tiruErr = "";
+      const outDec = new TextDecoder(), errDec = new TextDecoder();
+      const tStart = performance.now();
+      const tiru = g.run({ argv: [w.prog, ...w.args] }, (fd, b) => {
+        if (fd === 1) tiruOut += outDec.decode(b, { stream: true });
+        else tiruErr += errDec.decode(b, { stream: true });
+      }).then((r) => {
+        tiruOut += outDec.decode();
+        tiruErr += errDec.decode();
+        finish("tiru", performance.now() - tStart, `${(tiruOut + tiruErr).trim()} (exit ${r.code})`);
+      });
+      const kern = emu ? (async () => {
+        const t = performance.now();
+        const r = await emu.exec(`/tmp/${w.prog}`, w.args);
+        finish("emu", performance.now() - t, `${(r.stdout + r.stderr).trim()} (exit ${r.exitCode})`);
+      })() : Promise.resolve();
+      await Promise.all([tiru, kern]);
+      if (res.emu && res.tiru) note(`unkernel ÷ tiru: ${(res.emu / res.tiru).toFixed(1)}× on this machine, now (tiru includes compiling the functions it touches)`);
+      st.runs.push({ workload: w.id, ...res });
+    } catch (e) {
+      note(`race failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      if (tick !== undefined) clearInterval(tick);
+      g.terminate();
+      btn.disabled = false;
+    }
   });
 }
-
