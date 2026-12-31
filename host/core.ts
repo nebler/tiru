@@ -6,6 +6,23 @@
 // passes the in-memory file system from host/memfs.ts.
 //
 // This is the union of the round 6 hosts (sqlite, jq, QuickJS, browser): about 60 system calls.
+import {
+  AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW,
+  CLOCK_MONOTONIC_COARSE, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
+  CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
+  DEFAULT_IGNORE_SIGNALS, E, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_GETPIPE_SZ,
+  F_SETFD, F_SETFL, F_SETLK, F_SETLKW, F_UNLCK, FD_CLOEXEC,
+  FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET,
+  FUTEX_WAKE, FUTEX_WAKE_BITSET,
+  GuestFault, IOV_MAX, MADV_DONTNEED, MADV_FREE, MADV_WILLNEED, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE,
+  NSIG, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK,
+  O_PATH, O_RDONLY, O_RDWR, O_TMPFILE, O_TRUNC, O_WRONLY,
+  POLLERR, POLLHUP, POLLIN, POLLOUT,
+  RENAME_EXCHANGE, RENAME_NOREPLACE,
+  S_IFCHR, S_IFIFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGKILL, SIGSTOP,
+  SLEEPABLE_CLOCKS, TIMER_ABSTIME, UTIME_NOW, UTIME_OMIT, VALID_CLOCKS,
+  checkGuestRange, errno, i32, i64, modeToDirentType, readCString, readGuestBytes, readTimespec, u32, u64,
+} from "./abi.ts";
 
 export interface Meta {
   entry: number; brk: number; regmem?: boolean; cooperative?: boolean;
@@ -99,17 +116,16 @@ export class GuestExit { code: number; constructor(code: number) { this.code = c
 class ThreadExit {}
 /** a host error that must end the guest rather than become an errno */
 class Fatal extends Error {}
-/** a thread created by clone, not yet run: its register file and CLONE_CHILD_CLEARTID address */
-interface Thread { tid: number; regs: (number | bigint)[]; ctid: number }
+/** a thread created by clone, not yet run: its register file, CLONE_CHILD_CLEARTID address, and signal mask */
+interface Thread { tid: number; regs: (number | bigint)[]; ctid: number; sigMask: bigint }
 
-const E = { FAULT: -14, PERM: -1, NOENT: -2, BADF: -9, NOMEM: -12, ACCES: -13, EXIST: -17, NOTDIR: -20, ISDIR: -21, INVAL: -22, NOTTY: -25, SPIPE: -29, RANGE: -34, NOSYS: -38, NOTEMPTY: -39, LOOP: -40 };
-const ERRNO: Record<string, number> = { EPERM: E.PERM, ENOENT: E.NOENT, EBADF: E.BADF, EACCES: E.ACCES, EEXIST: E.EXIST, ENOTDIR: E.NOTDIR, EISDIR: E.ISDIR, EINVAL: E.INVAL, ENOTEMPTY: E.NOTEMPTY, ELOOP: E.LOOP };
-const errno = (e: unknown, dflt = E.INVAL) => { const c = (e as { code?: string })?.code; return c && ERRNO[c] !== undefined ? ERRNO[c] : dflt; };
+/** kernel_sigaction stored per signal (32-byte arm64 ABI) */
+interface SigAction { handler: bigint; flags: bigint; restorer: bigint; mask: bigint }
+
 const BRK_LIMIT = 0x0d000000, STACK_TOP = 0x0f000000, STACK_SIZE = 8 << 20, MMAP_BASE = 0x10000000, MMAP_LIMIT = 0xf0000000;
 // PIC guests: ELF files are placed in a code arena (one indirect-call table slot per 4 bytes from CODE_BASE, which
 // must equal tiru's TBASE); the heap (brk) starts above it
 const CODE_BASE = 0x00100000, CODE_LIMIT = 0x04000000, DYN_BRK = 0x04000000;
-const MAP_FIXED = 0x10;
 // register-file global types, as tiru's regtype(): x0-x30/sp i64, NZCV i32, vector low halves f64, high halves i64; pc, tpidr, fpcr, fpsr i64
 const NGLOBAL = 104;
 const regType = (g: number): "i64" | "i32" | "f64" => (g < 32 ? "i64" : g < 36 ? "i32" : g < 68 ? "f64" : "i64");
@@ -130,14 +146,22 @@ export function elfInfo(elf: Uint8Array): ElfInfo {
   if (phdrVa < 0) { const l = loads.find((l) => phoff >= l.off && phoff < l.off + l.fsz); phdrVa = l ? l.va + phoff - l.off : 0; }
   return { etype, entry, phoff, phent, phnum, loads, interp, phdrVa };
 }
-const AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_EMPTY_PATH = 0x1000;
-const O_DIRECTORY = 0o200000, O_TMPFILE = 0o20200000;
-const S_IFCHR = 0o020000, S_IFIFO = 0o010000, S_IFDIR = 0o040000;
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 /** an open file description; several fds share one after dup */
 interface Pipe { bytes: Uint8Array; reader: Ofd; writer: Ofd }
-interface Ofd { pipe?: Pipe; nonblock?: boolean; kind: "stdin" | "stdout" | "stderr" | "file" | "dir" | "pipe"; h: number; pos: number | null; path?: string; entries?: string[]; refs: number }
+interface Ofd {
+  pipe?: Pipe;
+  nonblock?: boolean;
+  statusFlags: number;
+  kind: "stdin" | "stdout" | "stderr" | "file" | "dir" | "pipe" | "path";
+  h: number;
+  pos: number | null;
+  path?: string;
+  entries?: string[];
+  dirCursor?: number;
+  refs: number;
+}
 
 export function joinPath(base: string, p: string): string {
   if (p.startsWith("/")) return p;
@@ -170,6 +194,8 @@ export class LinuxHost {
   private altStack?: { base: bigint; size: bigint; flags: number };
   private pipeBytes = 0;
   private cloexec = new Set<number>();
+  private sigActions = new Map<number, SigAction>();
+  private sigMask = 0n;
   private parked?: {
     poll: () => Promise<bigint> | undefined;
     wait: (addr: number, timeout: boolean, mask: number) => Promise<bigint>;
@@ -178,22 +204,35 @@ export class LinuxHost {
   private pending: Thread[] = []; private tid = 1; private nextTid = 2;
   constructor(o: HostOptions) {
     this.o = o; this.cwd = o.cwd ?? ".";
-    this.fds.set(0, { kind: "stdin", h: -1, pos: null, refs: 1 });
-    this.fds.set(1, { kind: "stdout", h: -1, pos: null, refs: 1 });
-    this.fds.set(2, { kind: "stderr", h: -1, pos: null, refs: 1 });
+    this.fds.set(0, { kind: "stdin", h: -1, pos: null, refs: 1, statusFlags: O_RDONLY });
+    this.fds.set(1, { kind: "stdout", h: -1, pos: null, refs: 1, statusFlags: O_WRONLY });
+    this.fds.set(2, { kind: "stderr", h: -1, pos: null, refs: 1, statusFlags: O_WRONLY });
     const si = o.stdin;
     if (si && "bytes" in si) this.stdinBuf = si.bytes;
-    if (si && "path" in si) this.fds.set(0, { kind: "file", h: this.fsx.openSync(this.at(AT_FDCWD, si.path), this.fsx.constants.O_RDONLY), pos: 0, path: si.path, refs: 1 });
+    if (si && "path" in si) this.fds.set(0, { kind: "file", h: this.fsx.openSync(this.at(AT_FDCWD, si.path), this.fsx.constants.O_RDONLY), pos: 0, path: si.path, refs: 1, statusFlags: O_RDONLY });
   }
   private get fsx(): FsLike { if (!this.o.fs) throw Object.assign(new Error("no file system"), { code: "ENOENT" }); return this.o.fs; }
 
   private refresh() { this.u8 = new Uint8Array(this.mem.buffer); this.dv = new DataView(this.mem.buffer); }
   private ensure(end: number) {
+    if (end > 0x1_0000_0000) throw new Fatal("Guest memory exceeded 4 GiB");
     if (this.o.limits && end > this.o.limits.memory) throw new Fatal("Guest memory limit reached");
     const cur = this.mem.buffer.byteLength / 65536; const need = Math.ceil(end / 65536) - cur;
-    if (need > 0) { this.mem.grow(Math.min(Math.max(need, 4096), 65536 - cur)); this.refresh(); }
+    if (need > 0) {
+      const growBy = Math.min(Math.max(need, 4096), 65536 - cur);
+      try { this.mem.grow(growBy); }
+      catch (e) {
+        if (growBy > need) this.mem.grow(need);
+        else throw e;
+      }
+      this.refresh();
+    }
   }
-  private cstr(p: number) { let e = p; while (this.u8[e]) e++; return dec.decode(this.u8.subarray(p, e)); }
+  private cstr(p: number | bigint): string {
+    const s = readCString(this.u8, p);
+    if (typeof s === "number") throw new GuestFault(s);
+    return s;
+  }
   // All descriptors in [3, nextFd) are occupied. A high F_DUPFD minimum
   // must not advance this bound past a hole. dup also considers closed stdio.
   private nextFd = 3;
@@ -220,7 +259,9 @@ export class LinuxHost {
     for (const k of Object.keys(m)) if ((p === k || p.startsWith(k.endsWith("/") ? k : k + "/")) && k.length > best.length) best = k;
     return best ? m[best] + p.slice(best.length) : p;
   }
-  private putStat(p: number, st: Partial<StatLike> & { mode: number }) {
+  private putStat(ptr: number | bigint, st: Partial<StatLike> & { mode: number }) {
+    const p = checkGuestRange(this.u8, ptr, 128);
+    if (p < 0) throw new GuestFault(p);
     const { u8, dv } = this; u8.fill(0, p, p + 128);
     const size = st.size ?? 0;
     dv.setBigUint64(p, BigInt(st.dev ?? 1), true); dv.setBigUint64(p + 8, BigInt(st.ino ?? 1), true);
@@ -230,48 +271,109 @@ export class LinuxHost {
     const ts = (off: number, ms = 0) => { dv.setBigInt64(p + off, BigInt(Math.floor(ms / 1000)), true); dv.setBigInt64(p + off + 8, BigInt(Math.round((((ms % 1000) + 1000) % 1000) * 1e6)), true); };
     ts(72, st.atimeMs); ts(88, st.mtimeMs); ts(104, st.ctimeMs);
   }
-  private statFd(f: Ofd, p: number) {
-    if (f.pipe) this.putStat(p, { mode: S_IFIFO | 0o600 });
-    else if (f.kind === "stdin") this.putStat(p, { mode: (this.o.tty ? S_IFCHR | 0o620 : S_IFIFO | 0o600) });
-    else if (f.kind === "stdout" || f.kind === "stderr") this.putStat(p, { mode: S_IFCHR | 0o620 });
-    else if (f.kind === "dir") this.putStat(p, this.fsx.statSync(f.path!));
-    else this.putStat(p, this.fsx.fstatSync(f.h));
+  private statFd(f: Ofd, ptr: number | bigint) {
+    if (f.pipe) this.putStat(ptr, { mode: S_IFIFO | 0o600 });
+    else if (f.kind === "stdin") this.putStat(ptr, { mode: (this.o.tty ? S_IFCHR | 0o620 : S_IFIFO | 0o600) });
+    else if (f.kind === "stdout" || f.kind === "stderr") this.putStat(ptr, { mode: S_IFCHR | 0o620 });
+    else if (f.kind === "dir") this.putStat(ptr, this.fsx.statSync(f.path!));
+    else if (f.kind === "path") this.putStat(ptr, this.fsx.lstatSync(f.path!));
+    else this.putStat(ptr, this.fsx.fstatSync(f.h));
   }
-  private write(f: Ofd, p: number, len: number, at: number | null = null): number {
-    if (f.pipe) return this.pipeIO(f, p, len, at, true);
+  private write(f: Ofd, ptr: number | bigint, len: number | bigint, at: number | null = null): number {
+    if (f.kind === "path" || f.kind === "stdin") return E.BADF;
+    if (at !== null) {
+      if (at < 0) return E.INVAL;
+      if (f.pipe || f.kind === "stdout" || f.kind === "stderr") return E.SPIPE;
+    }
+    if (f.pipe) return this.pipeIO(f, ptr, Number(len), at, true);
+    if (f.kind === "dir") return E.BADF;
     if (f.kind === "stdout" || f.kind === "stderr") {
-      if (this.o.limits && (this.o.limits.output -= len) < 0) throw new Fatal("Terminal output exceeded 64 KiB");
-      const b = this.u8.slice(p, p + len); if (f.kind === "stderr") (this.o.stderr ?? this.o.stdout)(b); else this.o.stdout(b); return len; }
-    if (f.kind === "dir") return E.ISDIR;
-    if (f.kind === "stdin") return E.BADF;
-    const r = this.fsx.writeSync(f.h, this.u8, p, len, at ?? f.pos); if (at === null && f.pos !== null) f.pos += r; return r;
+      const b = readGuestBytes(this.u8, ptr, len);
+      if (typeof b === "number") return b;
+      if (this.o.limits && (this.o.limits.output -= b.length) < 0) throw new Fatal("Terminal output exceeded 64 KiB");
+      if (f.kind === "stderr") (this.o.stderr ?? this.o.stdout)(b); else this.o.stdout(b);
+      return b.length;
+    }
+    if ((f.statusFlags & O_ACCMODE) === O_RDONLY) return E.BADF;
+    const p = checkGuestRange(this.u8, ptr, len);
+    if (p < 0) return p;
+    const nLen = Number(len);
+    if (nLen === 0) return 0;
+    if (at === null && (f.statusFlags & O_APPEND)) {
+      const r = this.fsx.writeSync(f.h, this.u8, p, nLen, null);
+      f.pos = this.fsx.fstatSync(f.h).size;
+      return r;
+    }
+    const r = this.fsx.writeSync(f.h, this.u8, p, nLen, at ?? f.pos);
+    if (at === null && f.pos !== null) f.pos += r;
+    return r;
   }
   /** returns a number, or a Promise when stdin is an asynchronous reader */
-  private read(f: Ofd, p: number, len: number, at: number | null = null): number | Promise<number> {
-    if (f.pipe) return this.pipeIO(f, p, len, at, false);
+  private read(f: Ofd, ptr: number | bigint, len: number | bigint, at: number | null = null): number | Promise<number> {
+    if (f.kind === "path") return E.BADF;
+    if (at !== null) {
+      if (at < 0) return E.INVAL;
+      if (f.pipe || f.kind === "stdin" || f.kind === "stdout" || f.kind === "stderr") return E.SPIPE;
+    }
+    if (f.pipe) return this.pipeIO(f, ptr, Number(len), at, false);
+    if (f.kind === "dir") return E.ISDIR;
+    if (f.kind === "stdout" || f.kind === "stderr") return E.BADF;
+    if (f.kind === "file" && (f.statusFlags & O_ACCMODE) === O_WRONLY) return E.BADF;
+    const p = checkGuestRange(this.u8, ptr, len);
+    if (p < 0) return p;
+    const nLen = Number(len);
+    if (nLen === 0) return 0;
     if (f.kind === "stdin") {
       const si = this.o.stdin;
       if (si && "read" in si) {
-        const r = si.read(len);
-        const put = (b: Uint8Array) => { const n = Math.min(b.length, len); new Uint8Array(this.mem.buffer).set(b.subarray(0, n), p); return n; };
+        const r = si.read(nLen);
+        const put = (b: Uint8Array) => {
+          const n = Math.min(b.length, nLen);
+          const cur = this.mem ? new Uint8Array(this.mem.buffer) : this.u8;
+          cur.set(b.subarray(0, n), p);
+          return n;
+        };
         return r instanceof Promise ? r.then(put) : put(r);
       }
-      const n = Math.min(len, this.stdinBuf.length); this.u8.set(this.stdinBuf.subarray(0, n), p); this.stdinBuf = this.stdinBuf.subarray(n); return n;
+      const n = Math.min(nLen, this.stdinBuf.length); this.u8.set(this.stdinBuf.subarray(0, n), p); this.stdinBuf = this.stdinBuf.subarray(n); return n;
     }
-    if (f.kind === "dir") return E.ISDIR;
-    if (f.kind !== "file") return E.BADF;
-    const r = this.fsx.readSync(f.h, this.u8, p, len, at ?? f.pos); if (at === null && f.pos !== null) f.pos += r; return r;
+    const r = this.fsx.readSync(f.h, this.u8, p, nLen, at ?? f.pos); if (at === null && f.pos !== null) f.pos += r; return r;
   }
-  private iov(f: Ofd, p: number, cnt: number, isRead: boolean): number | Promise<number> {
+  private iov(f: Ofd, ptr: number | bigint, cnt: number, isRead: boolean): number | Promise<number> {
+    if (cnt < 0 || cnt > IOV_MAX) return E.INVAL;
+    if (cnt === 0) return 0;
+    const p = checkGuestRange(this.u8, ptr, cnt * 16);
+    if (p < 0) return p;
+    const vecs: { base: bigint; len: bigint }[] = [];
+    for (let i = 0; i < cnt; i++) {
+      const base = this.dv.getBigUint64(p + 16 * i, true);
+      const len = this.dv.getBigUint64(p + 16 * i + 8, true);
+      vecs.push({ base, len });
+    }
     let tot = 0;
     const step = (i: number): number | Promise<number> => {
-      for (; i < cnt; i++) {
-        const base = Number(this.dv.getBigUint64(p + 16 * i, true)), len = Number(this.dv.getBigUint64(p + 16 * i + 8, true)); if (!len) continue;
-        const r = isRead ? this.read(f, base, len) : this.write(f, base, len);
-        if (r instanceof Promise) { const j = i; return r.then((n) => { if (n < 0) return tot || n; tot += n; return n < len ? tot : step(j + 1); }); }
-        if (r < 0) return tot || r; tot += r; if (r < len) break;
+      for (; i < vecs.length; i++) {
+        const { base, len: lenBig } = vecs[i];
+        if (lenBig === 0n) continue;
+        const len = Number(lenBig);
+        const r = isRead ? this.read(f, base, lenBig) : this.write(f, base, lenBig);
+        if (r instanceof Promise) {
+          const j = i;
+          return r.then((n) => {
+            if (n < 0) return tot || n;
+            tot += n;
+            if (n < len || (isRead && f.kind === "stdin" && tot > 0)) return tot;
+            return step(j + 1);
+          });
+        }
+        if (r < 0) return tot || r;
+        tot += r;
+        if (r < len) break;
         // musl's stdin readv puts the caller's buffer first and its own second: do not wait for the second once data arrived
-        if (isRead && tot > 0 && (f.kind === "stdin" || (f.pipe && !f.pipe.bytes.length))) break;
+        if (isRead && tot > 0) {
+          if (f.kind === "stdin" && ((this.o.stdin && "read" in this.o.stdin) || this.stdinBuf.length === 0)) break;
+          if (f.pipe && !f.pipe.bytes.length) break;
+        }
       }
       return tot;
     };
@@ -281,10 +383,10 @@ export class LinuxHost {
   // can run a pending thread, but cannot suspend the current Wasm activation.
   private pipeEvents(f: Ofd) {
     const { reader, writer, bytes } = f.pipe!;
-    if (f === reader) return (bytes.length ? 1 : 0) | (writer.refs ? 0 : 16); // IN, HUP
-    return (bytes.length <= 65536 - 4096 ? 4 : 0) | (reader.refs ? 0 : 8); // OUT, ERR
+    if (f === reader) return (bytes.length ? POLLIN : 0) | (writer.refs ? 0 : POLLHUP);
+    return (bytes.length <= 65536 - 4096 ? POLLOUT : 0) | (reader.refs ? 0 : POLLERR);
   }
-  private pipeIO(f: Ofd, p: number, len: number, at: number | null, write: boolean): number {
+  private pipeIO(f: Ofd, ptr: number | bigint, len: number, at: number | null, write: boolean): number {
     const pipe = f.pipe!;
     if (at !== null) return E.SPIPE;
     if (f !== (write ? pipe.writer : pipe.reader)) return E.BADF;
@@ -292,10 +394,11 @@ export class LinuxHost {
     for (;;) {
       const b = pipe.bytes;
       if (write) {
-        if (!pipe.reader.refs) return -32; // EPIPE
+        if (!pipe.reader.refs) return E.PIPE;
         const n = Math.min(len, 65536 - b.length);
         if (n && (n === len || len > 4096)) {
-          if (!p || p + n > this.u8.length) return -14;
+          const p = checkGuestRange(this.u8, ptr, n);
+          if (p < 0) return p;
           if (this.o.limits && this.pipeBytes + n > (32 << 20)) return E.NOMEM;
           const next = new Uint8Array(b.length + n);
           next.set(b); next.set(this.u8.subarray(p, p + n), b.length); pipe.bytes = next; this.pipeBytes += n;
@@ -304,12 +407,13 @@ export class LinuxHost {
       } else {
         const n = Math.min(len, b.length);
         if (n) {
-          if (!p || p + n > this.u8.length) return -14;
+          const p = checkGuestRange(this.u8, ptr, n);
+          if (p < 0) return p;
           this.u8.set(b.subarray(0, n), p); pipe.bytes = b.slice(n); this.pipeBytes -= n; return n;
         }
         if (!pipe.writer.refs) return 0;
       }
-      if (f.nonblock) return -11;
+      if (f.nonblock) return E.AGAIN;
       const t = this.pending.shift();
       if (!t) throw new Fatal("A pipe operation is waiting for another thread, but no thread can run.");
       this.runThread(t);
@@ -328,21 +432,52 @@ export class LinuxHost {
   private openat(dirfd: number, pathArg: string, fl: number, mode: number): number {
     const fs = this.fsx, C = fs.constants;
     const p = this.at(dirfd, pathArg);
-    const acc = fl & 3;
-    const flags = (acc === 0 ? C.O_RDONLY : acc === 1 ? C.O_WRONLY : C.O_RDWR) | (fl & 0o100 ? C.O_CREAT : 0) | (fl & 0o200 ? C.O_EXCL : 0) | (fl & 0o1000 ? C.O_TRUNC : 0) | (fl & 0o2000 ? C.O_APPEND : 0);
+    const acc = fl & O_ACCMODE;
+    const statusFlags = acc | (fl & (O_APPEND | O_NONBLOCK | O_DIRECTORY | O_PATH));
     if ((fl & O_TMPFILE) === O_TMPFILE) { // anonymous file in that directory: create, then unlink
+      if (acc === O_RDONLY) return E.INVAL;
+      const dst = fs.statSync(p);
+      if (!dst.isDirectory()) return E.NOTDIR;
       const tmp = joinPath(p, `.tiru-tmp-${this.tmpSeq++}-${Math.floor(Math.random() * 1e9)}`);
-      const h = fs.openSync(tmp, C.O_RDWR | C.O_CREAT | C.O_EXCL, mode & 0o777); fs.unlinkSync(tmp);
-      const fd = this.allocFd(); this.fds.set(fd, { kind: "file", h, pos: 0, refs: 1 }); return fd;
+      const hostAcc = acc === O_WRONLY ? C.O_WRONLY : C.O_RDWR;
+      const h = fs.openSync(tmp, hostAcc | C.O_CREAT | C.O_EXCL | (fl & O_APPEND ? C.O_APPEND : 0), mode & 0o777);
+      try { fs.unlinkSync(tmp); } catch (e) { try { fs.closeSync(h); } catch { /* ignore */ } throw e; }
+      const fd = this.allocFd();
+      this.fds.set(fd, { kind: "file", h, pos: 0, refs: 1, statusFlags: statusFlags & ~O_DIRECTORY, nonblock: !!(fl & O_NONBLOCK) });
+      if (fl & O_CLOEXEC) this.cloexec.add(fd);
+      return fd;
+    }
+    if (fl & O_PATH) {
+      const st = (fl & O_NOFOLLOW) ? fs.lstatSync(p) : fs.statSync(p);
+      if ((fl & O_DIRECTORY) && !st.isDirectory()) return E.NOTDIR;
+      const fd = this.allocFd();
+      this.fds.set(fd, { kind: "path", h: -1, pos: null, path: p, refs: 1, statusFlags });
+      if (fl & O_CLOEXEC) this.cloexec.add(fd);
+      return fd;
+    }
+    if (fl & O_NOFOLLOW) {
+      let lst: StatLike | null = null;
+      try { lst = fs.lstatSync(p); } catch { /* new file or missing */ }
+      if (lst?.isSymbolicLink()) return E.LOOP;
     }
     let st: StatLike | null = null; try { st = fs.statSync(p); } catch { /* new file */ }
     if (st?.isDirectory()) {
-      if (acc !== 0) return E.ISDIR;
-      const fd = this.allocFd(); this.fds.set(fd, { kind: "dir", h: -1, pos: 0, path: p, entries: [".", "..", ...fs.readdirSync(p)], refs: 1 }); return fd;
+      if (acc !== O_RDONLY || (fl & (O_CREAT | O_TRUNC))) return E.ISDIR;
+      const entries = [".", "..", ...fs.readdirSync(p)];
+      const fd = this.allocFd();
+      this.fds.set(fd, { kind: "dir", h: -1, pos: 0, path: p, entries, dirCursor: 0, refs: 1, statusFlags: O_RDONLY | (fl & (O_NONBLOCK | O_DIRECTORY)), nonblock: !!(fl & O_NONBLOCK) });
+      if (fl & O_CLOEXEC) this.cloexec.add(fd);
+      return fd;
     }
     if (fl & O_DIRECTORY) return st ? E.NOTDIR : E.NOENT;
+    const flags = (acc === O_RDONLY ? C.O_RDONLY : acc === O_WRONLY ? C.O_WRONLY : C.O_RDWR)
+      | (fl & O_CREAT ? C.O_CREAT : 0) | (fl & O_EXCL ? C.O_EXCL : 0)
+      | (fl & O_TRUNC ? C.O_TRUNC : 0) | (fl & O_APPEND ? C.O_APPEND : 0);
     const h = fs.openSync(p, flags, mode & 0o777);
-    const fd = this.allocFd(); this.fds.set(fd, { kind: "file", h, pos: 0, path: p, refs: 1 }); return fd;
+    const fd = this.allocFd();
+    this.fds.set(fd, { kind: "file", h, pos: 0, path: p, refs: 1, statusFlags, nonblock: !!(fl & O_NONBLOCK) });
+    if (fl & O_CLOEXEC) this.cloexec.add(fd);
+    return fd;
   }
   // MADV_DONTNEED must not zero file mappings. Track private anonymous
   // pages in the mmap arena, including partial unmaps and fixed replacements.
@@ -395,38 +530,44 @@ export class LinuxHost {
     if (!(flags & 0x100) || this.o.meta.regmem) return E.NOSYS; // no fork
     const tid = this.nextTid++; const regs = this.regFile();
     regs[0] = 0n; regs[31] = BigInt(stack); if (flags & 0x80000) regs[101] = BigInt(tls); // CLONE_SETTLS
-    if (flags & 0x100000) this.dv.setInt32(ptid, tid, true); // CLONE_PARENT_SETTID
-    if (flags & 0x1000000) this.dv.setInt32(ctid, tid, true); // CLONE_CHILD_SETTID
-    this.pending.push({ tid, regs, ctid: flags & 0x200000 ? ctid : 0 }); // CLONE_CHILD_CLEARTID
+    if (flags & 0x100000) { const p = checkGuestRange(this.u8, ptid, 4); if (p < 0) return p; this.dv.setInt32(p, tid, true); } // CLONE_PARENT_SETTID
+    if (flags & 0x1000000) { const p = checkGuestRange(this.u8, ctid, 4); if (p < 0) return p; this.dv.setInt32(p, tid, true); } // CLONE_CHILD_SETTID
+    this.pending.push({ tid, regs, ctid: flags & 0x200000 ? ctid : 0, sigMask: this.sigMask }); // CLONE_CHILD_CLEARTID
     return tid;
   }
   /** run a pending thread to its SYS_exit, nested inside the current system call */
   private runThread(t: Thread) {
-    const saved = this.regFile(), savedTid = this.tid, savedAlt = this.altStack;
+    const saved = this.regFile(), savedTid = this.tid, savedAlt = this.altStack, savedMask = this.sigMask;
     this.altStack = undefined;
+    this.sigMask = t.sigMask;
     this.setRegFile(t.regs); this.tid = t.tid;
     try { this.ex.run(); } catch (e) {
       if (e instanceof GuestExit || e instanceof Fatal) throw e;
       // a crash in the thread ends the process; the system call that ran the thread must not turn it into an errno
       if (!(e instanceof ThreadExit)) throw new Fatal(`thread ${t.tid} at 0x${this.getReg(100).toString(16)}: ${e}`);
-    } finally { this.setRegFile(saved); this.tid = savedTid; this.altStack = savedAlt; this.refresh(); }
+    } finally { this.setRegFile(saved); this.tid = savedTid; this.altStack = savedAlt; this.sigMask = savedMask; this.refresh(); }
     if (t.ctid) this.dv.setInt32(t.ctid, 0, true);
   }
 
   /** PIC mode: instantiate the translated module of an ELF file placed at `base` (shared memory, table, registers) */
   private instantiate(elf: Uint8Array, path: string, base: number): LoadedElf {
-    if (!this.o.loadModule) throw new Error("PIC guest needs a loadModule option");
-    const gm = this.o.loadModule(elf, path); const m = gm.meta;
-    if (!m.pic || m.tbase !== CODE_BASE) throw new Error(`${path}: not translated in PIC mode for this host (tbase ${m.tbase})`);
-    const lo = m.text_lo ?? 0, hi = m.text_hi ?? 0;
-    const need = Math.ceil((base + hi - CODE_BASE) / 4) + 1;
-    if (this.tbl!.length < need) this.tbl!.grow(need - this.tbl!.length);
-    const env: Record<string, WebAssembly.ImportValue> = { sys: this.sys as unknown as WebAssembly.ImportValue, trap: this.trap, mem: this.mem, tbl: this.tbl! };
-    this.regs!.forEach((g, i) => (env["g" + i] = g));
-    env.base = new WebAssembly.Global({ value: "i64", mutable: false }, BigInt(base));
-    env.toff = new WebAssembly.Global({ value: "i32", mutable: false }, (base - CODE_BASE) / 4);
-    const inst = new WebAssembly.Instance(gm.mod, { env });
-    const le = { path, base, lo: base + lo, hi: base + hi, inst }; this.loaded.push(le); return le;
+    try {
+      if (!this.o.loadModule) throw new Fatal("PIC guest needs a loadModule option");
+      const gm = this.o.loadModule(elf, path); const m = gm.meta;
+      if (!m.pic || m.tbase !== CODE_BASE) throw new Fatal(`${path}: not translated in PIC mode for this host (tbase ${m.tbase})`);
+      const lo = m.text_lo ?? 0, hi = m.text_hi ?? 0;
+      const need = Math.ceil((base + hi - CODE_BASE) / 4) + 1;
+      if (this.tbl!.length < need) this.tbl!.grow(need - this.tbl!.length);
+      const env: Record<string, WebAssembly.ImportValue> = { sys: this.sys as unknown as WebAssembly.ImportValue, trap: this.trap, mem: this.mem, tbl: this.tbl! };
+      this.regs!.forEach((g, i) => (env["g" + i] = g));
+      env.base = new WebAssembly.Global({ value: "i64", mutable: false }, BigInt(base));
+      env.toff = new WebAssembly.Global({ value: "i32", mutable: false }, (base - CODE_BASE) / 4);
+      const inst = new WebAssembly.Instance(gm.mod, { env });
+      const le = { path, base, lo: base + lo, hi: base + hi, inst }; this.loaded.push(le); return le;
+    } catch (e) {
+      if (e instanceof Fatal) throw e;
+      throw new Fatal(`failed to load ${path}: ${e}`);
+    }
   }
 
   /** copy an ELF file's PT_LOAD segments to memory at `base` (0 for a fixed-address executable) */
@@ -468,25 +609,58 @@ export class LinuxHost {
     try { return this.instantiate(elf, path, base); } finally { this.o.loadModule = save; }
   }
 
-  private getdents(f: Ofd, p: number, max: number) {
+  private getdents(f: Ofd, ptr: number | bigint, max: number) {
+    if (max <= 0) return E.INVAL;
+    const p = checkGuestRange(this.u8, ptr, max);
+    if (p < 0) return p;
+    const entries = f.entries!;
+    let cursor = f.dirCursor ?? 0;
     let off = 0;
-    while (f.entries!.length) {
-      const nameS = f.entries![0]; const name = enc.encode(nameS); const reclen = (19 + name.length + 1 + 7) & ~7; if (off + reclen > max) break;
+    while (cursor < entries.length) {
+      const nameS = entries[cursor]; const name = enc.encode(nameS); const reclen = (19 + name.length + 1 + 7) & ~7;
+      if (off + reclen > max) break;
       let ino = 1, ty = 0;
-      try { const st = this.fsx.lstatSync(joinPath(f.path!, nameS)); ino = Number(st.ino) || 1; ty = st.isDirectory() ? 4 : st.isSymbolicLink() ? 10 : 8; } catch { /* vanished */ }
-      const q = p + off; this.dv.setBigUint64(q, BigInt(ino), true); this.dv.setBigInt64(q + 8, BigInt(off + reclen), true); this.dv.setUint16(q + 16, reclen, true); this.u8[q + 18] = ty;
-      this.u8.set(name, q + 19); this.u8.fill(0, q + 19 + name.length, q + reclen); off += reclen; f.entries!.shift();
+      try { const st = this.fsx.lstatSync(joinPath(f.path!, nameS)); ino = Number(st.ino) || 1; ty = modeToDirentType(st.mode); } catch { /* vanished */ }
+      cursor++;
+      const q = p + off;
+      this.dv.setBigUint64(q, BigInt(ino), true);
+      this.dv.setBigInt64(q + 8, BigInt(cursor), true);
+      this.dv.setUint16(q + 16, reclen, true);
+      this.u8[q + 18] = ty;
+      this.u8.set(name, q + 19); this.u8.fill(0, q + 19 + name.length, q + reclen);
+      off += reclen;
     }
-    if (off === 0 && f.entries!.length) return E.INVAL;
+    f.dirCursor = cursor;
+    f.pos = cursor;
+    if (off === 0 && cursor < entries.length) return E.INVAL;
     return off;
   }
   private clockNs(id: number): bigint {
     const wall = () => BigInt(Math.round(performance.now() * 1e6));
     const cpu = () => (this.o.cpuNs ? this.o.cpuNs() : wall());
-    if (id === 0 || id === 5 || id === 8) return BigInt(Date.now()) * 1000000n; // REALTIME, REALTIME_COARSE, REALTIME_ALARM
-    if (id === 2 || id === 3) return cpu(); // PROCESS_CPUTIME_ID, THREAD_CPUTIME_ID
+    if (id === CLOCK_REALTIME || id === CLOCK_REALTIME_COARSE || id === CLOCK_REALTIME_ALARM) return BigInt(Date.now()) * 1000000n;
+    if (id === CLOCK_PROCESS_CPUTIME_ID || id === CLOCK_THREAD_CPUTIME_ID) return cpu();
     if (this.o.cpuMonotonic) return cpu();
     return wall();
+  }
+  private hasLiveTid(tid: number): boolean {
+    return tid === this.tid || this.pending.some((t) => t.tid === tid);
+  }
+  private deliverSignal(sig: number): number {
+    if (sig === 0) return 0;
+    if (sig === SIGKILL) throw new GuestExit(128 + SIGKILL);
+    if (sig === SIGSTOP) return 0;
+    const act = this.sigActions.get(sig);
+    const handler = act ? act.handler : SIG_DFL;
+    if (handler === SIG_IGN) return 0;
+    if (handler === SIG_DFL) {
+      if (DEFAULT_IGNORE_SIGNALS.has(sig)) return 0;
+      throw new GuestExit(128 + sig);
+    }
+    // Custom handler installed: if blocked, remains pending (no-op); otherwise unsupported signal delivery.
+    const bit = 1n << BigInt(sig - 1);
+    if (this.sigMask & bit) return 0;
+    return E.NOSYS;
   }
 
   /** The env.sys import can suspend on async stdin or a cooperative thread switch. */
@@ -506,201 +680,444 @@ export class LinuxHost {
     const { u8, dv } = this;
     try {
       switch (n) {
-        case 17: { const s = enc.encode((this.cwd.startsWith("/") ? this.cwd : "/") + "\0"); if (s.length > x1) return B(E.RANGE); u8.set(s, x0); return B(s.length); } // getcwd
+        case 17: { // getcwd
+          const s = enc.encode((this.cwd.startsWith("/") ? this.cwd : "/") + "\0");
+          if (x1 === 0) return B(E.INVAL);
+          if (s.length > x1) return B(E.RANGE);
+          const p = checkGuestRange(u8, a0, s.length); if (p < 0) return B(p);
+          u8.set(s, p); return B(s.length);
+        }
         case 23: case 24: { // dup, dup3
-          const f = this.fds.get(x0); if (!f) return B(E.BADF);
-          let nf = n === 24 ? x1 : this.allocFd(0); if (n === 24) { if (nf === x0) return B(E.INVAL); if (this.fds.has(nf)) this.close(nf); }
-          if (f.pipe && n === 24 && (x2 & 0x80000)) this.cloexec.add(nf);
+          const fd0 = i32(a0);
+          const f = this.fds.get(fd0); if (!f) return B(E.BADF);
+          let nf: number;
+          if (n === 24) {
+            nf = i32(a1);
+            const fl = u32(a2);
+            if (fl & ~O_CLOEXEC) return B(E.INVAL);
+            if (nf < 0 || nf > 65536) return B(E.BADF);
+            if (nf === fd0) return B(E.INVAL);
+            if (this.fds.has(nf)) this.close(nf);
+            if (fl & O_CLOEXEC) this.cloexec.add(nf);
+          } else {
+            nf = this.allocFd(0);
+          }
           f.refs++; this.fds.set(nf, f); return B(nf);
         }
         case 25: { // fcntl: record locks are always granted (one process)
-          const cmd = x1; const f = this.fds.get(x0); if (!f) return B(E.BADF);
-          if (cmd === 0 || cmd === 1030) { const nf = this.allocFd(x2); if (f.pipe && cmd === 1030) this.cloexec.add(nf); f.refs++; this.fds.set(nf, f); return B(nf); } // F_DUPFD, F_DUPFD_CLOEXEC
-          if (f.pipe) {
-            if (cmd === 1) return B(+this.cloexec.has(x0));
-            if (cmd === 2) { if (x2 & 1) this.cloexec.add(x0); else this.cloexec.delete(x0); return 0n; }
-            if (cmd === 3) return B(+(f === f.pipe.writer) | (f.nonblock ? 2048 : 0));
-            if (cmd === 4) { if (x2 & ~2051) return B(E.INVAL); f.nonblock = !!(x2 & 2048); return 0n; }
-            if (cmd === 1032) return 65536n;
-            return B(E.INVAL);
+          const fd0 = i32(a0), cmd = u32(a1);
+          const f = this.fds.get(fd0); if (!f) return B(E.BADF);
+          if (cmd === F_DUPFD || cmd === F_DUPFD_CLOEXEC) {
+            const min = i32(a2); if (min < 0) return B(E.INVAL);
+            const nf = this.allocFd(min);
+            if (cmd === F_DUPFD_CLOEXEC) this.cloexec.add(nf);
+            f.refs++; this.fds.set(nf, f); return B(nf);
           }
-          if (cmd === 1) return 1n; // F_GETFD: FD_CLOEXEC
-          if (cmd === 3) return 2n; // F_GETFL: O_RDWR
-          if (cmd === 5) { dv.setInt16(x2, 2, true); return 0n; } // F_GETLK: F_UNLCK
-          return 0n;
+          if (cmd === F_GETFD) return B(this.cloexec.has(fd0) ? FD_CLOEXEC : 0);
+          if (cmd === F_SETFD) { if (u32(a2) & FD_CLOEXEC) this.cloexec.add(fd0); else this.cloexec.delete(fd0); return 0n; }
+          if (cmd === F_GETFL) return B(f.statusFlags);
+          if (cmd === F_SETFL) {
+            const fl = u32(a2);
+            if (f.pipe) {
+              if (fl & ~(O_NONBLOCK | O_ACCMODE)) return B(E.INVAL);
+              f.nonblock = !!(fl & O_NONBLOCK);
+              f.statusFlags = (f.statusFlags & ~O_NONBLOCK) | (fl & O_NONBLOCK);
+              return 0n;
+            }
+            const mutable = O_APPEND | O_NONBLOCK;
+            f.statusFlags = (f.statusFlags & ~mutable) | (fl & mutable);
+            f.nonblock = !!(f.statusFlags & O_NONBLOCK);
+            return 0n;
+          }
+          if (cmd === F_GETPIPE_SZ && f.pipe) return 65536n;
+          if (cmd === F_GETLK) {
+            const lp = checkGuestRange(u8, a2, 32); if (lp < 0) return B(lp);
+            dv.setInt16(lp, F_UNLCK, true); return 0n;
+          }
+          if (cmd === F_SETLK || cmd === F_SETLKW) return 0n;
+          return B(E.INVAL);
         }
         case 29: { // ioctl
-          if (this.o.tty && x0 >= 0 && x0 <= 2) {
-            if (x1 === 0x5401) { u8.fill(0, x2, x2 + 36); return 0n; } // TCGETS: kernel termios is 36 bytes
-            if (x1 === 0x5413) { dv.setUint16(x2, this.o.winsize?.rows ?? 24, true); dv.setUint16(x2 + 2, this.o.winsize?.cols ?? 80, true); dv.setUint32(x2 + 4, 0, true); return 0n; } // TIOCGWINSZ
+          const fd0 = i32(a0);
+          const f = this.fds.get(fd0); if (!f) return B(E.BADF);
+          if (this.o.tty && (f.kind === "stdin" || f.kind === "stdout" || f.kind === "stderr")) {
+            if (x1 === 0x5401) { const p = checkGuestRange(u8, a2, 36); if (p < 0) return B(p); u8.fill(0, p, p + 36); return 0n; } // TCGETS: kernel termios is 36 bytes
+            if (x1 === 0x5413) { const p = checkGuestRange(u8, a2, 8); if (p < 0) return B(p); dv.setUint16(p, this.o.winsize?.rows ?? 24, true); dv.setUint16(p + 2, this.o.winsize?.cols ?? 80, true); dv.setUint32(p + 4, 0, true); return 0n; } // TIOCGWINSZ
           }
           return B(E.NOTTY);
         }
-        case 34: { this.fsx.mkdirSync(this.at(d0, this.cstr(x1)), { mode: x2 & 0o777 }); return 0n; } // mkdirat
+        case 34: { this.fsx.mkdirSync(this.at(d0, this.cstr(a1)), { mode: u32(a2) & 0o777 }); return 0n; } // mkdirat
         case 35: { // unlinkat; musl's remove() expects EISDIR for a directory without AT_REMOVEDIR
-          const p = this.at(d0, this.cstr(x1));
-          if (x2 & AT_REMOVEDIR) this.fsx.rmdirSync(p); else { if (this.fsx.lstatSync(p).isDirectory()) return B(E.ISDIR); this.fsx.unlinkSync(p); }
+          const p = this.at(d0, this.cstr(a1));
+          if (u32(a2) & AT_REMOVEDIR) this.fsx.rmdirSync(p); else { if (this.fsx.lstatSync(p).isDirectory()) return B(E.ISDIR); this.fsx.unlinkSync(p); }
           return 0n;
         }
-        case 36: { this.fsx.symlinkSync(this.cstr(x0), this.at(Number(BigInt.asIntN(32, a1)), this.cstr(x2))); return 0n; } // symlinkat
-        case 38: case 276: { this.fsx.renameSync(this.at(d0, this.cstr(x1)), this.at(Number(BigInt.asIntN(32, a2)), this.cstr(x3))); return 0n; } // renameat, renameat2
-        case 46: { const f = this.fds.get(x0); if (!f || f.kind !== "file") return B(E.BADF); this.fsx.ftruncateSync(f.h, x1); return 0n; } // ftruncate
-        case 48: case 439: { this.fsx.accessSync(this.at(d0, this.cstr(x1)), x2 & 7); return 0n; } // faccessat, faccessat2
-        case 52: case 53: case 54: case 55: return 0n; // fchmod, fchmodat, fchownat, fchown
-        case 56: return B(this.openat(d0, this.cstr(x1), x2, x3));
-        case 57: return B(this.close(x0));
+        case 36: { this.fsx.symlinkSync(this.cstr(a0), this.at(i32(a1), this.cstr(a2))); return 0n; } // symlinkat
+        case 38: case 276: { // renameat, renameat2
+          const flags = n === 276 ? u32(a4) : 0;
+          if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE)) return B(E.INVAL);
+          if ((flags & RENAME_NOREPLACE) && (flags & RENAME_EXCHANGE)) return B(E.INVAL);
+          if (flags & RENAME_EXCHANGE) return B(E.NOSYS);
+          const from = this.at(d0, this.cstr(a1)), to = this.at(i32(a2), this.cstr(a3));
+          if (flags & RENAME_NOREPLACE) {
+            let exists = false; try { this.fsx.lstatSync(to); exists = true; } catch { /* absent */ }
+            if (exists) return B(E.EXIST);
+          }
+          this.fsx.renameSync(from, to); return 0n;
+        }
+        case 46: { // ftruncate
+          const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF);
+          if (f.kind !== "file" || (f.statusFlags & O_ACCMODE) === O_RDONLY) return B(E.INVAL);
+          const len = i64(a1); if (len < 0n) return B(E.INVAL);
+          this.fsx.ftruncateSync(f.h, Number(len)); return 0n;
+        }
+        case 48: case 439: { this.fsx.accessSync(this.at(d0, this.cstr(a1)), u32(a2) & 7); return 0n; } // faccessat, faccessat2
+        case 52: case 55: { if (!this.fds.has(i32(a0))) return B(E.BADF); return 0n; } // fchmod, fchown
+        case 53: case 54: { this.cstr(a1); return 0n; } // fchmodat, fchownat
+        case 56: return B(this.openat(d0, this.cstr(a1), u32(a2), u32(a3)));
+        case 57: return B(this.close(i32(a0)));
         case 59: { // pipe2
-          if (x1 & ~(0x80000 | 2048)) return B(E.INVAL);
-          if (x0 <= 0 || x0 + 8 > u8.length) return -14n;
-          const endpoint = (): Ofd => ({ kind: "pipe", h: -1, pos: null, refs: 1, nonblock: !!(x1 & 2048) });
-          const reader = endpoint(), writer = endpoint();
+          const fl = u32(a1);
+          if (fl & ~(O_CLOEXEC | O_NONBLOCK)) return B(E.INVAL);
+          const p = checkGuestRange(u8, a0, 8); if (p < 0) return B(p);
+          const nb = !!(fl & O_NONBLOCK);
+          const reader: Ofd = { kind: "pipe", h: -1, pos: null, refs: 1, nonblock: nb, statusFlags: O_RDONLY | (nb ? O_NONBLOCK : 0) };
+          const writer: Ofd = { kind: "pipe", h: -1, pos: null, refs: 1, nonblock: nb, statusFlags: O_WRONLY | (nb ? O_NONBLOCK : 0) };
           reader.pipe = writer.pipe = { reader, writer, bytes: new Uint8Array() };
           for (const [i, f] of [reader, writer].entries()) {
             const fd = this.allocFd(0); this.fds.set(fd, f);
-            if (x1 & 0x80000) this.cloexec.add(fd);
-            dv.setInt32(x0 + 4 * i, fd, true);
+            if (fl & O_CLOEXEC) this.cloexec.add(fd);
+            dv.setInt32(p + 4 * i, fd, true);
           }
           return 0n;
         }
-        case 61: { const f = this.fds.get(x0); if (!f) return B(E.BADF); if (f.kind !== "dir") return B(E.NOTDIR); return B(this.getdents(f, x1, x2)); } // getdents64
+        case 61: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); if (f.kind !== "dir") return B(E.NOTDIR); return B(this.getdents(f, a1, u32(a2))); } // getdents64
         case 62: { // lseek
-          const f = this.fds.get(x0); if (!f) return B(E.BADF); if (f.pos === null) return B(E.SPIPE);
-          const off = Number(BigInt.asIntN(64, a1));
-          if (f.kind === "dir") { if (x2 === 0 && off === 0) { f.entries = [".", "..", ...this.fsx.readdirSync(f.path!)]; f.pos = 0; return 0n; } return B(E.INVAL); }
-          const np = x2 === 0 ? off : x2 === 1 ? f.pos + off : x2 === 2 ? this.fsx.fstatSync(f.h).size + off : -1;
+          const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF);
+          if (f.kind === "path") return B(E.BADF);
+          if (f.pos === null) return B(E.SPIPE);
+          const off = Number(i64(a1)), whence = u32(a2);
+          if (f.kind === "dir") {
+            if (whence === 0 && off >= 0) {
+              if (off === 0) f.entries = [".", "..", ...this.fsx.readdirSync(f.path!)];
+              f.dirCursor = Math.min(off, f.entries!.length);
+              f.pos = f.dirCursor;
+              return B(f.pos);
+            }
+            return B(E.INVAL);
+          }
+          const np = whence === 0 ? off : whence === 1 ? f.pos + off : whence === 2 ? this.fsx.fstatSync(f.h).size + off : -1;
           if (np < 0) return B(E.INVAL); f.pos = np; return B(np);
         }
-        case 63: { const f = this.fds.get(x0); if (!f) return B(E.BADF); return big(this.read(f, x1, x2)); }
-        case 64: { const f = this.fds.get(x0); if (!f) return B(E.BADF); return B(this.write(f, x1, x2)); }
-        case 65: case 66: { const f = this.fds.get(x0); if (!f) return B(E.BADF); return big(this.iov(f, x1, x2, n === 65)); }
-        case 67: { const f = this.fds.get(x0); if (!f) return B(E.BADF); return big(this.read(f, x1, x2, Number(BigInt.asIntN(64, a3)))); } // pread64
-        case 68: { const f = this.fds.get(x0); if (!f) return B(E.BADF); return B(this.write(f, x1, x2, Number(BigInt.asIntN(64, a3)))); } // pwrite64
+        case 63: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return big(this.read(f, a1, u64(a2))); }
+        case 64: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return B(this.write(f, a1, u64(a2))); }
+        case 65: case 66: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return big(this.iov(f, a1, i32(a2), n === 65)); }
+        case 67: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return big(this.read(f, a1, u64(a2), Number(i64(a3)))); } // pread64
+        case 68: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); return B(this.write(f, a1, u64(a2), Number(i64(a3)))); } // pwrite64
         case 72: { // pselect6: stdin and files always count as readable (a read then blocks or returns), stdout/stderr/files as writable
-          const nfds = Math.min(x0, 1024), sets = [x1, x2, x3, Number(BigInt.asUintN(64, a3))];
+          const nfds = Math.min(i32(a0), 1024);
+          if (nfds < 0) return B(E.INVAL);
+          const sets = [a1, a2, a3, a4];
           let ready = 0;
           for (let k = 0; k < 3; k++) {
-            const p = sets[k]; if (!p) continue;
+            const sp = sets[k]; if (sp === 0n) continue;
+            const nbytes = Math.ceil(nfds / 8);
+            const p = checkGuestRange(u8, sp, nbytes); if (p < 0) return B(p);
             for (let fd = 0; fd < nfds; fd++) {
               const byte = p + (fd >> 3), bit = 1 << (fd & 7); if (!(u8[byte] & bit)) continue;
               const f = this.fds.get(fd);
-              const ok = f?.pipe ? !!(this.pipeEvents(f) & [17, 12, 0][k]) : !!f && k < 2 && (k === 0 ? f.kind === "stdin" || f.kind === "file" : f.kind !== "stdin" && f.kind !== "dir");
+              if (!f) return B(E.BADF);
+              const ok = f.pipe ? !!(this.pipeEvents(f) & [POLLIN | POLLHUP, POLLOUT | POLLERR, 0][k]) : k < 2 && (k === 0 ? f.kind === "stdin" || f.kind === "file" : f.kind !== "stdin" && f.kind !== "dir" && f.kind !== "path");
               if (ok) ready++; else u8[byte] &= ~bit;
             }
           }
-          if (!ready && sets[3] && this.o.sleep) { const ms = Number(dv.getBigInt64(sets[3], true)) * 1000 + Number(dv.getBigInt64(sets[3] + 8, true)) / 1e6; if (ms > 0) this.o.sleep(ms); }
+          if (!ready && sets[3] !== 0n && this.o.sleep) {
+            const ts = readTimespec(u8, dv, sets[3]);
+            if (typeof ts === "number") return B(ts);
+            const ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
+            if (ms > 0) this.o.sleep(ms);
+          }
           return B(ready);
         }
-        case 73: { // ppoll: report buffered pipe data and peer closure
+        case 73: { // ppoll: report buffered pipe data, peer closure, and ready regular files/stdio
+          const nfds = Number(u64(a1));
+          if (nfds > 0) {
+            const base = checkGuestRange(u8, a0, nfds * 8); if (base < 0) return B(base);
+          }
           let ready = 0;
-          for (let i = 0; i < x1; i++) {
-            const p = x0 + 8 * i, f = this.fds.get(dv.getInt32(p, true));
-            const events = f?.pipe ? this.pipeEvents(f) & (dv.getUint16(p + 4, true) | 24) : 0;
+          for (let i = 0; i < nfds; i++) {
+            const p = x0 + 8 * i, fd = dv.getInt32(p, true), req = dv.getUint16(p + 4, true);
+            if (fd < 0) { dv.setInt16(p + 6, 0, true); continue; }
+            const f = this.fds.get(fd);
+            let events = 0;
+            if (!f) events = 0x20; // POLLNVAL
+            else if (f.pipe) events = this.pipeEvents(f) & (req | POLLERR | POLLHUP);
+            else if (f.kind === "file") events = (POLLIN | POLLOUT) & req;
+            else if (f.kind === "stdin") events = (this.stdinBuf.length > 0 || (this.o.stdin && "read" in this.o.stdin) ? POLLIN : POLLHUP) & (req | POLLHUP);
+            else if (f.kind === "stdout" || f.kind === "stderr") events = POLLOUT & req;
             dv.setInt16(p + 6, events, true);
             if (events) ready++;
           }
           return B(ready);
         }
         case 78: { // readlinkat: real symlinks only
-          const t = enc.encode(this.fsx.readlinkSync(this.at(d0, this.cstr(x1)))); const k = Math.min(t.length, x3); u8.set(t.subarray(0, k), x2); return B(k);
+          const bufSz = Number(u64(a3));
+          const p = checkGuestRange(u8, a2, bufSz); if (p < 0) return B(p);
+          const t = enc.encode(this.fsx.readlinkSync(this.at(d0, this.cstr(a1))));
+          const k = Math.min(t.length, bufSz); u8.set(t.subarray(0, k), p); return B(k);
         }
         case 79: { // newfstatat
-          const p = this.cstr(x1); const flags = x3;
-          if (p === "" && flags & AT_EMPTY_PATH) { const f = this.fds.get(x0); if (!f) return B(E.BADF); this.statFd(f, x2); return 0n; }
-          const q = this.at(d0, p); this.putStat(x2, flags & AT_SYMLINK_NOFOLLOW ? this.fsx.lstatSync(q) : this.fsx.statSync(q)); return 0n;
+          const p = this.cstr(a1); const flags = u32(a3);
+          if (p === "" && flags & AT_EMPTY_PATH) { const f = this.fds.get(d0); if (!f) return B(E.BADF); this.statFd(f, a2); return 0n; }
+          const q = this.at(d0, p); this.putStat(a2, flags & AT_SYMLINK_NOFOLLOW ? this.fsx.lstatSync(q) : this.fsx.statSync(q)); return 0n;
         }
-        case 80: { const f = this.fds.get(x0); if (!f) return B(E.BADF); this.statFd(f, x1); return 0n; } // fstat
-        case 82: case 83: { const f = this.fds.get(x0); if (!f) return B(E.BADF); if (f.kind === "file") this.fsx.fsyncSync(f.h); return 0n; } // fsync, fdatasync
+        case 80: { const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF); this.statFd(f, a1); return 0n; } // fstat
+        case 82: case 83: { // fsync, fdatasync
+          const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF);
+          if (f.pipe || f.kind === "stdin" || f.kind === "stdout" || f.kind === "stderr") return B(E.INVAL);
+          if (f.kind === "file") this.fsx.fsyncSync(f.h);
+          return 0n;
+        }
         case 88: { // utimensat
-          const p = this.at(d0, this.cstr(x1));
-          const ts = (o: number) => Number(dv.getBigInt64(x2 + o, true)) + Number(dv.getBigInt64(x2 + o + 8, true)) / 1e9;
-          if (x2) this.fsx.utimesSync(p, ts(0), ts(16)); else { const now = Date.now() / 1000; this.fsx.utimesSync(p, now, now); }
+          const p = a1 === 0n ? this.fds.get(d0)?.path : this.at(d0, this.cstr(a1));
+          if (!p) return B(E.BADF);
+          const nowSec = Date.now() / 1000;
+          if (a2 === 0n) { this.fsx.utimesSync(p, nowSec, nowSec); return 0n; }
+          const tp = checkGuestRange(u8, a2, 32); if (tp < 0) return B(tp);
+          const aSec = dv.getBigInt64(tp, true), aNsec = dv.getBigInt64(tp + 8, true);
+          const mSec = dv.getBigInt64(tp + 16, true), mNsec = dv.getBigInt64(tp + 24, true);
+          const validNsec = (ns: bigint) => ns === BigInt(UTIME_NOW) || ns === BigInt(UTIME_OMIT) || (ns >= 0n && ns < 1_000_000_000n);
+          if (!validNsec(aNsec) || !validNsec(mNsec)) return B(E.INVAL);
+          if (aNsec === BigInt(UTIME_OMIT) && mNsec === BigInt(UTIME_OMIT)) { this.fsx.statSync(p); return 0n; }
+          let curSt: StatLike | null = null;
+          if (aNsec === BigInt(UTIME_OMIT) || mNsec === BigInt(UTIME_OMIT)) curSt = this.fsx.statSync(p);
+          const at = aNsec === BigInt(UTIME_NOW) ? nowSec : aNsec === BigInt(UTIME_OMIT) ? curSt!.atimeMs / 1000 : Number(aSec) + Number(aNsec) / 1e9;
+          const mt = mNsec === BigInt(UTIME_NOW) ? nowSec : mNsec === BigInt(UTIME_OMIT) ? curSt!.mtimeMs / 1000 : Number(mSec) + Number(mNsec) / 1e9;
+          this.fsx.utimesSync(p, at, mt);
           return 0n;
         }
         case 93: if (this.tid !== 1) throw new ThreadExit(); throw new GuestExit(x0 & 0xff); // exit (a thread, or the process)
         case 94: throw new GuestExit(x0 & 0xff); // exit_group
         case 96: case 178: return B(this.tid); // set_tid_address, gettid
         case 172: return 1n; // getpid
-        case 98: { // futex: a wait that would block runs a pending thread instead
-          const op = x1 & 0x7f;
+        case 98: { // futex: validate alignment/value even when single-threaded; a wait that would block runs a pending thread
+          const op = u32(a1) & FUTEX_CMD_MASK;
           if (this.parked) {
-            if (x0 & 3) return B(E.INVAL);
-            const mask = op === 9 || op === 10 ? Number(BigInt.asUintN(32, a5)) : -1;
+            if (u64(a0) & 3n) return B(E.INVAL);
+            const mask = op === FUTEX_WAIT_BITSET || op === FUTEX_WAKE_BITSET ? u32(a5) : -1;
             if (!mask) return B(E.INVAL);
-            if (op === 1 || op === 10) return B(this.parked.wake(x0, x2, mask));
-            if (op !== 0 && op !== 9) return B(E.NOSYS);
-            if (dv.getInt32(x0, true) !== Number(BigInt.asIntN(32, a2))) return -11n;
-            return this.parked.wait(x0, !!x3, mask);
+            if (op === FUTEX_WAKE || op === FUTEX_WAKE_BITSET) return B(this.parked.wake(x0, u32(a2), mask));
+            if (op !== FUTEX_WAIT && op !== FUTEX_WAIT_BITSET) return B(E.NOSYS);
+            const p = checkGuestRange(u8, a0, 4); if (p < 0) return B(p);
+            if (dv.getInt32(p, true) !== i32(a2)) return B(E.AGAIN);
+            return this.parked.wait(p, a3 !== 0n, mask);
           }
-          if ((op === 0 || op === 9) && this.nextTid > 2) {
-            if (dv.getInt32(x0, true) !== Number(BigInt.asIntN(32, a2))) return B(-11); // EAGAIN
+          if (op === FUTEX_WAIT || op === FUTEX_WAIT_BITSET) {
+            if (u64(a0) & 3n) return B(E.INVAL);
+            const p = checkGuestRange(u8, a0, 4); if (p < 0) return B(p);
+            if (op === FUTEX_WAIT_BITSET && u32(a5) === 0) return B(E.INVAL);
+            if (dv.getInt32(p, true) !== i32(a2)) return B(E.AGAIN);
+            if (a3 !== 0n) {
+              const ts = readTimespec(u8, dv, a3);
+              if (typeof ts === "number") return B(ts);
+            }
             // Run the most recently created worker first. An earlier consumer
             // may otherwise wait for its producer and then for the parent.
             if (this.pending.length) { this.runThread(this.pending.pop()!); return 0n; }
-            if (x3) return B(-110); // ETIMEDOUT
-            throw new Fatal(`thread ${this.tid}: futex wait at 0x${x0.toString(16)} with no runnable thread (cooperative threads cannot wait for their creator)`);
+            if (a3 !== 0n) return B(E.TIMEDOUT);
+            if (this.nextTid > 2) throw new Fatal(`thread ${this.tid}: futex wait at 0x${u64(a0).toString(16)} with no runnable thread (cooperative threads cannot wait for their creator)`);
+            return 0n;
+          }
+          if (op === FUTEX_WAKE || op === FUTEX_WAKE_BITSET) {
+            if (u64(a0) & 3n) return B(E.INVAL);
+            if (op === FUTEX_WAKE_BITSET && u32(a5) === 0) return B(E.INVAL);
+            return 0n;
+          }
+          if (op === FUTEX_REQUEUE || op === FUTEX_CMP_REQUEUE) return 0n;
+          return B(E.NOSYS);
+        }
+        case 124: { if (this.parked) return this.parked.poll() ?? 0n; const t = this.pending.shift(); if (t) this.runThread(t); return 0n; } // sched_yield
+        case 220: return B(this.clone(x0, x1, x2, x3, Number(u64(a4)))); // clone
+        case 99: case 226: return 0n; // set_robust_list, mprotect
+        case 134: { // rt_sigaction(sig, act, oldact, sigsetsize)
+          const sig = i32(a0), sigsetsize = Number(u64(a3));
+          if (sigsetsize !== 8 || sig < 1 || sig > NSIG) return B(E.INVAL);
+          if (a1 !== 0n && (sig === SIGKILL || sig === SIGSTOP)) return B(E.INVAL);
+          const prev = this.sigActions.get(sig) ?? { handler: SIG_DFL, flags: 0n, restorer: 0n, mask: 0n };
+          if (a2 !== 0n) {
+            const op = checkGuestRange(u8, a2, 32); if (op < 0) return B(op);
+            dv.setBigUint64(op, prev.handler, true);
+            dv.setBigUint64(op + 8, prev.flags, true);
+            dv.setBigUint64(op + 16, prev.restorer, true);
+            dv.setBigUint64(op + 24, prev.mask, true);
+          }
+          if (a1 !== 0n) {
+            const np = checkGuestRange(u8, a1, 32); if (np < 0) return B(np);
+            this.sigActions.set(sig, {
+              handler: dv.getBigUint64(np, true),
+              flags: dv.getBigUint64(np + 8, true),
+              restorer: dv.getBigUint64(np + 16, true),
+              mask: dv.getBigUint64(np + 24, true),
+            });
           }
           return 0n;
         }
-        case 124: { if (this.parked) return this.parked.poll() ?? 0n; const t = this.pending.shift(); if (t) this.runThread(t); return 0n; } // sched_yield
-        case 220: return B(this.clone(x0, x1, x2, x3, Number(BigInt.asUintN(64, a4)))); // clone
-        case 99: case 134: case 135: case 226: return 0n; // set_robust_list, rt_sigaction, rt_sigprocmask, mprotect
+        case 135: { // rt_sigprocmask(how, set, oldset, sigsetsize)
+          const how = i32(a0), sigsetsize = Number(u64(a3));
+          if (sigsetsize !== 8) return B(E.INVAL);
+          if (a2 !== 0n) {
+            const op = checkGuestRange(u8, a2, 8); if (op < 0) return B(op);
+            dv.setBigUint64(op, this.sigMask, true);
+          }
+          if (a1 !== 0n) {
+            const sp = checkGuestRange(u8, a1, 8); if (sp < 0) return B(sp);
+            const mask = dv.getBigUint64(sp, true);
+            if (how === SIG_BLOCK) this.sigMask |= mask;
+            else if (how === SIG_UNBLOCK) this.sigMask &= ~mask;
+            else if (how === SIG_SETMASK) this.sigMask = mask;
+            else return B(E.INVAL);
+            // SIGKILL and SIGSTOP cannot be blocked
+            this.sigMask &= ~((1n << BigInt(SIGKILL - 1)) | (1n << BigInt(SIGSTOP - 1)));
+          }
+          return 0n;
+        }
         case 233: { // madvise
           if (x0 & 4095) return B(E.INVAL);
-          if (x2 <= 3 || x2 === 8) return 0n; // access hints and lazy MADV_FREE
-          if (x2 !== 4) return B(E.INVAL);
+          if (x2 <= MADV_WILLNEED || x2 === MADV_FREE) return 0n; // access hints and lazy MADV_FREE
+          if (x2 !== MADV_DONTNEED) return B(E.INVAL);
           const start = (x0 - MMAP_BASE) / 4096, pages = Math.ceil(x1 / 4096);
           if (start < 0 || start + pages > this.anonymous.length ||
               this.anonymous.subarray(start, start + pages).includes(0)) return B(E.INVAL);
           u8.fill(0, x0, x0 + pages * 4096); return 0n;
         }
-        case 101: case 115: { // nanosleep, clock_nanosleep
-          const p = n === 101 ? x0 : x2; const ms = Number(dv.getBigInt64(p, true)) * 1000 + Number(dv.getBigInt64(p + 8, true)) / 1e6;
-          if (ms > 0 && this.o.sleep) this.o.sleep(ms); return 0n;
+        case 101: { // nanosleep(req, rem)
+          const ts = readTimespec(u8, dv, a0);
+          if (typeof ts === "number") return B(ts);
+          const ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
+          if (ms > 0 && this.o.sleep) this.o.sleep(ms);
+          return 0n;
         }
-        case 113: { const t = this.clockNs(x0); dv.setBigInt64(x1, t / 1000000000n, true); dv.setBigInt64(x1 + 8, t % 1000000000n, true); return 0n; } // clock_gettime
-        case 114: { if (x1) { dv.setBigInt64(x1, 0n, true); dv.setBigInt64(x1 + 8, 1n, true); } return 0n; } // clock_getres: 1 ns
+        case 115: { // clock_nanosleep(clockid, flags, req, rem)
+          const clockId = i32(a0), flags = i32(a1);
+          if (!VALID_CLOCKS.has(clockId)) return B(E.INVAL);
+          if (!SLEEPABLE_CLOCKS.has(clockId)) return B(E.OPNOTSUPP);
+          if (flags & ~TIMER_ABSTIME) return B(E.INVAL);
+          const ts = readTimespec(u8, dv, a2);
+          if (typeof ts === "number") return B(ts);
+          let ms: number;
+          if (flags & TIMER_ABSTIME) {
+            const targetNs = ts.sec * 1_000_000_000n + ts.nsec;
+            const deltaNs = targetNs - this.clockNs(clockId);
+            ms = deltaNs > 0n ? Number(deltaNs) / 1e6 : 0;
+          } else {
+            ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
+          }
+          if (ms > 0 && this.o.sleep) this.o.sleep(ms);
+          return 0n;
+        }
+        case 113: { // clock_gettime
+          const clockId = i32(a0);
+          if (!VALID_CLOCKS.has(clockId)) return B(E.INVAL);
+          const tp = checkGuestRange(u8, a1, 16); if (tp < 0) return B(tp);
+          const t = this.clockNs(clockId);
+          dv.setBigInt64(tp, t / 1000000000n, true); dv.setBigInt64(tp + 8, t % 1000000000n, true); return 0n;
+        }
+        case 114: { // clock_getres
+          const clockId = i32(a0);
+          if (!VALID_CLOCKS.has(clockId)) return B(E.INVAL);
+          if (a1 !== 0n) {
+            const tp = checkGuestRange(u8, a1, 16); if (tp < 0) return B(tp);
+            const res = clockId === CLOCK_REALTIME_COARSE || clockId === CLOCK_MONOTONIC_COARSE ? 1000000n : 1n;
+            dv.setBigInt64(tp, 0n, true); dv.setBigInt64(tp + 8, res, true);
+          }
+          return 0n;
+        }
         case 123: return B(E.NOSYS); // sched_getaffinity: libc falls back to one CPU
         case 132: { // sigaltstack, per thread. Signal delivery is still unsupported.
-          if (x0 < 0 || x0 + 24 > u8.length || x1 + 24 > u8.length) return -14n;
+          if (a0 !== 0n && checkGuestRange(u8, a0, 24) < 0) return B(E.FAULT);
+          if (a1 !== 0n && checkGuestRange(u8, a1, 24) < 0) return B(E.FAULT);
           const old = this.altStack;
           const sp = old ? this.getReg(31) : 0n;
           const onStack = old && !(old.flags & 0x80000000) && sp > old.base && sp <= old.base + old.size;
-          if (x0) {
+          if (a0 !== 0n) {
             if (onStack) return B(E.PERM);
             const base = dv.getBigUint64(x0, true), flags = dv.getUint32(x0 + 8, true), size = dv.getBigUint64(x0 + 16, true);
             if ((flags & 0x7fffffff) > 2) return B(E.INVAL);
             if (!(flags & 2) && size < 5120n) return B(E.NOMEM);
             this.altStack = flags & 2 ? undefined : { base, size, flags: flags & 0x80000000 };
           }
-          if (x1) {
+          if (a1 !== 0n) {
             dv.setBigUint64(x1, old?.base ?? 0n, true);
             dv.setUint32(x1 + 8, onStack ? 1 : old?.flags ?? 2, true);
             dv.setBigUint64(x1 + 16, old?.size ?? 0n, true);
           }
           return 0n;
         }
-        case 129: case 130: case 131: { // kill, tkill, tgkill to ourselves: a fatal signal ends the process like the kernel would
-          const sig = Number(n === 131 ? a2 : a1) & 0x7f; if (sig === 0) return 0n;
-          throw new GuestExit(128 + sig);
+        case 129: { // kill(pid, sig)
+          const pid = i32(a0), sig = i32(a1);
+          if (sig < 0 || sig > NSIG) return B(E.INVAL);
+          if (pid !== 1 && pid !== 0 && pid !== -1) return B(E.SRCH);
+          return B(this.deliverSignal(sig));
+        }
+        case 130: { // tkill(tid, sig)
+          const tid = i32(a0), sig = i32(a1);
+          if (tid <= 0 || sig < 0 || sig > NSIG) return B(E.INVAL);
+          if (!this.hasLiveTid(tid)) return B(E.SRCH);
+          return B(this.deliverSignal(sig));
+        }
+        case 131: { // tgkill(tgid, tid, sig)
+          const tgid = i32(a0), tid = i32(a1), sig = i32(a2);
+          if (tgid <= 0 || tid <= 0 || sig < 0 || sig > NSIG) return B(E.INVAL);
+          if (tgid !== 1 || !this.hasLiveTid(tid)) return B(E.SRCH);
+          return B(this.deliverSignal(sig));
         }
         case 160: { // uname
-          const f = (o: number, s: string) => { u8.fill(0, x0 + o, x0 + o + 65); u8.set(enc.encode(s), x0 + o); };
+          const p = checkGuestRange(u8, a0, 390); if (p < 0) return B(p);
+          const f = (o: number, s: string) => { u8.fill(0, p + o, p + o + 65); u8.set(enc.encode(s), p + o); };
           f(0, "Linux"); f(65, "tiru"); f(130, "6.1.0"); f(195, "#1"); f(260, "aarch64"); f(325, ""); return 0n;
         }
         case 165: { // getrusage: process CPU time as user time
-          const ns = this.clockNs(2); u8.fill(0, x1, x1 + 144);
-          dv.setBigInt64(x1, ns / 1000000000n, true); dv.setBigInt64(x1 + 8, (ns % 1000000000n) / 1000n, true); return 0n;
+          const p = checkGuestRange(u8, a1, 144); if (p < 0) return B(p);
+          const ns = this.clockNs(CLOCK_PROCESS_CPUTIME_ID); u8.fill(0, p, p + 144);
+          dv.setBigInt64(p, ns / 1000000000n, true); dv.setBigInt64(p + 8, (ns % 1000000000n) / 1000n, true); return 0n;
         }
-        case 169: { const t = BigInt(Date.now()) * 1000n; dv.setBigInt64(x0, t / 1000000n, true); dv.setBigInt64(x0 + 8, t % 1000000n, true); return 0n; } // gettimeofday
+        case 169: { // gettimeofday(tv, tz)
+          if (a0 !== 0n) {
+            const p = checkGuestRange(u8, a0, 16); if (p < 0) return B(p);
+            const t = BigInt(Date.now()) * 1000n;
+            dv.setBigInt64(p, t / 1000000n, true); dv.setBigInt64(p + 8, t % 1000000n, true);
+          }
+          if (a1 !== 0n) {
+            const zp = checkGuestRange(u8, a1, 8); if (zp < 0) return B(zp);
+            u8.fill(0, zp, zp + 8);
+          }
+          return 0n;
+        }
         case 174: case 175: case 176: case 177: return 0n; // getuid, geteuid, getgid, getegid
-        case 214: { if (x0 >= this.brk0 && x0 <= BRK_LIMIT) { if (x0 > this.brkCur) u8.fill(0, this.brkCur, x0); this.brkCur = x0; } return B(this.brkCur); } // brk
+        case 214: { if (x0 >= this.brk0 && x0 <= BRK_LIMIT) { if (x0 > this.brkCur) { this.ensure(x0); this.u8.fill(0, this.brkCur, x0); } this.brkCur = x0; } return B(this.brkCur); } // brk
         case 215: { if (x0 < MMAP_BASE) return 0n; const len = Math.ceil(x1 / 4096) * 4096; this.markPages(x0, len, false); if (!this.freeMaps.has(len)) this.freeMaps.set(len, []); this.freeMaps.get(len)!.push(x0); return 0n; } // munmap
         // mremap: libc falls back to mmap + copy. musl's pthread_getattr_np walks down the main stack
         // until the error is no longer ENOMEM, so pages below the stack have to report EFAULT.
         case 216: return B(x0 >= BRK_LIMIT && x0 < STACK_TOP - STACK_SIZE ? E.FAULT : E.NOMEM);
         case 222: return B(this.mmap(x0, x1, x3, Number(BigInt.asIntN(32, a4)), Number(a5)));
-        case 261: { if (x0 === 0 && x1 === 3 && x3 !== 0) { dv.setBigUint64(x3, BigInt(STACK_SIZE), true); dv.setBigUint64(x3 + 8, 0xffffffffffffffffn, true); } return 0n; } // prlimit64 (RLIMIT_STACK: 8 MiB)
-        case 278: { for (let i = 0; i < x1; i++) u8[x0 + i] = (i * 37 + 11) & 255; return B(x1); } // getrandom: deterministic
+        case 261: { // prlimit64
+          const pid = i32(a0), res = u32(a1);
+          if (pid !== 0 && pid !== 1) return B(E.SRCH);
+          if (a3 !== 0n) {
+            const p = checkGuestRange(u8, a3, 16); if (p < 0) return B(p);
+            const RLIM_INF = 0xffffffffffffffffn;
+            if (res === 3) { dv.setBigUint64(p, BigInt(STACK_SIZE), true); dv.setBigUint64(p + 8, RLIM_INF, true); }
+            else if (res === 7) { dv.setBigUint64(p, 1024n, true); dv.setBigUint64(p + 8, 65536n, true); }
+            else { dv.setBigUint64(p, RLIM_INF, true); dv.setBigUint64(p + 8, RLIM_INF, true); }
+          }
+          return 0n;
+        }
+        case 278: { // getrandom
+          const len = Number(u64(a1));
+          const p = checkGuestRange(u8, a0, len); if (p < 0) return B(p);
+          for (let i = 0; i < len; i++) u8[p + i] = (i * 37 + 11) & 255;
+          return B(len);
+        }
         case 293: return B(E.NOSYS); // rseq
         default: this.o.limits?.unsupported(n); return B(E.NOSYS);
       }
@@ -725,11 +1142,24 @@ export class LinuxHost {
     const elf = this.o.elf; const edv = new DataView(elf.buffer, elf.byteOffset, elf.byteLength);
     const phoff = Number(edv.getBigUint64(32, true)), phent = edv.getUint16(54, true), phnum = edv.getUint16(56, true);
     let firstLoad: number | null = null;
+    let maxEnd = 0;
     for (let i = 0; i < phnum; i++) {
       const o = phoff + i * phent; if (edv.getUint32(o, true) !== 1) continue;
-      const off = Number(edv.getBigUint64(o + 8, true)), va = Number(edv.getBigUint64(o + 16, true)), fsz = Number(edv.getBigUint64(o + 32, true));
-      if (firstLoad === null) firstLoad = va - off; this.u8.set(elf.subarray(off, off + fsz), va);
+      const off = Number(edv.getBigUint64(o + 8, true)), va = Number(edv.getBigUint64(o + 16, true));
+      const fsz = Number(edv.getBigUint64(o + 32, true)), msz = Number(edv.getBigUint64(o + 40, true));
+      if (va < 0 || msz < 0 || fsz < 0 || fsz > msz || va + msz > 0x1_0000_0000) {
+        throw new Fatal(`static ELF PT_LOAD out of 32-bit address space: va=0x${va.toString(16)} msz=0x${msz.toString(16)}`);
+      }
+      if (off < 0 || off + fsz > elf.length) {
+        throw new Fatal(`static ELF PT_LOAD out of file bounds: off=0x${off.toString(16)} fsz=0x${fsz.toString(16)}`);
+      }
+      if (firstLoad === null) firstLoad = va - off;
+      this.ensure(va + msz);
+      this.u8.fill(0, va, va + msz);
+      this.u8.set(elf.subarray(off, off + fsz), va);
+      if (va + msz > maxEnd) maxEnd = va + msz;
     }
+    if (maxEnd > this.mmapTop) this.mmapTop = Math.ceil(maxEnd / 4096) * 4096;
     this.brk0 = this.brkCur = Math.ceil(this.o.meta.brk / 4096) * 4096;
     this.startStack(firstLoad! + phoff, phent, phnum, this.o.meta.entry, 0, this.o.meta.entry);
   }
