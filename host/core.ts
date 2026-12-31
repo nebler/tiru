@@ -10,19 +10,25 @@ import {
   AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW,
   CLOCK_MONOTONIC_COARSE, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
   CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
-  DEFAULT_IGNORE_SIGNALS, E, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_GETPIPE_SZ,
+  DEFAULT_IGNORE_SIGNALS, E, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE,
+  EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLL_EVENT_SIZE,
+  EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EPOLLOUT, EPOLLRDHUP,
+  F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_GETPIPE_SZ,
   F_SETFD, F_SETFL, F_SETLK, F_SETLKW, F_UNLCK, FD_CLOEXEC,
   FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET,
   FUTEX_WAKE, FUTEX_WAKE_BITSET,
-  GuestFault, IOV_MAX, MADV_DONTNEED, MADV_FREE, MADV_WILLNEED, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE,
+  GuestFault, IOV_MAX, MADV_DONTNEED, MADV_FREE, MADV_WILLNEED,
+  MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MAP_TYPE,
   NSIG, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK,
   O_PATH, O_RDONLY, O_RDWR, O_TMPFILE, O_TRUNC, O_WRONLY,
-  POLLERR, POLLHUP, POLLIN, POLLOUT,
+  POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
+  PROT_EXEC, PROT_READ, PROT_WRITE,
   RENAME_EXCHANGE, RENAME_NOREPLACE,
   S_IFCHR, S_IFIFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGKILL, SIGSTOP,
   SLEEPABLE_CLOCKS, TIMER_ABSTIME, UTIME_NOW, UTIME_OMIT, VALID_CLOCKS,
   checkGuestRange, errno, i32, i64, modeToDirentType, readCString, readGuestBytes, readTimespec, u32, u64,
 } from "./abi.ts";
+import { CODE_BASE, CODE_LIMIT, CodeArena, MAX_TABLE_SLOTS, MMAP_BASE, MMAP_LIMIT, MmapAllocator, alignUp } from "./arena.ts";
 
 export interface Meta {
   entry: number; brk: number; regmem?: boolean; cooperative?: boolean;
@@ -122,10 +128,11 @@ interface Thread { tid: number; regs: (number | bigint)[]; ctid: number; sigMask
 /** kernel_sigaction stored per signal (32-byte arm64 ABI) */
 interface SigAction { handler: bigint; flags: bigint; restorer: bigint; mask: bigint }
 
-const BRK_LIMIT = 0x0d000000, STACK_TOP = 0x0f000000, STACK_SIZE = 8 << 20, MMAP_BASE = 0x10000000, MMAP_LIMIT = 0xf0000000;
+const BRK_LIMIT = 0x0d000000, STACK_TOP = 0x0f000000, STACK_SIZE = 8 << 20;
 // PIC guests: ELF files are placed in a code arena (one indirect-call table slot per 4 bytes from CODE_BASE, which
 // must equal tiru's TBASE); the heap (brk) starts above it
-const CODE_BASE = 0x00100000, CODE_LIMIT = 0x04000000, DYN_BRK = 0x04000000;
+const DYN_BRK = 0x04000000;
+const ELFCLASS64 = 2, ELFDATA2LSB = 1, ET_EXEC = 2, ET_DYN = 3, EM_AARCH64 = 183;
 // register-file global types, as tiru's regtype(): x0-x30/sp i64, NZCV i32, vector low halves f64, high halves i64; pc, tpidr, fpcr, fpsr i64
 const NGLOBAL = 104;
 const regType = (g: number): "i64" | "i32" | "f64" => (g < 32 ? "i64" : g < 36 ? "i32" : g < 68 ? "f64" : "i64");
@@ -149,12 +156,16 @@ export function elfInfo(elf: Uint8Array): ElfInfo {
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 /** an open file description; several fds share one after dup */
-interface Pipe { bytes: Uint8Array; reader: Ofd; writer: Ofd }
+interface Pipe { bytes: Uint8Array; reader: Ofd; writer: Ofd; rev: number }
+interface EventFd { count: bigint; semaphore: boolean; rev: number }
+interface EpollEntry { ofd: Ofd; events: number; data: bigint; oneshotDisabled: boolean; lastReady: number; lastRev: number }
 interface Ofd {
   pipe?: Pipe;
+  eventfd?: EventFd;
+  epoll?: Map<number, EpollEntry>;
   nonblock?: boolean;
   statusFlags: number;
-  kind: "stdin" | "stdout" | "stderr" | "file" | "dir" | "pipe" | "path";
+  kind: "stdin" | "stdout" | "stderr" | "file" | "dir" | "pipe" | "path" | "eventfd" | "epoll";
   h: number;
   pos: number | null;
   path?: string;
@@ -178,9 +189,10 @@ export class LinuxHost {
   dv!: DataView;
   fds = new Map<number, Ofd>();
   brk0 = 0; brkCur = 0; mmapTop = MMAP_BASE; codeTop = CODE_BASE;
+  codeArena = new CodeArena(CODE_BASE, CODE_LIMIT);
+  mmapAlloc = new MmapAllocator(MMAP_BASE, MMAP_LIMIT);
   /** PIC mode: shared table, register globals and the ELF files placed so far */
   tbl?: WebAssembly.Table; regs?: WebAssembly.Global[]; loaded: LoadedElf[] = [];
-  freeMaps = new Map<number, number[]>();
   syscalls = 0;
   sysCount = new Map<number, number>();
   tmpSeq = 0;
@@ -201,7 +213,7 @@ export class LinuxHost {
     wait: (addr: number, timeout: boolean, mask: number) => Promise<bigint>;
     wake: (addr: number, count: number, mask: number) => number;
   };
-  private pending: Thread[] = []; private tid = 1; private nextTid = 2;
+  private pending: Thread[] = []; private tid = 1; private nextTid = 2; private mainExitCode = 0;
   constructor(o: HostOptions) {
     this.o = o; this.cwd = o.cwd ?? ".";
     this.fds.set(0, { kind: "stdin", h: -1, pos: null, refs: 1, statusFlags: O_RDONLY });
@@ -273,6 +285,7 @@ export class LinuxHost {
   }
   private statFd(f: Ofd, ptr: number | bigint) {
     if (f.pipe) this.putStat(ptr, { mode: S_IFIFO | 0o600 });
+    else if (f.kind === "eventfd" || f.kind === "epoll") this.putStat(ptr, { mode: 0o600 });
     else if (f.kind === "stdin") this.putStat(ptr, { mode: (this.o.tty ? S_IFCHR | 0o620 : S_IFIFO | 0o600) });
     else if (f.kind === "stdout" || f.kind === "stderr") this.putStat(ptr, { mode: S_IFCHR | 0o620 });
     else if (f.kind === "dir") this.putStat(ptr, this.fsx.statSync(f.path!));
@@ -280,12 +293,13 @@ export class LinuxHost {
     else this.putStat(ptr, this.fsx.fstatSync(f.h));
   }
   private write(f: Ofd, ptr: number | bigint, len: number | bigint, at: number | null = null): number {
-    if (f.kind === "path" || f.kind === "stdin") return E.BADF;
+    if (f.kind === "path" || f.kind === "stdin" || f.kind === "epoll") return E.BADF;
     if (at !== null) {
       if (at < 0) return E.INVAL;
-      if (f.pipe || f.kind === "stdout" || f.kind === "stderr") return E.SPIPE;
+      if (f.pipe || f.eventfd || f.kind === "stdout" || f.kind === "stderr") return E.SPIPE;
     }
     if (f.pipe) return this.pipeIO(f, ptr, Number(len), at, true);
+    if (f.eventfd) return this.eventfdIO(f, ptr, Number(len), true);
     if (f.kind === "dir") return E.BADF;
     if (f.kind === "stdout" || f.kind === "stderr") {
       const b = readGuestBytes(this.u8, ptr, len);
@@ -310,12 +324,13 @@ export class LinuxHost {
   }
   /** returns a number, or a Promise when stdin is an asynchronous reader */
   private read(f: Ofd, ptr: number | bigint, len: number | bigint, at: number | null = null): number | Promise<number> {
-    if (f.kind === "path") return E.BADF;
+    if (f.kind === "path" || f.kind === "epoll") return E.BADF;
     if (at !== null) {
       if (at < 0) return E.INVAL;
-      if (f.pipe || f.kind === "stdin" || f.kind === "stdout" || f.kind === "stderr") return E.SPIPE;
+      if (f.pipe || f.eventfd || f.kind === "stdin" || f.kind === "stdout" || f.kind === "stderr") return E.SPIPE;
     }
     if (f.pipe) return this.pipeIO(f, ptr, Number(len), at, false);
+    if (f.eventfd) return this.eventfdIO(f, ptr, Number(len), false);
     if (f.kind === "dir") return E.ISDIR;
     if (f.kind === "stdout" || f.kind === "stderr") return E.BADF;
     if (f.kind === "file" && (f.statusFlags & O_ACCMODE) === O_WRONLY) return E.BADF;
@@ -383,8 +398,62 @@ export class LinuxHost {
   // can run a pending thread, but cannot suspend the current Wasm activation.
   private pipeEvents(f: Ofd) {
     const { reader, writer, bytes } = f.pipe!;
-    if (f === reader) return (bytes.length ? POLLIN : 0) | (writer.refs ? 0 : POLLHUP);
+    if (f === reader) return (bytes.length ? POLLIN : 0) | (writer.refs ? 0 : POLLHUP | EPOLLRDHUP);
     return (bytes.length <= 65536 - 4096 ? POLLOUT : 0) | (reader.refs ? 0 : POLLERR);
+  }
+  private fdRev(f: Ofd): number {
+    if (f.pipe) return f.pipe.rev;
+    if (f.eventfd) return f.eventfd.rev;
+    return 0;
+  }
+  private fdReadyEvents(f: Ofd, depth = 0): number {
+    if (f.pipe) return this.pipeEvents(f);
+    if (f.eventfd) {
+      const c = f.eventfd.count;
+      return (c > 0n ? EPOLLIN : 0) | (c < 0xfffffffffffffffe ? EPOLLOUT : 0);
+    }
+    if (f.kind === "file") return EPOLLIN | EPOLLOUT;
+    if (f.kind === "stdin") return (this.stdinBuf.length > 0 || (this.o.stdin && "read" in this.o.stdin) ? EPOLLIN : EPOLLHUP);
+    if (f.kind === "stdout" || f.kind === "stderr") return EPOLLOUT;
+    if (f.epoll && depth < 4) {
+      for (const entry of f.epoll.values()) {
+        if (entry.oneshotDisabled) continue;
+        const ev = this.fdReadyEvents(entry.ofd, depth + 1) & (entry.events | EPOLLERR | EPOLLHUP);
+        if (ev) return EPOLLIN;
+      }
+      return 0;
+    }
+    return 0;
+  }
+  private eventfdIO(f: Ofd, ptr: number | bigint, len: number, write: boolean): number {
+    const efd = f.eventfd!;
+    if (len < 8) return E.INVAL;
+    const p = checkGuestRange(this.u8, ptr, 8);
+    if (p < 0) return p;
+    const MAX_EFD = 0xfffffffffffffffe;
+    for (;;) {
+      if (write) {
+        const val = this.dv.getBigUint64(p, true);
+        if (val === 0xffffffffffffffffn) return E.INVAL;
+        if (efd.count + val <= MAX_EFD) {
+          efd.count += val;
+          efd.rev++;
+          return 8;
+        }
+      } else {
+        if (efd.count > 0n) {
+          const out = efd.semaphore ? 1n : efd.count;
+          efd.count -= out;
+          efd.rev++;
+          this.dv.setBigUint64(p, out, true);
+          return 8;
+        }
+      }
+      if (f.nonblock) return E.AGAIN;
+      const t = this.pending.shift();
+      if (!t) throw new Fatal("An eventfd operation is waiting for another thread, but no thread can run.");
+      this.runThread(t);
+    }
   }
   private pipeIO(f: Ofd, ptr: number | bigint, len: number, at: number | null, write: boolean): number {
     const pipe = f.pipe!;
@@ -401,7 +470,7 @@ export class LinuxHost {
           if (p < 0) return p;
           if (this.o.limits && this.pipeBytes + n > (32 << 20)) return E.NOMEM;
           const next = new Uint8Array(b.length + n);
-          next.set(b); next.set(this.u8.subarray(p, p + n), b.length); pipe.bytes = next; this.pipeBytes += n;
+          next.set(b); next.set(this.u8.subarray(p, p + n), b.length); pipe.bytes = next; this.pipeBytes += n; pipe.rev++;
           return n;
         }
       } else {
@@ -409,7 +478,7 @@ export class LinuxHost {
         if (n) {
           const p = checkGuestRange(this.u8, ptr, n);
           if (p < 0) return p;
-          this.u8.set(b.subarray(0, n), p); pipe.bytes = b.slice(n); this.pipeBytes -= n; return n;
+          this.u8.set(b.subarray(0, n), p); pipe.bytes = b.slice(n); this.pipeBytes -= n; pipe.rev++; return n;
         }
         if (!pipe.writer.refs) return 0;
       }
@@ -425,7 +494,17 @@ export class LinuxHost {
     if (fd >= 3 && fd < this.nextFd) this.nextFd = fd;
     if (--f.refs === 0) {
       if (f.kind === "file") this.fsx.closeSync(f.h);
-      if (f.pipe?.reader === f) { this.pipeBytes -= f.pipe.bytes.length; f.pipe.bytes = new Uint8Array(); }
+      if (f.pipe) {
+        f.pipe.rev++;
+        if (f.pipe.reader === f) { this.pipeBytes -= f.pipe.bytes.length; f.pipe.bytes = new Uint8Array(); }
+      }
+      // Remove closed open file descriptions from any epoll interest lists.
+      for (const other of this.fds.values()) {
+        if (!other.epoll) continue;
+        for (const [wfd, entry] of other.epoll) {
+          if (entry.ofd === f) other.epoll.delete(wfd);
+        }
+      }
     }
     return 0;
   }
@@ -479,46 +558,88 @@ export class LinuxHost {
     if (fl & O_CLOEXEC) this.cloexec.add(fd);
     return fd;
   }
-  // MADV_DONTNEED must not zero file mappings. Track private anonymous
-  // pages in the mmap arena, including partial unmaps and fixed replacements.
-  private anonymous = new Uint8Array(0);
-  private markPages(addr: number, len: number, anonymous: boolean) {
-    const start = Math.max(0, (addr - MMAP_BASE) / 4096);
-    const end = (Math.min(addr + len, MMAP_LIMIT) - MMAP_BASE) / 4096;
-    if (start >= end) return;
-    if (anonymous && end > this.anonymous.length) {
-      const pages = new Uint8Array(Math.max(256, end, this.anonymous.length * 2));
-      pages.set(this.anonymous); this.anonymous = pages;
-    }
-    this.anonymous.fill(+anonymous, start, end);
+  /**
+   * Check whether a 64-byte header is an arm64 little-endian ELF64 shared object (ET_DYN).
+   */
+  private isArm64SharedElf(head: Uint8Array): boolean {
+    if (head.length < 64) return false;
+    if (head[0] !== 0x7f || head[1] !== 0x45 || head[2] !== 0x4c || head[3] !== 0x46) return false;
+    if (head[4] !== ELFCLASS64 || head[5] !== ELFDATA2LSB) return false;
+    const hdv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+    return hdv.getUint16(16, true) === ET_DYN && hdv.getUint16(18, true) === EM_AARCH64;
   }
-  /** mmap: anonymous memory or a private copy of a file. MAP_FIXED places it at addr. In PIC mode an ELF file mapped
-   *  from offset 0 (a dynamic linker loading a library) goes to the code arena and its translated module is instantiated. */
-  private mmap(addr0: number, size: number, flags: number, fd: number, off: number): number {
-    const len = Math.ceil(size / 4096) * 4096; let addr: number;
-    const f = fd >= 0 ? this.fds.get(fd) : undefined;
-    if (fd >= 0 && (!f || f.kind !== "file")) return E.BADF;
+  /** mmap: anonymous memory or a private copy of a file. MAP_FIXED places it at addr. In PIC mode an arm64 ELF64
+   *  ET_DYN file mapped with PROT_EXEC from offset 0 (a dynamic linker loading a library) goes to CodeArena and its
+   *  translated module is instantiated. Anonymous mappings ignore `fd`. */
+  private mmap(addr0: number, size: number, prot: number, flags: number, fd: number, off: number): number {
+    if (size <= 0) return E.INVAL;
+    const mapType = flags & MAP_TYPE;
+    if (mapType !== MAP_PRIVATE && mapType !== MAP_SHARED) return E.INVAL;
+    const len = alignUp(size, 4096);
+    const isAnon = (flags & MAP_ANONYMOUS) !== 0;
+    const isFixed = (flags & MAP_FIXED) !== 0;
+    if (isFixed) {
+      if ((addr0 & 4095) !== 0) return E.INVAL;
+      if (addr0 < 0 || addr0 + len > 0x1_0000_0000) return E.NOMEM;
+    }
+    let f: Ofd | undefined;
+    if (!isAnon) {
+      if (off < 0 || (off & 4095) !== 0) return E.INVAL;
+      f = this.fds.get(fd);
+      if (!f || f.kind !== "file") return E.BADF;
+      if ((f.statusFlags & O_ACCMODE) === O_WRONLY) return E.ACCES;
+    }
     let elf: Uint8Array | null = null;
-    if (f && this.regs && off === 0 && !(flags & MAP_FIXED)) {
+    if (f && this.regs && off === 0 && !isFixed && (prot & PROT_EXEC) !== 0) {
       const head = new Uint8Array(64);
-      if (this.fsx.readSync(f.h, head, 0, 64, 0) === 64 && head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
-        const sz = this.fsx.fstatSync(f.h).size; elf = new Uint8Array(sz); this.fsx.readSync(f.h, elf, 0, sz, 0);
+      if (this.fsx.readSync(f.h, head, 0, 64, 0) === 64 && this.isArm64SharedElf(head)) {
+        const sz = this.fsx.fstatSync(f.h).size;
+        const buf = new Uint8Array(sz);
+        if (this.fsx.readSync(f.h, buf, 0, sz, 0) === sz) elf = buf;
       }
     }
-    if (flags & MAP_FIXED) { addr = addr0; this.ensure(addr + len); this.u8.fill(0, addr, addr + len); }
-    else if (elf) { addr = this.codeTop; if (addr + len > CODE_LIMIT) return E.NOMEM; this.codeTop = Math.ceil((addr + len) / 65536) * 65536; this.ensure(this.codeTop); this.u8.fill(0, addr, addr + len); }
-    else {
-      const fl = this.freeMaps.get(len);
-      if (fl && fl.length) { addr = fl.pop()!; this.u8.fill(0, addr, addr + len); }
-      else { addr = this.mmapTop; if (addr + len > MMAP_LIMIT) return E.NOMEM; this.mmapTop += len; this.ensure(this.mmapTop); }
-    }
-    this.markPages(addr, len, !f && (flags & 0x23) === 0x22);
-    if (f) this.fsx.readSync(f.h, this.u8, addr, size, off);
     if (elf) {
       const info = elfInfo(elf);
+      if (!info.loads.length) return E.INVAL;
       const minVa = Math.min(...info.loads.map((l) => l.va)) & ~4095;
-      if (info.etype === 3) this.instantiate(elf, f!.path ?? `fd${fd}`, addr - minVa);
+      const maxVa = Math.max(...info.loads.map((l) => l.va + l.msz));
+      const spanLen = Math.max(len, maxVa - minVa);
+      const addr = this.codeArena.alloc(spanLen, f!.path ?? "");
+      if (addr === null) return E.NOMEM;
+      try {
+        this.ensure(addr + len);
+        this.u8.fill(0, addr, addr + len);
+        this.fsx.readSync(f!.h, this.u8, addr, size, off);
+        this.instantiate(elf, f!.path ?? "", addr - minVa);
+        this.codeTop = this.codeArena.top();
+        return addr;
+      } catch (e) {
+        this.codeArena.release(addr);
+        this.codeTop = this.codeArena.top();
+        throw e;
+      }
     }
+    const isPrivAnon = isAnon && mapType === MAP_PRIVATE;
+    let addr: number;
+    if (isFixed) {
+      addr = addr0;
+      this.ensure(addr + len);
+      this.u8.fill(0, addr, addr + len);
+      this.mmapAlloc.mapFixed(addr, len, isPrivAnon, prot);
+    } else {
+      const a = this.mmapAlloc.alloc(len, isPrivAnon, prot);
+      if (a === null) return E.NOMEM;
+      addr = a;
+      try {
+        this.ensure(addr + len);
+      } catch (e) {
+        this.mmapAlloc.unmap(addr, len);
+        throw e;
+      }
+      this.u8.fill(0, addr, addr + len);
+    }
+    this.mmapTop = this.mmapAlloc.highestEnd();
+    if (f) this.fsx.readSync(f.h, this.u8, addr, size, off);
     return addr;
   }
 
@@ -549,6 +670,12 @@ export class LinuxHost {
     if (t.ctid) this.dv.setInt32(t.ctid, 0, true);
   }
 
+  /** drain all pending cooperative threads (used on tid-1 SYS_exit and nanosleep/clock_nanosleep) */
+  private drainPending() {
+    while (this.pending.length) {
+      this.runThread(this.pending.shift()!);
+    }
+  }
   /** PIC mode: instantiate the translated module of an ELF file placed at `base` (shared memory, table, registers) */
   private instantiate(elf: Uint8Array, path: string, base: number): LoadedElf {
     try {
@@ -556,7 +683,10 @@ export class LinuxHost {
       const gm = this.o.loadModule(elf, path); const m = gm.meta;
       if (!m.pic || m.tbase !== CODE_BASE) throw new Fatal(`${path}: not translated in PIC mode for this host (tbase ${m.tbase})`);
       const lo = m.text_lo ?? 0, hi = m.text_hi ?? 0;
-      const need = Math.ceil((base + hi - CODE_BASE) / 4) + 1;
+      const need = this.codeArena.tableSlotsNeeded(base + hi);
+      if (need > MAX_TABLE_SLOTS) {
+        throw new Fatal(`${path}: indirect-call table needs ${need} slots (limit ${MAX_TABLE_SLOTS})`);
+      }
       if (this.tbl!.length < need) this.tbl!.grow(need - this.tbl!.length);
       const env: Record<string, WebAssembly.ImportValue> = { sys: this.sys as unknown as WebAssembly.ImportValue, trap: this.trap, mem: this.mem, tbl: this.tbl! };
       this.regs!.forEach((g, i) => (env["g" + i] = g));
@@ -574,15 +704,28 @@ export class LinuxHost {
   private place(elf: Uint8Array, info: ElfInfo, base: number) {
     for (const l of info.loads) { this.ensure(base + l.va + l.msz); this.u8.fill(0, base + l.va, base + l.va + l.msz); this.u8.set(elf.subarray(l.off, l.off + l.fsz), base + l.va); }
   }
-  private arena(info: ElfInfo): number {
-    const lo = Math.min(...info.loads.map((l) => l.va)) & ~4095, hi = Math.max(...info.loads.map((l) => l.va + l.msz));
-    const base = this.codeTop - lo; this.codeTop = Math.ceil((base + hi) / 65536) * 65536; return base;
+  private placeInArena(info: ElfInfo, label: string): number {
+    if (!info.loads.length) throw new Fatal(`${label}: ELF has no PT_LOAD segments`);
+    const lo = Math.min(...info.loads.map((l) => l.va)) & ~4095;
+    const hi = Math.max(...info.loads.map((l) => l.va + l.msz));
+    if (info.etype === ET_DYN) {
+      const addr = this.codeArena.alloc(hi - lo, label);
+      if (addr === null) throw new Fatal(`code arena exhausted placing ${label} (${hi - lo} bytes)`);
+      this.codeTop = this.codeArena.top();
+      return addr - lo;
+    }
+    if (info.etype === ET_EXEC) {
+      try { this.codeArena.reserve(lo, hi, label); } catch (e) { throw new Fatal(String(e)); }
+      this.codeTop = this.codeArena.top();
+      return 0;
+    }
+    throw new Fatal(`${label}: unsupported ELF e_type ${info.etype}`);
   }
 
   /**
    * Start a PIC guest the way the kernel starts a dynamically linked program: place the executable (ET_DYN in the
-   * code arena, ET_EXEC at its link address) and its interpreter (PT_INTERP, read through `fs` and the mounts), point
-   * the auxiliary vector at both, and start in the interpreter. The guest's own (translated) dynamic linker then
+   * code arena, ET_EXEC reserved at its link address) and its interpreter (PT_INTERP, read through `fs` and the mounts),
+   * point the auxiliary vector at both, and start in the interpreter. The guest's own (translated) dynamic linker then
    * loads, relocates and initialises everything else. A static PIE has no interpreter and starts at its own entry.
    */
   bootDynamic(main: GuestModule) {
@@ -590,18 +733,19 @@ export class LinuxHost {
     this.tbl = new WebAssembly.Table({ element: "anyfunc", initial: 0 });
     this.regs = Array.from({ length: NGLOBAL }, (_, g) => new WebAssembly.Global({ value: regType(g), mutable: true }, regType(g) === "i64" ? 0n : 0));
     const elf = this.o.elf; const info = elfInfo(elf);
-    const base = info.etype === 3 ? this.arena(info) : 0;
+    const exeName = this.o.argv[0] ?? "main";
+    const base = this.placeInArena(info, exeName);
     this.place(elf, info, base);
-    const exe = this.instantiateWith(main, elf, this.o.argv[0] ?? "main", base);
+    const exe = this.instantiateWith(main, elf, exeName, base);
     let entry = base + info.entry, atBase = 0;
     if (info.interp) {
       const ip = this.mounted(info.interp); const st = this.fsx.statSync(ip); const ib = new Uint8Array(st.size);
       const h = this.fsx.openSync(ip, this.fsx.constants.O_RDONLY); try { this.fsx.readSync(h, ib, 0, st.size, 0); } finally { this.fsx.closeSync(h); }
-      const ii = elfInfo(ib); atBase = this.arena(ii); this.place(ib, ii, atBase);
+      const ii = elfInfo(ib); atBase = this.placeInArena(ii, ip); this.place(ib, ii, atBase);
       this.instantiate(ib, ip, atBase); entry = atBase + ii.entry;
     }
     this.ex = exe.inst.exports as Record<string, any>;
-    this.brk0 = this.brkCur = DYN_BRK;
+    this.brk0 = this.brkCur = Math.max(DYN_BRK, alignUp(this.codeArena.top(), 4096));
     this.startStack(base + info.phdrVa, info.phent, info.phnum, base + info.entry, atBase, entry);
   }
   private instantiateWith(gm: GuestModule, elf: Uint8Array, path: string, base: number): LoadedElf {
@@ -686,6 +830,108 @@ export class LinuxHost {
           if (s.length > x1) return B(E.RANGE);
           const p = checkGuestRange(u8, a0, s.length); if (p < 0) return B(p);
           u8.set(s, p); return B(s.length);
+        }
+        case 19: { // eventfd2(initval, flags)
+          const fl = u32(a1);
+          if (fl & ~(EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE)) return B(E.INVAL);
+          const nb = !!(fl & EFD_NONBLOCK);
+          const fd = this.allocFd(0);
+          this.fds.set(fd, {
+            kind: "eventfd", h: -1, pos: null, refs: 1, nonblock: nb,
+            statusFlags: O_RDWR | (nb ? O_NONBLOCK : 0),
+            eventfd: { count: BigInt(u32(a0)), semaphore: !!(fl & EFD_SEMAPHORE), rev: 0 },
+          });
+          if (fl & EFD_CLOEXEC) this.cloexec.add(fd);
+          return B(fd);
+        }
+        case 20: { // epoll_create1(flags)
+          const fl = u32(a0);
+          if (fl & ~EPOLL_CLOEXEC) return B(E.INVAL);
+          const fd = this.allocFd(0);
+          this.fds.set(fd, { kind: "epoll", h: -1, pos: null, refs: 1, statusFlags: O_RDWR, epoll: new Map() });
+          if (fl & EPOLL_CLOEXEC) this.cloexec.add(fd);
+          return B(fd);
+        }
+        case 21: { // epoll_ctl(epfd, op, fd, event)
+          const epfd = i32(a0), op = i32(a1), fd = i32(a2);
+          const ep = this.fds.get(epfd);
+          if (!ep) return B(E.BADF);
+          if (ep.kind !== "epoll" || !ep.epoll) return B(E.INVAL);
+          const target = this.fds.get(fd);
+          if (!target) return B(E.BADF);
+          if (fd === epfd || target === ep) return B(E.INVAL);
+          if (op === EPOLL_CTL_DEL) {
+            if (!ep.epoll.delete(fd)) return B(E.NOENT);
+            return 0n;
+          }
+          if (op !== EPOLL_CTL_ADD && op !== EPOLL_CTL_MOD) return B(E.INVAL);
+          const p = checkGuestRange(u8, a3, EPOLL_EVENT_SIZE); if (p < 0) return B(p);
+          const events = dv.getUint32(p, true);
+          const data = dv.getBigUint64(p + 8, true);
+          if (op === EPOLL_CTL_ADD) {
+            if (ep.epoll.has(fd)) return B(E.EXIST);
+            ep.epoll.set(fd, { ofd: target, events, data, oneshotDisabled: false, lastReady: 0, lastRev: -1 });
+            return 0n;
+          }
+          if (!ep.epoll.has(fd)) return B(E.NOENT);
+          ep.epoll.set(fd, { ofd: target, events, data, oneshotDisabled: false, lastReady: 0, lastRev: -1 });
+          return 0n;
+        }
+        case 22: { // epoll_pwait(epfd, events, maxevents, timeout, sigmask, sigsetsize)
+          const epfd = i32(a0), maxevents = i32(a2), timeout = i32(a3);
+          const ep = this.fds.get(epfd);
+          if (!ep) return B(E.BADF);
+          if (ep.kind !== "epoll" || !ep.epoll) return B(E.INVAL);
+          if (maxevents <= 0 || maxevents > 1_000_000) return B(E.INVAL);
+          const outP = checkGuestRange(u8, a1, maxevents * EPOLL_EVENT_SIZE); if (outP < 0) return B(outP);
+          if (a4 !== 0n) {
+            if (Number(u64(a5)) !== 8) return B(E.INVAL);
+            if (checkGuestRange(u8, a4, 8) < 0) return B(E.FAULT);
+          }
+          const scan = (): number => {
+            let count = 0;
+            for (const entry of ep.epoll!.values()) {
+              if (entry.oneshotDisabled) continue;
+              const raw = this.fdReadyEvents(entry.ofd);
+              const matched = raw & (entry.events | EPOLLERR | EPOLLHUP);
+              const rev = this.fdRev(entry.ofd);
+              let report = 0;
+              if (entry.events & EPOLLET) {
+                const newlyReady = matched & ~entry.lastReady;
+                if (matched && (newlyReady || rev !== entry.lastRev)) report = matched;
+                entry.lastReady = matched;
+                entry.lastRev = rev;
+              } else {
+                report = matched;
+                entry.lastReady = matched;
+                entry.lastRev = rev;
+              }
+              if (report) {
+                const off = outP + count * EPOLL_EVENT_SIZE;
+                this.dv.setUint32(off, report, true);
+                this.dv.setUint32(off + 4, 0, true);
+                this.dv.setBigUint64(off + 8, entry.data, true);
+                if (entry.events & EPOLLONESHOT) entry.oneshotDisabled = true;
+                count++;
+                if (count >= maxevents) break;
+              }
+            }
+            return count;
+          };
+          for (;;) {
+            const ready = scan();
+            if (ready > 0) return B(ready);
+            if (this.pending.length) {
+              this.runThread(this.pending.shift()!);
+              continue;
+            }
+            if (timeout === 0) return 0n;
+            if (timeout > 0) {
+              if (this.o.sleep) this.o.sleep(timeout);
+              return B(scan());
+            }
+            throw new Fatal("epoll_pwait blocked indefinitely with no runnable thread");
+          }
         }
         case 23: case 24: { // dup, dup3
           const fd0 = i32(a0);
@@ -783,7 +1029,7 @@ export class LinuxHost {
           const nb = !!(fl & O_NONBLOCK);
           const reader: Ofd = { kind: "pipe", h: -1, pos: null, refs: 1, nonblock: nb, statusFlags: O_RDONLY | (nb ? O_NONBLOCK : 0) };
           const writer: Ofd = { kind: "pipe", h: -1, pos: null, refs: 1, nonblock: nb, statusFlags: O_WRONLY | (nb ? O_NONBLOCK : 0) };
-          reader.pipe = writer.pipe = { reader, writer, bytes: new Uint8Array() };
+          reader.pipe = writer.pipe = { reader, writer, bytes: new Uint8Array(), rev: 0 };
           for (const [i, f] of [reader, writer].entries()) {
             const fd = this.allocFd(0); this.fds.set(fd, f);
             if (fl & O_CLOEXEC) this.cloexec.add(fd);
@@ -827,7 +1073,7 @@ export class LinuxHost {
               const byte = p + (fd >> 3), bit = 1 << (fd & 7); if (!(u8[byte] & bit)) continue;
               const f = this.fds.get(fd);
               if (!f) return B(E.BADF);
-              const ok = f.pipe ? !!(this.pipeEvents(f) & [POLLIN | POLLHUP, POLLOUT | POLLERR, 0][k]) : k < 2 && (k === 0 ? f.kind === "stdin" || f.kind === "file" : f.kind !== "stdin" && f.kind !== "dir" && f.kind !== "path");
+              const ok = !!(this.fdReadyEvents(f) & [POLLIN | POLLHUP, POLLOUT | POLLERR, 0][k]);
               if (ok) ready++; else u8[byte] &= ~bit;
             }
           }
@@ -849,12 +1095,7 @@ export class LinuxHost {
             const p = x0 + 8 * i, fd = dv.getInt32(p, true), req = dv.getUint16(p + 4, true);
             if (fd < 0) { dv.setInt16(p + 6, 0, true); continue; }
             const f = this.fds.get(fd);
-            let events = 0;
-            if (!f) events = 0x20; // POLLNVAL
-            else if (f.pipe) events = this.pipeEvents(f) & (req | POLLERR | POLLHUP);
-            else if (f.kind === "file") events = (POLLIN | POLLOUT) & req;
-            else if (f.kind === "stdin") events = (this.stdinBuf.length > 0 || (this.o.stdin && "read" in this.o.stdin) ? POLLIN : POLLHUP) & (req | POLLHUP);
-            else if (f.kind === "stdout" || f.kind === "stderr") events = POLLOUT & req;
+            const events = !f ? POLLNVAL : (this.fdReadyEvents(f) & (req | POLLERR | POLLHUP));
             dv.setInt16(p + 6, events, true);
             if (events) ready++;
           }
@@ -896,7 +1137,12 @@ export class LinuxHost {
           this.fsx.utimesSync(p, at, mt);
           return 0n;
         }
-        case 93: if (this.tid !== 1) throw new ThreadExit(); throw new GuestExit(x0 & 0xff); // exit (a thread, or the process)
+        case 93: { // exit (a thread, or tid 1 draining remaining threads before process exit)
+          if (this.tid !== 1) throw new ThreadExit();
+          if (this.parked) { this.mainExitCode = x0 & 0xff; throw new ThreadExit(); }
+          this.drainPending();
+          throw new GuestExit(x0 & 0xff);
+        }
         case 94: throw new GuestExit(x0 & 0xff); // exit_group
         case 96: case 178: return B(this.tid); // set_tid_address, gettid
         case 172: return 1n; // getpid
@@ -938,7 +1184,12 @@ export class LinuxHost {
         }
         case 124: { if (this.parked) return this.parked.poll() ?? 0n; const t = this.pending.shift(); if (t) this.runThread(t); return 0n; } // sched_yield
         case 220: return B(this.clone(x0, x1, x2, x3, Number(u64(a4)))); // clone
-        case 99: case 226: return 0n; // set_robust_list, mprotect
+        case 99: return 0n; // set_robust_list
+        case 226: { // mprotect
+          if (x0 & 4095) return B(E.INVAL);
+          this.mmapAlloc.protect(x0, x1, u32(a2));
+          return 0n;
+        }
         case 134: { // rt_sigaction(sig, act, oldact, sigsetsize)
           const sig = i32(a0), sigsetsize = Number(u64(a3));
           if (sigsetsize !== 8 || sig < 1 || sig > NSIG) return B(E.INVAL);
@@ -985,14 +1236,15 @@ export class LinuxHost {
           if (x0 & 4095) return B(E.INVAL);
           if (x2 <= MADV_WILLNEED || x2 === MADV_FREE) return 0n; // access hints and lazy MADV_FREE
           if (x2 !== MADV_DONTNEED) return B(E.INVAL);
-          const start = (x0 - MMAP_BASE) / 4096, pages = Math.ceil(x1 / 4096);
-          if (start < 0 || start + pages > this.anonymous.length ||
-              this.anonymous.subarray(start, start + pages).includes(0)) return B(E.INVAL);
+          const pages = Math.ceil(x1 / 4096);
+          if (pages > 0 && !this.mmapAlloc.isAnonymousRange(x0, pages * 4096)) return B(E.INVAL);
           u8.fill(0, x0, x0 + pages * 4096); return 0n;
         }
         case 101: { // nanosleep(req, rem)
           const ts = readTimespec(u8, dv, a0);
           if (typeof ts === "number") return B(ts);
+          if (this.parked) { const y = this.parked.poll(); if (y) return y; }
+          else if (this.pending.length) this.drainPending();
           const ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
           if (ms > 0 && this.o.sleep) this.o.sleep(ms);
           return 0n;
@@ -1004,6 +1256,8 @@ export class LinuxHost {
           if (flags & ~TIMER_ABSTIME) return B(E.INVAL);
           const ts = readTimespec(u8, dv, a2);
           if (typeof ts === "number") return B(ts);
+          if (this.parked) { const y = this.parked.poll(); if (y) return y; }
+          else if (this.pending.length) this.drainPending();
           let ms: number;
           if (flags & TIMER_ABSTIME) {
             const targetNs = ts.sec * 1_000_000_000n + ts.nsec;
@@ -1095,11 +1349,16 @@ export class LinuxHost {
         }
         case 174: case 175: case 176: case 177: return 0n; // getuid, geteuid, getgid, getegid
         case 214: { if (x0 >= this.brk0 && x0 <= BRK_LIMIT) { if (x0 > this.brkCur) { this.ensure(x0); this.u8.fill(0, this.brkCur, x0); } this.brkCur = x0; } return B(this.brkCur); } // brk
-        case 215: { if (x0 < MMAP_BASE) return 0n; const len = Math.ceil(x1 / 4096) * 4096; this.markPages(x0, len, false); if (!this.freeMaps.has(len)) this.freeMaps.set(len, []); this.freeMaps.get(len)!.push(x0); return 0n; } // munmap
+        case 215: { // munmap
+          if ((x0 & 4095) !== 0 || x1 <= 0) return B(E.INVAL);
+          this.mmapAlloc.unmap(x0, x1);
+          this.mmapTop = this.mmapAlloc.highestEnd();
+          return 0n;
+        }
         // mremap: libc falls back to mmap + copy. musl's pthread_getattr_np walks down the main stack
         // until the error is no longer ENOMEM, so pages below the stack have to report EFAULT.
         case 216: return B(x0 >= BRK_LIMIT && x0 < STACK_TOP - STACK_SIZE ? E.FAULT : E.NOMEM);
-        case 222: return B(this.mmap(x0, x1, x3, Number(BigInt.asIntN(32, a4)), Number(a5)));
+        case 222: return B(this.mmap(x0, x1, u32(a2), u32(a3), i32(a4), Number(u64(a5))));
         case 261: { // prlimit64
           const pid = i32(a0), res = u32(a1);
           if (pid !== 0 && pid !== 1) return B(E.SRCH);
@@ -1130,7 +1389,7 @@ export class LinuxHost {
   trap = (pc: bigint) => {
     if (pc === -1n) return this.parked?.poll();
     if (pc >> 62n === 1n) { this.o.onCoverage?.(Number(pc & 0xffffffffn)); return; }
-    const n = Number(pc); const l = this.loaded.find((l) => n >= l.base && n < l.hi);
+    const n = Number(pc); const l = this.loaded.find((l) => n >= l.lo && n < l.hi);
     throw new Error(`guest trap at 0x${pc.toString(16)}${l ? ` (${l.path}+0x${(n - l.base).toString(16)})` : ""}`);
   };
 
@@ -1142,7 +1401,6 @@ export class LinuxHost {
     const elf = this.o.elf; const edv = new DataView(elf.buffer, elf.byteOffset, elf.byteLength);
     const phoff = Number(edv.getBigUint64(32, true)), phent = edv.getUint16(54, true), phnum = edv.getUint16(56, true);
     let firstLoad: number | null = null;
-    let maxEnd = 0;
     for (let i = 0; i < phnum; i++) {
       const o = phoff + i * phent; if (edv.getUint32(o, true) !== 1) continue;
       const off = Number(edv.getBigUint64(o + 8, true)), va = Number(edv.getBigUint64(o + 16, true));
@@ -1157,9 +1415,9 @@ export class LinuxHost {
       this.ensure(va + msz);
       this.u8.fill(0, va, va + msz);
       this.u8.set(elf.subarray(off, off + fsz), va);
-      if (va + msz > maxEnd) maxEnd = va + msz;
+      if (va + msz > MMAP_BASE) this.mmapAlloc.mapFixed(va, msz, false, PROT_READ | PROT_WRITE | PROT_EXEC);
     }
-    if (maxEnd > this.mmapTop) this.mmapTop = Math.ceil(maxEnd / 4096) * 4096;
+    this.mmapTop = this.mmapAlloc.highestEnd();
     this.brk0 = this.brkCur = Math.ceil(this.o.meta.brk / 4096) * 4096;
     this.startStack(firstLoad! + phoff, phent, phnum, this.o.meta.entry, 0, this.o.meta.entry);
   }
@@ -1226,6 +1484,7 @@ export class LinuxHost {
             if (resume) { resume(); return; }
             const k = blocked.findIndex(b => b.timeout);
             if (k >= 0) { blocked.splice(k, 1)[0].resume(-110n); return; }
+            if (blocked.length === 0) { resolve(this.mainExitCode); return; }
             reject(new Fatal("All threads are waiting on futexes. No thread can make progress."));
           } catch (e) { reject(e); }
         };
@@ -1263,7 +1522,7 @@ export class LinuxHost {
   private onThrow(e: unknown): number {
     if (e instanceof GuestExit) return e.code;
     this.failure = String(e);
-    const where = (a: bigint) => { const n = Number(a); const l = this.loaded.find((l) => n >= l.base && n < l.hi); return `0x${a.toString(16)}${l ? ` (${l.path}+0x${(n - l.base).toString(16)})` : ""}`; };
+    const where = (a: bigint) => { const n = Number(a); const l = this.loaded.find((l) => n >= l.lo && n < l.hi); return `0x${a.toString(16)}${l ? ` (${l.path}+0x${(n - l.base).toString(16)})` : ""}`; };
     let msg = `[tiru] ${e}\n  pc=${where(this.getReg(100))} x30=${where(this.getReg(30))} sp=0x${this.getReg(31).toString(16)}\n`;
     if (this.o.regsOnTrap) msg += "  " + Array.from({ length: 31 }, (_, i) => `x${i}=${where(this.getReg(i))}`).join(" ") + "\n";
     const nt = this.o.fntrace ?? 0;
