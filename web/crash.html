@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crash Explorer: break SQLite with disk crashes · tiru</title>
+<meta name="description" content="Cut the power at every write and fsync an unmodified arm64 sqlite3 makes, then boot a fresh one on what survived. Runs in your browser.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Break unmodified arm64 SQLite with disk crashes, in your browser">
+<meta property="og:description" content="Cut the power at every write and fsync the real arm64 sqlite3 makes, then boot a fresh one on what survived. Every crash has a link that replays it exactly.">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Break unmodified arm64 SQLite with disk crashes, in your browser">
+<meta name="twitter:description" content="Cut the power at every write and fsync the real arm64 sqlite3 makes, then boot a fresh one on what survived. Every crash has a link that replays it exactly.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6f4f'/><text x='16' y='23' text-anchor='middle' font-family='monospace' font-size='20' font-weight='bold' fill='%23fff'>t</text></svg>">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="crash.css">
+<script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch {}</script>
+</head>
+<body>
+<header class="top"><div class="wrap bar">
+  <a class="brand" href="./">tiru</a>
+  <nav aria-label="Primary"><a href="./">Showcase</a><a href="crash.html" aria-current="page">Crash Explorer</a><a href="bomb.html">Binary Bomb</a><a href="try.html">Try your own</a></nav>
+  <button id="theme" class="ghost" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
+</div></header>
+
+<main class="wrap">
+  <h1>Break unmodified arm64 SQLite with disk crashes — in this tab.</h1>
+  <p class="intro">Alice sends Bob $250. We stop the disk at every write and <code>fsync</code> that transfer makes, then boot a
+    fresh <code>sqlite3</code> on whatever survived. It is the real Linux binary, translated to WebAssembly.</p>
+
+  <div class="presets" role="group" aria-label="Scenarios">
+    <button type="button" data-preset="off" aria-pressed="true">
+      <strong><code>synchronous=OFF</code></strong>
+      <span>Watch SQLite corrupt. Without <code>fsync</code>, the drive may write pages in any order.</span>
+    </button>
+    <button type="button" data-preset="full" aria-pressed="false">
+      <strong><code>synchronous=FULL</code></strong>
+      <span>The same transfer and the same faults, with <code>fsync</code> on. Nothing should break.</span>
+    </button>
+    <button type="button" data-preset="nobail" aria-pressed="false">
+      <strong>Missing <code>.bail on</code></strong>
+      <span>A real script bug: one failed write, the shell carries on, and $250 appears from nowhere.</span>
+    </button>
+  </div>
+
+  <section class="sweep" aria-labelledby="sweep-title">
+    <div class="sweep-head">
+      <h2 id="sweep-title">Every fault, one cell each</h2>
+      <div class="journal" id="journal" role="group" aria-label="Journal mode" hidden>
+        <button type="button" data-preset="full" aria-pressed="true">DELETE journal</button><button type="button" data-preset="wal" aria-pressed="false">WAL</button>
+      </div>
+      <button type="button" class="primary" id="run">Run fault sweep</button>
+    </div>
+    <ul class="stats">
+      <li><b id="n-branches">0</b><span>branches tested</span></li>
+      <li><b id="n-rate">–</b><span>branches per second</span></li>
+      <li class="corrupt"><b id="n-corrupt">0</b><span>corruptions caught</span></li>
+      <li class="violation"><b id="n-violation">0</b><span>atomicity violations</span></li>
+    </ul>
+    <p class="status" id="status" role="status">Ready.</p>
+    <div class="matrix" id="matrix"></div>
+    <p class="readout" id="readout"></p>
+    <ul class="legend" aria-label="Legend">
+      <li><i class="key pass"></i>atomic and intact</li>
+      <li><i class="key corrupt">×</i>corrupt</li>
+      <li><i class="key violation">!</i>invariant broken</li>
+      <li><i class="key na"></i>cannot happen</li>
+      <li class="letters"><b>W</b> write <b>S</b> fsync <b>T</b> truncate <b>D</b> delete <b>R</b> rename</li>
+    </ul>
+  </section>
+
+  <section id="inspector" class="inspector" aria-labelledby="i-title" tabindex="-1" hidden>
+    <div class="i-head">
+      <div>
+        <p class="badge" id="i-badge"></p>
+        <h2 id="i-title"></h2>
+        <p id="i-what"></p>
+      </div>
+      <div class="i-actions">
+        <button type="button" class="primary" id="copy">Copy Replay Link</button>
+        <button type="button" id="replay">Replay</button>
+      </div>
+    </div>
+    <p class="i-note" id="i-note" role="status"></p>
+    <div class="i-cols">
+      <div>
+        <h3>The system call</h3>
+        <pre class="code" id="i-call"></pre>
+        <h3>What reached the disk</h3>
+        <ol class="fates" id="i-fates" tabindex="0" aria-label="Storage operations up to the fault"></ol>
+      </div>
+      <div>
+        <h3>The next boot</h3>
+        <pre class="code" id="i-boot"></pre>
+        <h3>Recovered rows</h3>
+        <div class="tablewrap" id="i-rows"></div>
+        <dl class="facts">
+          <div><dt>Rows match the state</dt><dd id="i-state"></dd></div>
+          <div><dt>Exit status of the interrupted sqlite3</dt><dd id="i-exit"></dd></div>
+          <div><dt>MD5 of the post-crash disk</dt><dd id="i-disk"></dd></div>
+        </dl>
+        <div id="i-stderr-box"><h3>What the interrupted sqlite3 printed</h3><pre class="code" id="i-stderr"></pre></div>
+      </div>
+    </div>
+  </section>
+
+  <details class="editor" id="editor">
+    <summary>Edit the SQL</summary>
+    <form id="form">
+      <label for="e-setup">Setup <span>runs once, never interrupted</span></label>
+      <textarea id="e-setup" rows="11" spellcheck="false" maxlength="40000"></textarea>
+      <label for="e-sql">Workload <span>every storage call it makes is tested</span></label>
+      <textarea id="e-sql" rows="11" spellcheck="false" maxlength="40000"></textarea>
+      <label for="e-inv">Invariant <span>must give the same answer before, after, and following any fault</span></label>
+      <textarea id="e-inv" rows="2" spellcheck="false" maxlength="8000"></textarea>
+      <label for="e-rows">Rows to show <span>for the inspector only</span></label>
+      <textarea id="e-rows" rows="2" spellcheck="false" maxlength="8000"></textarea>
+      <div class="e-actions"><button class="primary">Sweep this SQL</button><button type="button" id="reset">Reset to preset</button></div>
+    </form>
+  </details>
+
+  <section class="model" aria-labelledby="model-title">
+    <h2 id="model-title">The disk we simulate</h2>
+    <dl>
+      <div><dt>Power loss</dt><dd>The machine stops before the call finishes. Writes that were never fsynced are gone.</dd></div>
+      <div><dt>Torn write</dt><dd>Everything earlier reached the disk. This write got halfway.</dd></div>
+      <div><dt>Reordered write</dt><dd>The drive did this write first, and lost the earlier ones that were never fsynced.</dd></div>
+      <div><dt>ENOSPC</dt><dd>The call returns “disk full” once. The program keeps running.</dd></div>
+      <div><dt>EIO</dt><dd>The call returns a hardware error once. The program keeps running.</dd></div>
+    </dl>
+    <p class="muted">A cell is corrupt when <code>PRAGMA integrity_check</code> reports anything but <code>ok</code>. It breaks the invariant
+      when the file is sound but the invariant query matches neither the state before the workload nor the state after it.
+      The model assumes <code>fsync</code> tells the truth and that renames and deletes are durable at once. A green matrix covers
+      these faults for this workload; it does not prove SQLite correct.</p>
+  </section>
+</main>
+<script type="module" src="crash.ts"></script>
+</body>
+</html>
