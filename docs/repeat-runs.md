@@ -72,7 +72,7 @@ Engine crashes, process-wide memory exhaustion and blocking native filesystem ca
 can still affect the daemon. A worker can be terminated in a Wasm loop. A synchronous
 native operation may delay its replacement. This is not a security sandbox.
 
-Each worker retains up to 24 compiled modules (128 MiB of Wasm and metadata before
+Each worker retains up to 64 compiled modules in an LRU cache (128 MiB of Wasm and metadata before
 compilation). Every run reads and hashes ELF contents including dynamically loaded
 libraries. The disk cache uses the normal TIRU_CACHE and TIRU_BIN settings and the
 translator size/mtime stamp. A cache miss translates a private copy. Avoid modifying
@@ -85,7 +85,9 @@ including queueing and translation (maximum 120 s), 768 MiB guest address limit
 (also accepts 256 or 512), 2 million syscalls, 8 MiB each for stdin, initial files and combined
 output, 32 MiB MemFs growth, 128 KiB request header and 64 MiB main ELF. Wasm code,
 tables, transient copies, the translator and host filesystem are outside guest memory
-accounting. The V8 old generation limit is 192 MiB per worker. No hard RSS limit.
+accounting. The V8 old generation limit is 384 MiB per worker. No hard RSS limit.
+Pass `cooperative: true` on a job (or in the socket header) to enable cooperative
+scheduling for static multi-threaded programs.
 
 ## Verification
 

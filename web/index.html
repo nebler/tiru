@@ -3,8 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>tiru: arm64 Linux binaries in WebAssembly</title>
-<meta name="description" content="Unmodified static arm64 Linux executables (sqlite3, jq, Lua, QuickJS), translated ahead of time to WebAssembly and running in this tab.">
+<title>tiru: unmodified arm64 Linux binaries in WebAssembly</title>
+<meta name="description" content="Run unmodified arm64 Linux binaries — static executables and dynamically linked Alpine .so libraries in your browser (plus static Go under Node) — at 4–9× unkernel's JIT speed on measured workloads, with zero crate dependencies and no LLVM.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="tiru: unmodified arm64 Linux binaries in WebAssembly">
+<meta property="og:description" content="Run unmodified static and dynamically linked Alpine (.so) arm64 Linux binaries in your browser (plus static Go under Node) at 4–9× unkernel's JIT speed on measured workloads. Zero crate dependencies, no LLVM.">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="tiru: unmodified arm64 Linux binaries in WebAssembly">
+<meta name="twitter:description" content="Run unmodified static and dynamically linked Alpine (.so) arm64 Linux binaries in your browser (plus static Go under Node) at 4–9× unkernel's JIT speed on measured workloads. Zero crate dependencies, no LLVM.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6f4f'/><text x='16' y='23' text-anchor='middle' font-family='monospace' font-size='20' font-weight='bold' fill='%23fff'>t</text></svg>">
 <link rel="stylesheet" href="style.css">
 <script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch {}</script>
@@ -12,8 +18,13 @@
 <body>
 <header class="top">
   <div class="wrap bar">
-    <a class="brand" href="#">tiru</a>
-    <nav><a href="try.html">Try your own</a><a href="#run">Run</a><a href="#check">Correctness</a><a href="#xlate">Translation</a><a href="#race">Race</a><a href="#limits">Limits</a></nav>
+    <a class="brand" href="./">tiru</a>
+    <nav aria-label="Primary">
+      <a href="./" aria-current="page">Showcase</a>
+      <a href="crash.html">Crash Explorer</a>
+      <a href="bomb.html">Binary Bomb</a>
+      <a href="try.html">Try your own</a>
+    </nav>
     <button id="theme" class="ghost" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
   </div>
 </header>
@@ -21,17 +32,41 @@
 <main>
 <section class="hero wrap">
   <p class="eyebrow">Ahead-of-time binary translation · arm64 Linux → WebAssembly</p>
-  <h1>These are the Linux binaries.<br>Not a port. Not an emulator.</h1>
-  <p class="lede">The programs below are <b>unmodified static arm64 Linux ELF executables</b>: a sqlite3 shell, the official
-    <code>jq-linux-arm64</code> release file from GitHub, Lua 5.4 and QuickJS. <b>tiru</b>, a dependency-free Rust translator,
-    decoded their machine code, recovered functions, control flow and jump tables, and emitted WebAssembly ahead of time.
-    A small TypeScript host answers their Linux system calls (about 60 of them). Their output matches native arm64 Linux byte for byte.</p>
+  <h1>Run unmodified arm64 Linux binaries.<br>Not a port. Not an emulator.</h1>
+  <p class="lede">Static executables and dynamically linked Alpine <code>.so</code> libraries in your browser (plus static Go binaries under Node) — translated ahead of time
+    from raw AArch64 machine code into WebAssembly by <b>tiru</b>, a zero-dependency Rust translator with no LLVM.
+    Runs at <b>4–9× unkernel's JIT speed</b> on the measured workloads below, matching native arm64 Linux byte for byte.</p>
   <ul class="stats" id="stats">
-    <li><b id="st-insns">815,030</b><span>arm64 instructions translated</span></li>
-    <li><b>8434 / 8434</b><span>differential checks pass (Node suite)</span></li>
-    <li><b id="st-tables">410</b><span>jump tables recovered, 0 unresolved</span></li>
-    <li><b>0</b><span>lines of their source code used</span></li>
+    <li><b>0</b><span>crate dependencies · no LLVM</span></li>
+    <li><b>8,434 / 8,434</b><span>differential checks + 130+ Rust unit tests</span></li>
+    <li><b>4–9×</b><span>faster than unkernel's JIT (measured)</span></li>
+    <li><b>Static + .so</b><span>in browser (plus static Go under Node)</span></li>
   </ul>
+  <div class="demos" aria-label="Featured interactive demos">
+    <a class="demo-card" href="crash.html">
+      <div class="demo-head"><span class="demo-kicker">01 · Storage</span><span class="demo-go" aria-hidden="true">Launch →</span></div>
+      <h3>SQLite Crash Explorer</h3>
+      <p>Inject disk crashes, torn writes, reordered writes &amp; <code>ENOSPC</code> into unmodified arm64 SQLite live — watch <code>synchronous=OFF</code> corrupt the B-tree.</p>
+    </a>
+    <a class="demo-card" href="bomb.html">
+      <div class="demo-head"><span class="demo-kicker">02 · Reverse Engineering</span><span class="demo-go" aria-hidden="true">Launch →</span></div>
+      <h3>AArch64 Binary Bomb</h3>
+      <p>Defuse a real 4-phase arm64 Linux binary with live A64↔Wasm disassembly &amp; Linux syscall timeline.</p>
+    </a>
+    <a class="demo-card" href="try.html">
+      <div class="demo-head"><span class="demo-kicker">03 · Bring Your Binary</span><span class="demo-go" aria-hidden="true">Launch →</span></div>
+      <h3>Drop Any Linux ELF</h3>
+      <p>Translate &amp; run your own static arm64 Linux executable client-side via our 870 KiB Wasm translator.</p>
+    </a>
+  </div>
+  <nav class="subnav" aria-label="On this page">
+    <span class="subnav-label">On this page</span>
+    <a href="#run">Live REPLs</a>
+    <a href="#check">Correctness</a>
+    <a href="#xlate">A64↔Wasm View</a>
+    <a href="#race">Emulator Race</a>
+    <a href="#limits">Honest Limits</a>
+  </nav>
 </section>
 
 <section id="run" class="wrap">
@@ -42,6 +77,7 @@
     <button type="button" role="tab" id="tab-jq" data-prog="jq" aria-selected="false" aria-controls="panel-jq" tabindex="-1">jq</button>
     <button type="button" role="tab" id="tab-lua" data-prog="lua" aria-selected="false" aria-controls="panel-lua" tabindex="-1">Lua</button>
     <button type="button" role="tab" id="tab-qjs" data-prog="qjs" aria-selected="false" aria-controls="panel-qjs" tabindex="-1">QuickJS</button>
+    <button type="button" role="tab" id="tab-alpine" data-prog="alpine" aria-selected="false" aria-controls="panel-alpine" tabindex="-1">Alpine (dynamic)</button>
   </div>
 
   <div class="panel" id="panel-sqlite3" role="tabpanel" aria-labelledby="tab-sqlite3" data-panel="sqlite3">
@@ -127,6 +163,25 @@
         <dl class="bin" data-bin="qjs"></dl>
       </div>
       <div class="termbox" data-term="qjs"></div>
+    </div>
+  </div>
+
+  <div class="panel" id="panel-alpine" role="tabpanel" aria-labelledby="tab-alpine" data-panel="alpine" hidden>
+    <div class="grid2">
+      <div class="side">
+        <h3>Alpine 3.22 Lua 5.4 (dynamically linked)</h3>
+        <p>Unmodified stock <b>Alpine Linux 3.22</b> arm64 binary (<code>/usr/bin/lua5.4</code>) with <code>PT_INTERP</code>.
+          Musl's real dynamic linker (<code>/lib/ld-musl-aarch64.so.1</code>) runs inside WebAssembly, resolves symlinks in <code>MemFs</code>,
+          and maps <code>liblua-5.4.so.0</code>, <code>libreadline.so.8</code> and <code>libncursesw.so.6</code> as separate PIC Wasm modules sharing one memory and indirect-call table.</p>
+        <div class="chips" data-for="alpine">
+          <button data-ex="print(_VERSION, 'from dynamic liblua-5.4.so.0')">version</button>
+          <button data-ex="local t = {} for i=1,8 do t[i] = i*i end print(table.concat(t, ', '))">squares</button>
+          <button data-ex="print(pcall(error, 'longjmp across .so boundary'))">cross-.so longjmp</button>
+          <button data-ex="local f = io.open('/etc/ld-musl-aarch64.path') print(f and f:read('*a') or 'none')">read /etc</button>
+        </div>
+        <dl class="bin" data-bin="alpine"></dl>
+      </div>
+      <div class="termbox" data-term="alpine"></div>
     </div>
   </div>
 </section>
@@ -220,17 +275,17 @@
   <div class="shead"><h2>Honest limits</h2></div>
   <div class="limits">
     <div><h3>What it cannot run</h3><ul>
-      <li><b>This site runs static executables.</b> Dynamic linking (musl <code>ld.so</code>, <code>dlopen</code>, C++ exceptions) works on the Node host, not in this browser showcase yet.</li>
+      <li><b>Single static executables on <code>try.html</code>; glibc <code>ld.so</code> is untested.</b> Musl dynamic linking (<code>ld-musl</code>, <code>.so</code> libraries, and <code>dlopen</code>) works in Node and the browser (see the Alpine tab above). Static Go binaries run under Node, but reserve more virtual address space than the browser worker's 512 MiB cap.</li>
       <li><b>Cooperative threads only, one process.</b> No <code>fork</code>, <code>exec</code>, <code>popen</code> or signal handlers; atomics are plain loads and stores.</li>
       <li><b>No JITs in the guest.</b> Code generated at run time cannot be translated ahead of time.</li>
       <li>Guest addresses are 32-bit; programs that tag high pointer bits break. SVE, MTE and MOPS are unsupported (glibc only picks them when the host advertises them; it does not).</li>
-      <li>The host is minimal: an in-memory file system here, no sockets, no <code>/proc</code>, deterministic <code>getrandom</code>, no shared <code>mmap</code>.</li>
+      <li>The host is minimal: an in-memory file system here, no sockets, no <code>/proc</code>, platform CSPRNG <code>getrandom</code> (opt-in deterministic), no shared <code>mmap</code>.</li>
     </ul></div>
     <div><h3>What it costs</h3><ul>
       <li><b>2–4× slower than the same program compiled from source to Wasm</b> on the same engine: sqlite3 1.9–2.4×, Lua 1.3–3.5×, QuickJS 2.5–3.9×, jq 2.8–4.5× (vs wasmtime).
         Guest registers cross calls through Wasm globals (the glue above); calling-convention recovery is the known fix, not built.</li>
       <li><b>3.7–5.9× native</b> in steady state, <b>4.7–6.3×</b> for a whole cold process including V8's compile (<code>tests/bench-baseline.md</code>, M4 Pro, 2026-12-11).</li>
-      <li><b>Modules are big</b>: 4–8× the source build's code section (sqlite3 5.7 MB, 1.5 MB gzipped). Large translated functions stay in V8's baseline tier during one long call, and Firefox's baseline is slower still; re-entering (as a REPL does) gets the optimised tier.</li>
+      <li><b>Modules are big</b>: 4–8× the source build's code section (sqlite3 5.15 MB, 1.59 MB gzipped). Large translated functions stay in V8's baseline tier during one long call, and Firefox's baseline is slower still; re-entering (as a REPL does) gets the optimised tier.</li>
     </ul></div>
   </div>
   <div class="tablewrap"><table class="data" id="bench">

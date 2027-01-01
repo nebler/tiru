@@ -223,10 +223,11 @@ the PIC mode.
   `dlclose` never frees arena space or table slots.
 - **Modules from foreign files are trusted to be what they claim**: the cache key is the file's sha256, but the
   host instantiates whatever the cache holds for that key.
-- **No lazy compilation of libraries**: a library is compiled by V8 when mapped, even if the program calls one
-  function of it.
-- **The browser path** (`host/memfs.ts`, `web/`) was not extended: it would need the translated modules shipped
-  with the page (there is no translator in the browser), but nothing in `host/core.ts` is Node-specific.
+- **Lazy compilation of libraries** is supported via `host/lazy.ts` (`tests/lazy-shlib.ts`): a mapped library's
+  Wasm module can be compiled and instantiated on first call into its address range rather than eagerly at `mmap`.
+- **Browser dynamic linking** is supported (`tests/browser-shlib.ts` and the Alpine tab on `web/index.html`):
+  `ld-musl`, shared libraries, and `dlopen` run in-browser over `MemFs`, including translating PIC `.so` modules
+  in-tab via `tiru.wasm`.
 - `ifunc` (`R_AARCH64_IRELATIVE`) in shared objects is untested (musl does not support it; glibc does).
 - glibc-based distributions: the design is libc-agnostic (glibc's `ld.so` is an ordinary ELF too) but only musl was
   tried.

@@ -4,6 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Run an arm64 Linux program · tiru</title>
+<meta name="description" content="Drop a static arm64 Linux ELF executable to translate it to WebAssembly client-side with tiru's 870 KiB Wasm translator and run it in this tab.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Run an arm64 Linux program · tiru">
+<meta property="og:description" content="Translate and run your own static arm64 Linux executable client-side in WebAssembly. Your files stay in this browser.">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Run an arm64 Linux program · tiru">
+<meta name="twitter:description" content="Translate and run your own static arm64 Linux executable client-side in WebAssembly. Your files stay in this browser.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6f4f'/><text x='16' y='23' text-anchor='middle' font-family='monospace' font-size='20' font-weight='bold' fill='%23fff'>t</text></svg>">
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="try.css">
@@ -12,8 +19,13 @@
 <body>
 <header class="top"><div class="wrap bar">
   <a class="brand" href="./">tiru</a>
-  <nav><a href="./">Showcase</a><a href="try.html" aria-current="page">Try your own</a></nav>
-  <button id="theme" class="ghost" aria-label="Toggle dark mode">◐</button>
+  <nav aria-label="Primary">
+    <a href="./">Showcase</a>
+    <a href="crash.html">Crash Explorer</a>
+    <a href="bomb.html">Binary Bomb</a>
+    <a href="try.html" aria-current="page">Try your own</a>
+  </nav>
+  <button id="theme" class="ghost" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
 </div></header>
 <main class="wrap">
   <p class="eyebrow">arm64 Linux → WebAssembly</p>

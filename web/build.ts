@@ -6,7 +6,7 @@
 // Run rustup target add wasm32-unknown-unknown once for the browser translator.
 // Needs target/release/tiru (cargo build --release), programs/bin/*.guest (programs/fetch.ts) and llvm-objdump /
 // llvm-strip (Homebrew llvm, or LLVM_BIN). unkernel (the emulator in the race panel) is copied from UNKERNEL_DIR
-// (default: jom's node_modules) when present; without it the race shows recorded numbers only.
+// (default: node_modules/unkernel) when present; without it the race shows recorded numbers only.
 //
 // Layout of out/site/:
 //   index.html style.css *.js host/*.js       the page and its modules (types stripped, imports rewritten to .js)
@@ -31,6 +31,9 @@ const site = path.join(root, "out", "site");
 const bin = process.env.TIRU_PROGRAMS ?? path.join(root, "programs", "bin");
 const tiru = path.join(root, "target", "release", "tiru");
 const pagesOnly = process.argv.includes("--pages");
+const alpineOnly = process.argv.includes("--alpine");
+const bombOnly = process.argv.includes("--bomb");
+const alpineRoot = process.env.TIRU_ALPINE ?? path.join(root, "programs", "alpine", "root");
 const T = (...p: string[]) => path.join(root, "tests", ...p);
 const log = (s: string) => console.log(s);
 
@@ -41,16 +44,49 @@ function tool(name: string): string {
   const dirs = [process.env.LLVM_BIN, ...(fs.existsSync("/opt/homebrew/opt") ? fs.readdirSync("/opt/homebrew/opt").filter((d) => d.startsWith("llvm")).sort().reverse().map((d) => `/opt/homebrew/opt/${d}/bin`) : [])];
   return dirs.filter(Boolean).map((d) => path.join(d!, name)).find((p) => fs.existsSync(p)) ?? name;
 }
-const run = (cmd: string, args: string[]) => { const r = spawnSync(cmd, args, { maxBuffer: 1 << 30 }); if (r.status !== 0) throw new Error(`${cmd} ${args.join(" ")}: ${r.stderr}`); return r.stdout; };
+function findZig(): string | null {
+  if (process.env.ZIG && fs.existsSync(process.env.ZIG)) return process.env.ZIG;
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    if (!dir) continue;
+    const p = path.join(dir, "zig");
+    if (fs.existsSync(p)) return p;
+  }
+  const home = process.env.HOME;
+  if (home) {
+    const p = path.join(home, ".local", "share", "zig-0.16.0", "zig");
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+const run = (cmd: string, args: string[], env?: NodeJS.ProcessEnv) => { const r = spawnSync(cmd, args, { maxBuffer: 1 << 30, env: env ? { ...process.env, ...env } : process.env }); if (r.status !== 0) throw new Error(`${cmd} ${args.join(" ")}: ${r.stderr}`); return r.stdout; };
 
 // ------------------------------------------------------------------ pages
-function hashDir(h: crypto.Hash, dir: string, prefix: string) {
+function stripTimings(obj: Record<string, unknown>): Record<string, unknown> {
+  for (const k of Object.keys(obj)) {
+    if (k.startsWith("ms_")) delete obj[k];
+  }
+  if (obj.page && typeof obj.page === "object") {
+    delete (obj.page as Record<string, unknown>).translateMs;
+  }
+  return obj;
+}
+
+function hashDir(h: crypto.Hash, dir: string, prefix: string, stripJsonTimings = false) {
   if (!fs.existsSync(dir)) return;
   for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const p = path.join(dir, e.name);
     const rel = `${prefix}/${e.name}`;
-    if (e.isDirectory()) hashDir(h, p, rel);
-    else { h.update(rel); h.update(fs.readFileSync(p)); }
+    if (e.isDirectory()) hashDir(h, p, rel, stripJsonTimings);
+    else {
+      h.update(rel);
+      if (stripJsonTimings && e.name.endsWith(".json")) {
+        const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) stripTimings(parsed);
+        h.update(JSON.stringify(parsed));
+      } else {
+        h.update(fs.readFileSync(p));
+      }
+    }
   }
 }
 
@@ -66,8 +102,7 @@ function computeBuildHash(): string {
   for (const prog of Object.keys(PROGRAMS)) {
     const metaPath = path.join(site, "data", prog, "meta.json");
     if (fs.existsSync(metaPath)) {
-      const m = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-      if (m.page) delete m.page.translateMs; // exclude non-deterministic timing from build hash
+      const m = stripTimings(JSON.parse(fs.readFileSync(metaPath, "utf8")));
       h.update(`${prog}/meta.json`); h.update(JSON.stringify(m));
     }
     for (const rel of ["prog.wasm", "prog.elf"]) {
@@ -83,6 +118,8 @@ function computeBuildHash(): string {
     h.update(sampleDbSql(false).sql);
   }
   hashDir(h, path.join(site, "data", "tests"), "data/tests");
+  hashDir(h, path.join(site, "data", "alpine"), "data/alpine", true);
+  hashDir(h, path.join(site, "data", "bomb"), "data/bomb", true);
   hashDir(h, path.join(site, "vendor", "unkernel"), "vendor/unkernel");
   const tiruWasm = path.join(site, "tiru.wasm");
   if (fs.existsSync(tiruWasm)) { h.update("tiru.wasm"); h.update(fs.readFileSync(tiruWasm)); }
@@ -92,6 +129,7 @@ function computeBuildHash(): string {
 function buildPages(buildHash: string) {
   fs.mkdirSync(path.join(site, "host"), { recursive: true });
   for (const f of fs.readdirSync(site)) if (/\.(js|html|css)$/.test(f)) fs.rmSync(path.join(site, f));
+  const hasAlpine = fs.existsSync(path.join(site, "data", "alpine", "lua5.4", "bundle.json"));
   const rewrite = (src: string) => src
     .replace(/(["'])\.\.\/host\/([\w-]+)\.ts\1/g, `$1./host/$2.js?v=${buildHash}$1`)
     .replace(/(["'])\.\/([\w-]+)\.ts\1/g, `$1./$2.js?v=${buildHash}$1`);
@@ -100,13 +138,16 @@ function buildPages(buildHash: string) {
     const p = path.join(root, "web", f);
     if (f.endsWith(".ts") && !["build.ts", "serve.ts", "check.ts"].includes(f)) strip(p, path.join(site, f.replace(/\.ts$/, ".js")));
     else if (f.endsWith(".html")) {
-      const html = fs.readFileSync(p, "utf8")
-        .replace(/src="([\w-]+)\.ts"/g, `src="$1.js?v=${buildHash}"`)
-        .replace(/href="([\w-]+\.css)"/g, `href="$1?v=${buildHash}"`);
+      let html = fs.readFileSync(p, "utf8")
+        .replace(/src="(?:\.\/)?([\w-]+)\.ts"/g, `src="$1.js?v=${buildHash}"`)
+        .replace(/href="(?:\.\/)?([\w-]+\.css)"/g, `href="$1?v=${buildHash}"`);
+      if (!hasAlpine && f === "index.html") {
+        html = html.replace('id="tab-alpine"', 'id="tab-alpine" hidden');
+      }
       fs.writeFileSync(path.join(site, f), html);
     } else if (/\.(css|svg)$/.test(f)) fs.copyFileSync(p, path.join(site, f));
   }
-  for (const f of ["abi.ts", "arena.ts", "core.ts", "memfs.ts"]) strip(path.join(root, "host", f), path.join(site, "host", f.replace(/\.ts$/, ".js")));
+  for (const f of ["abi.ts", "arena.ts", "core.ts", "lazy.ts", "memfs.ts"]) strip(path.join(root, "host", f), path.join(site, "host", f.replace(/\.ts$/, ".js")));
   fs.writeFileSync(path.join(site, "version.js"), `export const BUILD_HASH = "${buildHash}";\n`);
   fs.writeFileSync(
     path.join(site, "_headers"),
@@ -134,6 +175,7 @@ function buildProgram(name: string) {
   const stats = run(tiru, [elf, "-o", path.join(out, "prog.wasm"), "--map", mapFile]);
   const ms = performance.now() - t0;
   const meta = JSON.parse(stats.toString());
+  meta.file = `programs/bin/${name}.guest`;
   const elfBytes = fs.readFileSync(elf);
   meta.page = {
     elfBytes: elfBytes.length, elfSha256: crypto.createHash("sha256").update(elfBytes).digest("hex"), translateMs: Math.round(ms),
@@ -241,6 +283,223 @@ function buildSampleDb() {
   log(`sample database: ${rowCount} functions, ${fs.statSync(path.join(dir, "tiru.db")).size} bytes (written by translated sqlite3)`);
 }
 
+// ------------------------------------------------------------------ dynamic Alpine bundles (ld-musl + .so PIC modules)
+interface AlpineBundleSpec {
+  id: string;
+  title: string;
+  exe: string;
+  /** guest paths of ELF files to include; optional `preload: false` tests on-demand fetching (e.g. dlopen) */
+  files: (string | { path: string; preload?: boolean })[];
+  symlinks: Record<string, string>;
+}
+
+const ALPINE_BUNDLES: AlpineBundleSpec[] = [
+  {
+    id: "lua5.4",
+    title: "Alpine 3.22 Lua 5.4 (dynamic)",
+    exe: "/usr/bin/lua5.4",
+    files: [
+      "/usr/bin/lua5.4",
+      "/lib/ld-musl-aarch64.so.1",
+      "/usr/lib/lua5.4/liblua-5.4.so.0.0.0",
+      { path: "/usr/lib/libreadline.so.8.2", preload: false },
+      { path: "/usr/lib/libncursesw.so.6.5", preload: false },
+    ],
+    symlinks: {
+      "/lib/libc.musl-aarch64.so.1": "ld-musl-aarch64.so.1",
+      "/usr/lib/liblua-5.4.so.0": "lua5.4/liblua-5.4.so.0",
+      "/usr/lib/lua5.4/liblua-5.4.so.0": "liblua-5.4.so.0.0.0",
+      "/usr/lib/libreadline.so.8": "libreadline.so.8.2",
+      "/usr/lib/libncursesw.so.6": "libncursesw.so.6.5",
+    },
+  },
+  {
+    id: "jq",
+    title: "Alpine 3.22 jq 1.8.2 (dynamic)",
+    exe: "/usr/bin/jq",
+    files: [
+      "/usr/bin/jq",
+      "/lib/ld-musl-aarch64.so.1",
+      "/usr/lib/libjq.so.1.0.4",
+      { path: "/usr/lib/libonig.so.5.5.0", preload: false },
+    ],
+    symlinks: {
+      "/lib/libc.musl-aarch64.so.1": "ld-musl-aarch64.so.1",
+      "/usr/lib/libjq.so.1": "libjq.so.1.0.4",
+      "/usr/lib/libonig.so.5": "libonig.so.5.5.0",
+    },
+  },
+  {
+    id: "demo",
+    title: "Dynamic linking & dlopen demo",
+    exe: "/usr/local/bin/demo",
+    files: [
+      "/usr/local/bin/demo",
+      "/lib/ld-musl-aarch64.so.1",
+      "/usr/local/lib/libdemo.so",
+      { path: "/usr/local/lib/libplugin.so", preload: false },
+    ],
+    symlinks: {
+      "/lib/libc.musl-aarch64.so.1": "ld-musl-aarch64.so.1",
+    },
+  },
+];
+
+function buildAlpine() {
+  const outRoot = path.join(site, "data", "alpine");
+  fs.rmSync(outRoot, { recursive: true, force: true });
+  if (!fs.existsSync(path.join(alpineRoot, "lib", "ld-musl-aarch64.so.1"))) {
+    log("programs/alpine/root not found: skipping browser dynamic-linking bundles");
+    return;
+  }
+  const elfDir = path.join(outRoot, "elfs");
+  const modDir = path.join(outRoot, "mods");
+  fs.mkdirSync(elfDir, { recursive: true });
+  fs.mkdirSync(modDir, { recursive: true });
+
+  const ldPathFile = path.join(alpineRoot, "etc", "ld-musl-aarch64.path");
+  const ldPathText = fs.existsSync(ldPathFile) ? fs.readFileSync(ldPathFile, "utf8") : "/lib:/usr/local/lib:/usr/lib\n";
+
+  // Deduplicate ELFs and translated PIC modules by content sha256 across bundles.
+  const built = new Map<string, { id: string; sha256: string; elfBytes: number; wasmBytes: number; insns: number; funcs: number }>();
+  const ensureElf = (guestPath: string) => {
+    const src = path.join(alpineRoot, guestPath.replace(/^\/+/, ""));
+    const bytes = fs.readFileSync(src);
+    const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+    let rec = built.get(sha256);
+    if (!rec) {
+      const id = sha256.slice(0, 16);
+      const elfOut = path.join(elfDir, `${id}.elf`);
+      const wasmOut = path.join(modDir, `${id}.wasm`);
+      const jsonOut = path.join(modDir, `${id}.json`);
+      fs.writeFileSync(elfOut, bytes);
+      const stats = run(tiru, [src, "-o", wasmOut]);
+      const meta = JSON.parse(stats.toString());
+      meta.file = guestPath;
+      fs.writeFileSync(jsonOut, JSON.stringify(meta));
+      rec = {
+        id,
+        sha256,
+        elfBytes: bytes.length,
+        wasmBytes: fs.statSync(wasmOut).size,
+        insns: meta.reachable_insns ?? 0,
+        funcs: meta.funcs ?? 0,
+      };
+      built.set(sha256, rec);
+    }
+    return rec;
+  };
+
+  for (const spec of ALPINE_BUNDLES) {
+    const missing = spec.files.some((f) => !fs.existsSync(path.join(alpineRoot, (typeof f === "string" ? f : f.path).replace(/^\/+/, ""))));
+    if (missing) { log(`alpine/${spec.id}: skipped (missing files in programs/alpine/root)`); continue; }
+    const bdir = path.join(outRoot, spec.id);
+    fs.mkdirSync(bdir, { recursive: true });
+    const files: Record<string, { elf: string; wasm: string; meta: string; elfBytes: number; wasmBytes: number; sha256: string; preload?: boolean }> = {};
+    let totalElfBytes = 0, totalWasmBytes = 0, totalInsns = 0, totalFuncs = 0;
+    for (const item of spec.files) {
+      const gp = typeof item === "string" ? item : item.path;
+      const preload = typeof item === "string" ? true : item.preload !== false;
+      const rec = ensureElf(gp);
+      files[gp] = {
+        elf: `../elfs/${rec.id}.elf`,
+        wasm: `../mods/${rec.id}.wasm`,
+        meta: `../mods/${rec.id}.json`,
+        elfBytes: rec.elfBytes,
+        wasmBytes: rec.wasmBytes,
+        sha256: rec.sha256,
+        ...(preload ? {} : { preload: false }),
+      };
+      totalElfBytes += rec.elfBytes;
+      totalWasmBytes += rec.wasmBytes;
+      totalInsns += rec.insns;
+      totalFuncs += rec.funcs;
+    }
+    const exeSrc = path.join(alpineRoot, spec.exe.replace(/^\/+/, ""));
+    const bundle = {
+      prog: `alpine/${spec.id}`,
+      exe: spec.exe,
+      files,
+      symlinks: spec.symlinks,
+      textFiles: { "/etc/ld-musl-aarch64.path": ldPathText },
+      page: {
+        title: spec.title,
+        file: run("file", ["-b", exeSrc]).toString().trim(),
+        totalElfBytes,
+        totalWasmBytes,
+        totalInsns,
+        totalFuncs,
+        libCount: spec.files.length - 1,
+      },
+    };
+    fs.writeFileSync(path.join(bdir, "bundle.json"), JSON.stringify(bundle, null, 2));
+    log(`alpine/${spec.id}: ${spec.files.length} ELFs, ${totalInsns} insns, ${(totalWasmBytes / 1e6).toFixed(2)} MB wasm`);
+  }
+}
+
+function buildBomb() {
+  const src = path.join(root, "programs", "bomb", "bomb.c");
+  const out = path.join(site, "data", "bomb");
+  fs.rmSync(out, { recursive: true, force: true });
+  if (!fs.existsSync(src)) {
+    log("programs/bomb/bomb.c not found: skipping binary bomb");
+    return;
+  }
+  const zig = findZig();
+  if (!zig) {
+    log("zig not found: skipping binary bomb");
+    return;
+  }
+  fs.mkdirSync(out, { recursive: true });
+  const tmpElf = path.join(out, "bomb.unstripped.elf");
+  const mapFile = path.join(out, "map.full.json");
+  try {
+    run(zig, ["cc", "-target", "aarch64-linux-musl", "-O2", "-static", "-o", tmpElf, src]);
+    const t0 = performance.now();
+    const stats = run(tiru, [tmpElf, "-o", path.join(out, "prog.wasm"), "--map", mapFile]);
+    const ms = performance.now() - t0;
+    const meta = JSON.parse(stats.toString());
+    meta.file = "programs/bomb/bomb.elf";
+    const wasmBytes = fs.statSync(path.join(out, "prog.wasm")).size;
+    const strippedPath = path.join(out, "prog.elf");
+    run(tool("llvm-strip"), ["-o", strippedPath, tmpElf]);
+    const strippedBuf = fs.readFileSync(strippedPath);
+    const fileDesc = run("file", ["-b", strippedPath]).toString().trim();
+
+    const dis = new Map<number, string>();
+    const txt = run(tool("llvm-objdump"), ["-d", "--no-show-raw-insn", "--print-imm-hex", tmpElf]).toString();
+    for (const line of txt.split("\n")) {
+      const m = /^\s*([0-9a-f]+):\s+(.*)$/.exec(line);
+      if (m) dis.set(parseInt(m[1], 16), m[2].replace(/\s+/g, " ").replace(/ \/\/ =.*$/, "").trim());
+    }
+
+    const map: { funcs: MapFunc[] } = JSON.parse(fs.readFileSync(mapFile, "utf8"));
+    const funcs = map.funcs.map((f) => {
+      const pcs = [...new Set(f.pairs.filter((_, i) => i % 2 === 0))].sort((a, b) => a - b);
+      const ins: [number, string][] = pcs.map((r) => [r, dis.get(f.entry + r) ?? "?"]);
+      return {
+        idx: f.idx, entry: f.entry, name: f.name, start: f.start, end: f.end,
+        blocks: f.blocks, pairs: f.pairs, spans: f.spans, bb: f.bb, jt: f.jt,
+        irr: f.irr, dispatch: f.dispatch, ins,
+      };
+    });
+    fs.writeFileSync(path.join(out, "map.json"), JSON.stringify({ funcs }));
+    meta.page = {
+      elfBytes: strippedBuf.length,
+      elfSha256: crypto.createHash("sha256").update(strippedBuf).digest("hex"),
+      strippedBytes: strippedBuf.length,
+      wasmBytes,
+      translateMs: Math.round(ms),
+      file: fileDesc,
+    };
+    fs.writeFileSync(path.join(out, "meta.json"), JSON.stringify(meta));
+    log(`bomb: ${meta.reachable_insns} insns, ${funcs.length} funcs, ${(wasmBytes / 1e3).toFixed(1)} KB wasm`);
+  } finally {
+    fs.rmSync(mapFile, { force: true });
+    fs.rmSync(tmpElf, { force: true });
+  }
+}
+
 function copyUnkernel() {
   const src = process.env.UNKERNEL_DIR ?? path.join(root, "node_modules", "unkernel");
   const dst = path.join(site, "vendor", "unkernel");
@@ -254,12 +513,23 @@ function copyUnkernel() {
 }
 
 fs.mkdirSync(site, { recursive: true });
-if (!pagesOnly) {
+if (alpineOnly) {
   if (!fs.existsSync(tiru)) { console.error("target/release/tiru missing: cargo build --release"); process.exit(1); }
+  buildAlpine();
+} else if (bombOnly) {
+  if (!fs.existsSync(tiru)) { console.error("target/release/tiru missing: cargo build --release"); process.exit(1); }
+  buildBomb();
+} else if (!pagesOnly) {
+  if (!fs.existsSync(tiru)) { console.error("target/release/tiru missing: cargo build --release"); process.exit(1); }
+  const remap = [`--remap-path-prefix=${root}=.`];
+  if (process.env.HOME) remap.push(`--remap-path-prefix=${process.env.HOME}=~`);
+  const rustflags = [process.env.RUSTFLAGS, ...remap].filter(Boolean).join(" ");
   run("cargo", ["rustc", "-j", "4", "-p", "tiru", "--bin", "tiru", "--release", "--target", "wasm32-unknown-unknown", "--",
-    "-C", "link-arg=-zstack-size=8388608", "-C", "link-arg=--max-memory=536870912", "-C", "strip=debuginfo"]);
+    "-C", "link-arg=-zstack-size=8388608", "-C", "link-arg=--max-memory=536870912", "-C", "strip=debuginfo"], { RUSTFLAGS: rustflags });
   fs.copyFileSync(path.join(process.env.CARGO_TARGET_DIR ?? path.join(root, "target"), "wasm32-unknown-unknown/release/tiru.wasm"), path.join(site, "tiru.wasm"));
   for (const p of Object.keys(PROGRAMS)) buildProgram(p);
+  buildAlpine();
+  buildBomb();
   buildTests();
   buildSampleDb();
   copyUnkernel();

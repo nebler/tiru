@@ -44,6 +44,21 @@ const ok = (name: string, cond: boolean, detail = "") => { console.log(`${cond ?
 const T = 120_000;
 
 const hasUnkernel = fs.existsSync(path.join(root, "out", "site", "vendor", "unkernel", "web.mjs"));
+const hasAlpine = fs.existsSync(path.join(root, "out", "site", "data", "alpine", "lua5.4", "bundle.json"));
+
+const LOCAL_HOME_NEEDLE = Buffer.from("/" + "Users/");
+
+function findLocalPathLeaks(dir: string, leaks: string[] = []): string[] {
+  if (!fs.existsSync(dir)) return leaks;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) findLocalPathLeaks(p, leaks);
+    else if (e.isFile()) {
+      if (fs.readFileSync(p).includes(LOCAL_HOME_NEEDLE)) leaks.push(path.relative(root, p));
+    }
+  }
+  return leaks;
+}
 
 async function newPage(q = "", opts: any = {}, baseUrl = base) {
   const { allowConsoleErrors = false, ...ctxOpts } = opts;
@@ -88,6 +103,8 @@ async function checkLocal() {
   const requests: string[] = [];
   p.on("request", (r: any) => requests.push(r.method() + " " + r.url()));
   await p.goto(base + "try.html");
+  const tryNav = await p.evaluate(() => [...document.querySelectorAll("header nav a")].map((a) => a.getAttribute("href")));
+  ok("try.html unified 4-page nav", JSON.stringify(tryNav) === JSON.stringify(["./", "crash.html", "bomb.html", "try.html"]), JSON.stringify(tryNav));
   const done = () => p.waitForFunction(() => /^(Exit |Stopped)/.test(document.querySelector("#status")!.textContent!), null, { timeout: 40000 });
   const result = () => p.textContent(".term");
   const file = (name: string, buffer: Buffer) => ({ name, buffer, mimeType: "application/octet-stream" });
@@ -182,10 +199,18 @@ async function checkLocal() {
 }
 
 try {
+  // --- static deployment hygiene: zero local macOS home paths anywhere in out/site/
+  const leaks = findLocalPathLeaks(path.join(root, "out", "site"));
+  ok("zero local home paths in out/site/", leaks.length === 0, leaks.join(", "));
+
   await checkLocal();
-  // --- the four programs, worker + Atomics (cross-origin isolated)
+  // --- the four programs + Alpine dynamic tab, worker + Atomics (cross-origin isolated)
   const page = await newPage();
   ok("cross-origin isolated", await page.evaluate(() => globalThis.crossOriginIsolated));
+  const navHrefs = await page.evaluate(() => [...document.querySelectorAll("header nav a")].map((a) => a.getAttribute("href")));
+  ok("unified 4-page header nav", JSON.stringify(navHrefs) === JSON.stringify(["./", "crash.html", "bomb.html", "try.html"]), JSON.stringify(navHrefs));
+  const demoHrefs = await page.evaluate(() => [...document.querySelectorAll(".demos a.demo-card")].map((a) => a.getAttribute("href")));
+  ok("featured demos strip", JSON.stringify(demoHrefs) === JSON.stringify(["crash.html", "bomb.html", "try.html"]), JSON.stringify(demoHrefs));
   // the sample database holds one row per Wasm function of the four programs (web/build.ts): expect the sum the
   // address-map indexes give (it changes with the translator, e.g. loop functions repeat their loop's instructions)
   const insns = ["sqlite3", "jq", "lua", "qjs"].reduce((s, n) => s + (JSON.parse(fs.readFileSync(path.join(root, "out", "site", "data", n, "map", "index.json"), "utf8")) as number[][]).reduce((t, r) => t + r[3], 0), 0);
@@ -194,6 +219,11 @@ try {
   await repl(page, "lua", "print(string.format('%a', 0.1), pcall(error, 'x', 0), 6 * 7)", "0x1.999999999999ap-4\tfalse\t42");
   await repl(page, "qjs", "[1, 2, 3].map(x => x ** 2).join('|') + ' ' + 2n ** 64n", "1|4|9 18446744073709551616");
   if (shots) await page.locator("#run").screenshot({ path: path.join(shotDir, `run-qjs-${which}.png`) });
+  if (hasAlpine) {
+    await repl(page, "alpine", "print(_VERSION, pcall(error, 'dyn'))", "Lua 5.4\tfalse\tdyn");
+    const alpineLibs = await page.textContent("[data-alpine-libs]");
+    ok("alpine dynamic libs reported", !!alpineLibs && alpineLibs.includes("liblua-5.4.so.0"), alpineLibs ?? "");
+  }
   await page.click('[data-prog="jq"]');
   await page.waitForFunction(() => (globalThis as any).showcase.jq?.runs >= 1, null, { timeout: T });
   await page.fill("#jq-filter", '[.[] | select(.name | test("^s")) | .name] | first');
@@ -320,13 +350,97 @@ try {
   await pErr.close();
 
   // --- regression: --no-isolation does not link #mode-switch to ?stdin=worker
+  // --- regression: non-isolated browser without JSPI shows graceful REPL fallback & still runs jq
   const noIso = await startServer(["--no-isolation"]);
   try {
     const pNoIso = await newPage("", {}, noIso.base);
     const hasHref = await pNoIso.evaluate(() => document.querySelector("#mode-switch")!.hasAttribute("href"));
     ok("non-isolated mode-switch has no worker href", !hasHref);
     await pNoIso.close();
+
+    const pFallback = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const fbErrors: string[] = [];
+    pFallback.on("pageerror", (e: Error) => fbErrors.push(`pageerror: ${e.message}`));
+    pFallback.on("console", (msg: any) => {
+      if (msg.type() !== "error") return;
+      const loc = msg.location()?.url ?? "";
+      if (!hasUnkernel && loc.includes("vendor/unkernel/")) return;
+      fbErrors.push(`console: ${msg.text()}`);
+    });
+    await pFallback.addInitScript(() => { try { delete (WebAssembly as any).Suspending; } catch {} });
+    await pFallback.goto(noIso.base);
+    await pFallback.waitForFunction(() => (globalThis as any).showcase?.ready, null, { timeout: T });
+    const fbState = await pFallback.evaluate(() => {
+      const meta = document.querySelector('[data-term="sqlite3"] .meta');
+      const links = [...(meta?.querySelectorAll("a") ?? [])].map((a) => a.getAttribute("href"));
+      return {
+        unsupported: Boolean((globalThis as any).showcase?.repl?.sqlite3?.unsupported),
+        hasJqBtn: Boolean(meta?.querySelector("[data-open-jq]")),
+        links,
+      };
+    });
+    ok("non-isolated no-JSPI REPL fallback is graceful", fbErrors.length === 0 && fbState.unsupported && fbState.hasJqBtn && JSON.stringify(fbState.links) === JSON.stringify(["crash.html", "bomb.html", "try.html"]), JSON.stringify({ fbErrors, fbState }));
+    await pFallback.click('[data-term="sqlite3"] [data-open-jq]');
+    await pFallback.waitForFunction(() => (globalThis as any).showcase.jq?.runs >= 1, null, { timeout: T });
+    const fbJq = await pFallback.evaluate(() => (globalThis as any).showcase.jq.last);
+    ok("jq playground works without COOP/COEP or JSPI", fbErrors.length === 0 && fbJq?.code === 0, JSON.stringify(fbJq));
+    await pFallback.close();
   } finally { noIso.proc.kill(); }
+
+  // --- optional sibling pages: crash.html and bomb.html (verified automatically once merged)
+  if (fs.existsSync(path.join(root, "out", "site", "crash.html"))) {
+    const pCrash = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errs: string[] = [];
+    pCrash.on("pageerror", (e: Error) => errs.push(`pageerror: ${e.message}`));
+    pCrash.on("console", (msg: any) => {
+      if (msg.type() === "error") errs.push(`console: ${msg.text()}`);
+    });
+    await pCrash.goto(base + "crash.html");
+    await pCrash.waitForFunction(() => {
+      const btn = document.querySelector("#run")?.textContent?.trim();
+      const branches = document.querySelector("#n-branches")?.textContent?.trim();
+      return btn === "Run fault sweep" && !!branches && branches !== "0";
+    }, null, { timeout: T });
+    const crashState = await pCrash.evaluate(() => ({
+      statusErr: document.querySelector("#status")?.classList.contains("err") ?? false,
+      statusText: document.querySelector("#status")?.textContent?.trim() ?? "",
+      branches: Number(document.querySelector("#n-branches")?.textContent?.trim() ?? "0"),
+      corrupt: Number(document.querySelector("#n-corrupt")?.textContent?.trim() ?? "0"),
+    }));
+    ok("crash.html sweep completes cleanly with corruption observed", errs.length === 0 && !crashState.statusErr && crashState.corrupt > 0, JSON.stringify({ errs, crashState }));
+    await pCrash.close();
+  }
+  if (fs.existsSync(path.join(root, "out", "site", "bomb.html"))) {
+    const pBomb = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errs: string[] = [];
+    pBomb.on("pageerror", (e: Error) => errs.push(`pageerror: ${e.message}`));
+    pBomb.on("console", (msg: any) => {
+      if (msg.type() === "error") errs.push(`console: ${msg.text()}`);
+    });
+    await pBomb.goto(base + "bomb.html");
+    await pBomb.waitForFunction(() => (globalThis as any).bomb?.ready === true, null, { timeout: T });
+    ok("bomb.html loads and boots ready with zero errors", errs.length === 0, errs.join("; "));
+    await pBomb.close();
+  }
+
+  // --- mobile header nav fits all 4 links at 390 px without clipping
+  {
+    const pMob = await newPage("", { viewport: { width: 390, height: 844 } });
+    const mob = await pMob.evaluate(() => {
+      const links = [...document.querySelectorAll<HTMLElement>("header nav a")];
+      const rects = links.map((a) => {
+        const r = a.getBoundingClientRect();
+        return { text: a.textContent?.trim(), left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) };
+      });
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        allVisible: rects.length === 4 && rects.every((r) => r.left >= 0 && r.right <= 390 && r.width > 0),
+        rects,
+      };
+    });
+    ok("mobile 390px header shows all 4 nav links unclipped", mob.scrollWidth <= 390 && mob.allVisible, JSON.stringify(mob));
+    await pMob.close();
+  }
 
   if (shots) {
     // phone width, dark

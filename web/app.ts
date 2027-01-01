@@ -11,7 +11,9 @@ const $ = <T extends HTMLElement = HTMLElement>(s: string, r: ParentNode = docum
 const $$ = (s: string, r: ParentNode = document) => [...r.querySelectorAll(s)] as HTMLElement[];
 const g = globalThis as any;
 g.showcase = { repl: {}, checks: {} };
-const VALID_PROGS = new Set(["sqlite3", "jq", "lua", "qjs"]);
+const alpineTab = $("#tab-alpine");
+const hasAlpine = !!alpineTab && !alpineTab.hidden;
+const VALID_PROGS = new Set(["sqlite3", "jq", "lua", "qjs", ...(hasAlpine ? ["alpine"] : [])]);
 const esc = (s: string) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
 const metas = new Map<string, Promise<any>>();
 const meta = (p: string) => {
@@ -29,26 +31,64 @@ const ms = (x: number) => (x >= 1000 ? `${(x / 1000).toFixed(2)} s` : `${x.toFix
 import "./theme.ts";
 
 // ---------------------------------------------------------------- stdin mode
-$("#mode").textContent = stdinMode === "worker" ? "Worker + Atomics.wait" : "JSPI on the main thread";
+const hasJspi = typeof (WebAssembly as any).Suspending === "function";
+const canInteractiveRepl = stdinMode === "worker"
+  ? (Boolean(globalThis.crossOriginIsolated) && typeof SharedArrayBuffer !== "undefined")
+  : hasJspi;
+
 const sw = $<HTMLAnchorElement>("#mode-switch");
-if (stdinMode === "worker") {
-  sw.textContent = "(switch to JSPI)";
-  sw.href = "?stdin=jspi#run";
-} else if (globalThis.crossOriginIsolated) {
-  sw.textContent = "(switch to worker)";
-  sw.href = "?stdin=worker#run";
-} else {
-  sw.textContent = "(page is not cross-origin isolated)";
+const disableSwitch = (label: string) => {
+  sw.textContent = label;
   sw.removeAttribute("href");
   sw.setAttribute("aria-disabled", "true");
   sw.classList.add("muted");
+};
+if (stdinMode === "worker" && canInteractiveRepl) {
+  $("#mode").textContent = "Worker + Atomics.wait";
+  if (hasJspi) {
+    sw.textContent = "(switch to JSPI)";
+    sw.href = "?stdin=jspi#run";
+  } else {
+    disableSwitch("(worker only in this browser)");
+  }
+} else if (stdinMode === "jspi" && hasJspi) {
+  $("#mode").textContent = "JSPI on the main thread";
+  if (globalThis.crossOriginIsolated) {
+    sw.textContent = "(switch to worker)";
+    sw.href = "?stdin=worker#run";
+  } else {
+    disableSwitch("(page is not cross-origin isolated)");
+  }
+} else {
+  $("#mode").textContent = "interactive stdin unavailable (needs COOP/COEP or WebAssembly JSPI)";
+  if (globalThis.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined") {
+    sw.textContent = "(switch to worker)";
+    sw.href = "?stdin=worker#run";
+  } else {
+    disableSwitch("(non-blocking demos below still work)");
+  }
 }
-if (stdinMode === "jspi" && !(WebAssembly as any).Suspending) $("#mode").textContent += " (not supported by this browser: interactive prompts need COOP/COEP or JSPI)";
 
 // ---------------------------------------------------------------- binary cards
 async function fillBin(prog: string) {
   const el = $(`[data-bin="${prog}"]`);
   try {
+    if (prog === "alpine") {
+      const b = await fetchOk("data/alpine/lua5.4/bundle.json").then((r) => r.json());
+      const p = b.page;
+      const rows: [string, string][] = [
+        ["file", p.file.replace(/, BuildID\[sha1\]=[0-9a-f]+/g, "").replace(/ \(SYSV\)/, "")],
+        ["ELF + .so", `${fmtB(p.totalElfBytes)} across ${p.libCount + 1} unmodified Alpine 3.22 binaries`],
+        ["translated", `${p.totalInsns.toLocaleString()} instructions, ${p.totalFuncs.toLocaleString()} PIC functions`],
+        ["Wasm", `${fmtB(p.totalWasmBytes)} across ${p.libCount + 1} PIC modules (shared memory & table)`],
+      ];
+      const loaded = g.showcase.repl.alpine?.loadedLibs as any[] | undefined;
+      const loadedText = loaded?.length
+        ? loaded.map((l) => `${l.path.split("/").pop()}@0x${l.base.toString(16)}`).join(", ")
+        : canInteractiveRepl ? "starting ld-musl…" : "interactive prompt needs COOP/COEP or JSPI";
+      el.innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("") + `<dt>loaded</dt><dd data-alpine-libs>${esc(loadedText)}</dd>`;
+      return;
+    }
     const m = await meta(prog);
     const rows: [string, string][] = [
       ["file", m.page.file.replace(/, (with debug_info|BuildID\[sha1\]=[0-9a-f]+|for GNU\/Linux [\d.]+|not stripped)/g, "").replace(/ \(SYSV\)/, "")],
@@ -63,14 +103,10 @@ async function fillBin(prog: string) {
   }
 }
 document.addEventListener("click", (e) => { const a = (e.target as HTMLElement).closest("[data-xl]") as HTMLElement | null; if (a) { ($("#x-prog") as HTMLSelectElement).value = a.dataset.xl!; void xlate().open(a.dataset.xl!); } });
-Promise.all(["sqlite3", "jq", "lua", "qjs"].map(meta)).then((ms4) => {
-  $("#st-insns").textContent = ms4.reduce((s, m) => s + m.reachable_insns, 0).toLocaleString();
-  $("#st-tables").textContent = ms4.reduce((s, m) => s + m.br_jump_table, 0).toLocaleString();
-}).catch(() => { /* keep static fallback numbers */ });
 
 // ---------------------------------------------------------------- tabs
 const inited = new Set<string>();
-const tabBtns = $$(".tabs [role=tab]");
+const tabBtns = $$(".tabs [role=tab]").filter((b) => !b.hidden);
 function openTab(prog: string) {
   if (!VALID_PROGS.has(prog)) prog = "sqlite3";
   for (const b of tabBtns) {
@@ -101,10 +137,11 @@ $(".tabs").addEventListener("keydown", (e) => {
 });
 
 // ---------------------------------------------------------------- REPLs
-const REPL: Record<string, { argv: string[]; cwd?: string; echo: boolean; files?: () => Promise<Record<string, Uint8Array>> }> = {
+const REPL: Record<string, { bundle?: string; dynamic?: boolean; argv: string[]; cwd?: string; echo: boolean; files?: () => Promise<Record<string, Uint8Array>> }> = {
   sqlite3: { argv: ["sqlite3", "tiru.db"], cwd: "/db", echo: true, files: async () => ({ "/db/tiru.db": new Uint8Array(await fetchOk("data/sqlite3/tiru.db").then((r) => r.arrayBuffer())) }) },
   lua: { argv: ["lua"], echo: true },
   qjs: { argv: ["qjs", "--stack-size", "200000"], echo: false }, // QuickJS raises InternalError before a worker's native stack runs out (WebKit: about 230 KB of guest stack)
+  alpine: { bundle: "alpine/lua5.4", dynamic: true, argv: ["/usr/bin/lua5.4"], echo: true },
 };
 async function initRepl(prog: string) {
   const box = $(`[data-term="${prog}"]`);
@@ -151,15 +188,43 @@ async function initRepl(prog: string) {
       status.innerHTML = `${esc(msg)} <button type="button" class="linkbtn">Restart</button>`;
       status.querySelector("button")!.addEventListener("click", () => void bootRepl());
     };
+    if (!canInteractiveRepl) {
+      st.unsupported = true;
+      term.write(
+        "Interactive line-by-line prompts need either cross-origin isolation (COOP/COEP headers) or WebAssembly JSPI.\n" +
+        "This browser/host does not expose either, so blocking stdin is paused here.\n" +
+        "Everything non-blocking works right now: the jq playground, SQLite Crash Explorer, Binary Bomb, and Try your own ELF.\n",
+        "note",
+      );
+      input.disabled = true;
+      input.placeholder = "interactive stdin needs COOP/COEP or JSPI";
+      status.innerHTML =
+        `Interactive REPL needs COOP/COEP or JSPI · works here without either: ` +
+        `<button type="button" class="linkbtn" data-open-jq>jq playground</button> · ` +
+        `<a href="crash.html">Crash Explorer</a> · ` +
+        `<a href="bomb.html">Binary Bomb</a> · ` +
+        `<a href="try.html">Try your own</a>`;
+      status.querySelector<HTMLButtonElement>("[data-open-jq]")?.addEventListener("click", () => openTab("jq"));
+      return;
+    }
     const tl = performance.now();
+    st.loadedLibs = [];
     try {
-      sess = await startSession(prog, {
-        argv: cfg.argv, cwd: cfg.cwd, winsize: term.size(), files: cfg.files ? await cfg.files() : undefined,
+      sess = await startSession(cfg.bundle ?? prog, {
+        argv: cfg.argv, cwd: cfg.cwd, winsize: term.size(), dynamic: cfg.dynamic,
+        files: cfg.files ? await cfg.files() : undefined,
         onOut: (b) => term.write(b), onWait: idle,
         onLoad: (i) => {
           const timing = i.compileMs > 0 ? `fetched in ${ms(i.fetchMs)}, compiled in ${ms(i.compileMs)}` : `fetched & compiled in ${ms(i.fetchMs)}`;
           st.load = `${fmtB(i.wasmBytes)} ${timing} (lazily: functions compile on first call)`;
           st.loadMs = performance.now() - tl;
+        },
+        onLib: (lib) => {
+          st.loadedLibs.push(lib);
+          const el = document.querySelector("[data-alpine-libs]");
+          if (prog === "alpine" && el) {
+            el.textContent = st.loadedLibs.map((l: any) => `${l.path.split("/").pop()}@0x${l.base.toString(16)}`).join(", ");
+          }
         },
       });
     } catch (e) {

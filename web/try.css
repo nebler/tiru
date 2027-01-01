@@ -1,11 +1,11 @@
-.wrap { max-width: 1080px; }
+main.wrap { max-width: 1080px; }
 nav [aria-current] { color: var(--accent); font-weight: 600; }
 main.wrap { padding-top: clamp(24px, 5vw, 52px); padding-bottom: 32px; }
 h1 { margin: 0; font-size: clamp(30px, 4vw, 44px); letter-spacing: -.035em; }
 .intro { margin: 10px 0 24px; }
 .source { display: grid; grid-template-columns: 1.65fr 1fr; align-items: center; gap: 32px; margin-bottom: 30px; }
 .row, #drop { display: flex; align-items: center; gap: 10px; }
-button { min-height: 38px; padding: 8px 16px; }
+main button { min-height: 38px; padding: 8px 16px; }
 #drop { border: 1.5px dashed var(--accent); border-radius: 12px; min-height: 124px; justify-content: center; color: var(--accent); font-size: 17px; text-align: left; gap: 18px; }
 #drop:hover, #drop.over { background: color-mix(in srgb, var(--accent) 10%, var(--card)); }
 #drop small { display: block; color: var(--muted); font-size: 13px; margin-top: 6px; }

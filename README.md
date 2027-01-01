@@ -9,25 +9,51 @@ QuickJS engines with output byte-identical to the same ELFs on native arm64 Linu
 
 It also runs **dynamically linked programs from stock Alpine packages** (jq + libjq + oniguruma, sqlite3 +
 libsqlite3 + readline, Lua 5.4, CPython 3.12 with `dlopen`ed extension modules and OpenSSL, C++ with libstdc++
-exceptions): every ELF file is translated once into its own position-independent module, and the guest's own musl
-`ld.so` loads and relocates them. See [docs/shared-libraries.md](docs/shared-libraries.md).
+exceptions): every ELF file is translated into its own position-independent module, and the guest's own musl `ld.so`
+loads and relocates them. This also works in a browser tab: the site runs Alpine's Lua, and
+`tests/browser-shlib.ts` checks Alpine's jq there too. A library is compiled when the program first calls into it, so
+those that it never calls cost next to nothing. Libraries linked by GNU ld and by LLD (tested with `zig cc`) both load.
+See [docs/shared-libraries.md](docs/shared-libraries.md).
+
+**Static Go programs** (tested with Go 1.27, `CGO_ENABLED=0`, also stripped) run with `--cooperative`: goroutines,
+channels, stack growth, `defer`/`recover`, timers.
 
 The **showcase site** (`web/`) runs sqlite3, jq, Lua and QuickJS in a browser tab: interactive prompts, a jq
 playground, jq's 838 upstream tests and the other suite checks in-page, a side-by-side arm64 ↔ Wasm translation view,
-and a live race against an emulator. Correctness is checked by a differential suite against native
+a live race against an emulator, and Alpine's dynamically linked Lua. Two more pages:
+
+- `crash.html`, the **Browser Crash-Consistency Explorer**: cuts the power or fails the disk at each write and fsync of an
+  unmodified sqlite3, then starts it again on what survived.
+- `bomb.html`, the **Interactive AArch64 Binary Bomb Lab**: a binary to defuse while watching its arm64 code, the
+  translated Wasm and its system calls.
+
+Correctness is checked by a differential suite against native
 runs (most of its 8434 checks are single output lines of one SIMD test program) and by two differential fuzzers (`crates/tiru-fuzz`).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `crates/tiru/` | the dependency-free translator: pure library (`src/lib.rs`, `reader.rs`, `elf.rs`, `eh_frame.rs`, `scan.rs`, `tables.rs`, `discover.rs`, `cfg.rs`, `reentry.rs`, `dataflow.rs`, `wasm.rs`, `emit.rs`, `lift.rs`, `lanes.rs`, `module.rs`, `map.rs`), thin CLI (`src/main.rs`, `cli.rs`), browser Wasm entry (`src/browser.rs`), and 80 unit tests |
+| `crates/tiru/` | the dependency-free translator: a library (`src/lib.rs` has the phases), a thin CLI (`src/main.rs`, `cli.rs`) and the browser's Wasm entry (`src/browser.rs`); see [How it translates](#how-it-translates) |
 | `crates/tiru-fuzz/` | differential fuzzers: random A64 instruction sequences and random C programs, native arm64 Linux vs translated (see `docs/testing.md`) |
-| `host/` | platform-neutral Linux host (`core.ts`, typed arm64 ABI in `abi.ts`, `CodeArena`/`MmapAllocator` in `arena.ts`, in-memory `memfs.ts`), Node adapter + atomic module cache (`node.ts`), and warm worker-pool runner (`runner.ts`, `service.ts`) |
+| `host/` | platform-neutral Linux host (`core.ts`, typed arm64 ABI in `abi.ts`, `CodeArena`/`MmapAllocator` in `arena.ts`, on-demand libraries in `lazy.ts`, in-memory `memfs.ts`), Node adapter + atomic module cache (`node.ts`), and warm worker-pool runner (`runner.ts`, `job.ts`, `service.ts`) |
 | `programs/` | `fetch.ts` builds/downloads the guest programs into `programs/bin/` (git-ignored); `manifest.json` has the round 6 hashes; `alpine.ts` fetches Alpine aarch64 packages in Docker into `programs/alpine/root/` (git-ignored) |
 | `docs/` | `shared-libraries.md`: PIC translation, loading through the guest's ld.so, what works; `testing.md`: the suite, the fuzzers and the bugs they found |
-| `web/` | the showcase site: the four programs in the browser (Worker + `Atomics.wait`, or JSPI), in-page correctness checks, the arm64 ↔ Wasm translation view, a race against unkernel; `build.ts` builds it into `out/site/`, `serve.ts` serves it, `check.ts` drives it headless |
+| `web/` | the showcase site: the static programs and Alpine packages in the browser (Worker + `Atomics.wait`, or JSPI), in-page correctness checks, the arm64 ↔ Wasm translation view, a race against unkernel, a page for your own program (`try.html`), `crash.html` and `bomb.html`; `build.ts` builds it into `out/site/`, `serve.ts` serves it, `check.ts` drives it headless |
 | `tests/` | the differential suite (`suite.ts`, groups in `groups.ts`), its cases and recorded reference outputs, the NEON inline-asm test crate (`tests/neon`), the fuzz group's fixed seeds and regressions (`tests/fuzz`), the Alpine cases (`tests/alpine`, `tests/shlib`), the benchmarks (`bench.ts`, `bench-alpine.ts`) |
+
+## How it translates
+
+1. **Read and discover** (`elf.rs`, `eh_frame.rs`, `scan.rs`, `discover.rs`): functions come from symbols, unwind tables,
+   Go's `.gopclntab` and the calls in the code.
+2. **Decode once** (`arch/a64/`): each instruction word becomes an `arch::a64::Insn`. Its registers, flags and control
+   flow, and later the Wasm for it, are derived from that, not from the word.
+3. **Jump tables** (`tables.rs`): each function is run forwards on abstract values until nothing changes, which tells
+   what a `br` can jump to. The generated code still compares the actual address.
+4. **Registers** (`dataflow.rs`, `abi.rs`): guest registers are Wasm locals within a function. Arguments and results of
+   direct calls (x0–x8, x30, d0–d7 and x0, x1, d0, after the AAPCS64 calling convention) are Wasm parameters and
+   results. Everything else goes through the register file, also for programs that do not follow the convention.
+5. **Emit** (`emit.rs`, `reentry.rs`, `module.rs`, `wasm.rs`): Wasm bytes, without LLVM or Binaryen.
 
 ## Build and run
 
@@ -60,6 +86,9 @@ offset map), `--no-names`, `--count-calls`, `--fntrace`; ablations `--trust-abi`
 
 Node strips the host's TypeScript on every start, about 0.15 s CPU; `export NODE_COMPILE_CACHE=~/.cache/node`
 (any directory) caches that, and a whole `jq -n 1` then takes about 0.12 s CPU instead of 0.26 s.
+
+For repeatable runs the host library takes `clockStartNs`, a virtual clock that every time the guest can read comes from
+(and that sleeps advance without waiting), and `deterministicRng`; see `HostOptions` in `host/core.ts`.
 
 For repeated batch jobs see [the worker pool, Unix service and Rust client](docs/repeat-runs.md).
 
@@ -95,13 +124,13 @@ used). It can go on any static host. Interactive prompts need a blocking `read(0
   `WebAssembly.Suspending` import, so no headers are needed, but the tab is busy while the guest computes.
 
 Batch runs (jq, the checks) use a Worker without shared memory and work either way. The race panel loads unkernel's
-browser build from `vendor/unkernel/` if `build.ts` found it (`UNKERNEL_DIR`, default jom's `node_modules`);
+browser build from `vendor/unkernel/` if `build.ts` found it (`UNKERNEL_DIR`, default `node_modules/unkernel`);
 otherwise it shows the recorded numbers. `tiru --map` (format version 2) is what the translation view reads:
 per-instruction guest pc → Wasm offset, glue spans (register flush/reload, return-pc check, entry loads), blocks with
 successors and loop headers, and resolved jump tables; loop functions appear as `<name>.loop`. Verified in Chrome
 (`node web/check.ts`, all checks including jq's 838 upstream tests and the race), and on the showcase branch in
 Playwright's Firefox and WebKit (`--browser=firefox|webkit`). `--shots` writes screenshots to `web/screenshots/`
-(git-ignored). The site runs the four static programs; dynamically linked programs run only on the Node host.
+(git-ignored). `node tests/browser-shlib.ts` checks the dynamically linked programs against the Node host.
 
 ## The differential suite
 
@@ -111,9 +140,13 @@ node tests/suite.ts            # builds tiru, translates all programs, runs ever
 node tests/suite.ts --only jq-upstream,neon --no-build
 TIRU_FLAGS="--reentry-period 1" node tests/suite.ts    # extra translator flags, e.g. re-enter on every back-edge
 node tests/suite.ts --browser  # also builds the site and runs its headless browser check (needs playwright-core)
-cargo test && cargo clippy --all-targets
+cargo test --workspace         # 132 unit tests
+cargo clippy --workspace --all-targets
 node tests/unwind.ts           # repeated longjmp and C++ throws with a 256 KiB Node stack
 node tests/host-pipe.ts        # pipes, sigaltstack and anonymous memory discard
+node tests/host-plumbing.ts    # directory fsync, virtual clock, LLD libraries, threads during read(0), worker pool
+node tests/go-smoke.ts         # static Go programs; needs Go
+node tests/lazy-shlib.ts       # libraries compiled on first call behave like libraries compiled when mapped
 ```
 
 Guests run in-process: one compiled module per program, a fresh instance per guest process. Current result, on the
@@ -153,7 +186,8 @@ budget is wall time as Rust's `Instant` measures it, which on macOS stops while 
 
 `tests/bench-baseline.md` has one table for everything (static programs and the dynamically linked Alpine packages),
 recorded with `node tests/bench.ts -n 3` and `node tests/bench-alpine.ts`: CPU time, minimum of 3 runs, on a shared and
-loaded Mac, so compare ratios. On the merged tree: translated code runs **3.7–5.9× native** in steady state and
+loaded Mac, so compare ratios. It dates from 11 December 2026, before calls passed arguments as Wasm values. At that
+time: translated code runs **3.7–5.9× native** in steady state and
 **4.7–6.3×** for a whole cold process (one noisy 8.1×); dynamically linked packages 4–8× (every cross-library call is
 an indirect call through the shared table). A whole `jq -n 1` takes 0.25 s CPU (2.95 s before the startup work).
 What is left between cold and warm is mostly TurboFan compiling the hot functions of sqlite3 and QuickJS (0.4–0.9 s).
@@ -172,18 +206,22 @@ not an OS-level security sandbox:** `--root` confines guest paths and symlinks w
 runs guests in-process without kernel/cgroups isolation, so don't run untrusted binaries in production without an OS
 sandbox around it.
 
-- **Dynamic linking is musl only, Node only.** The guest's own `ld-musl` loads libraries; glibc's `ld.so` is untested.
-  The browser host runs the four static programs; dynamic programs need the Node host's module cache (each new ELF
-  is translated on first use, 1.5–3.5 s per MB of text). Details and the remaining gaps in docs/shared-libraries.md.
-- **Jump tables are recovered by pattern matching.** 18 bugs found so far were all missing shapes or instructions
-  (docs/testing.md); a `br` that stays unresolved becomes an indirect jump that traps if its target is not a
-  function entry. The fuzzers keep finding these: the post-merge run found one new lifter gap (fixed).
+- **Dynamic linking is musl only.** The guest's own `ld-musl` loads libraries; glibc's `ld.so` is untested. On Node each
+  new ELF is translated on first use (1.5–3.5 s per MB of text). The site ships the translated modules of its Alpine
+  programs; `try.html` takes static programs only. Code that is generated at run time, such as the closures Python's
+  `ctypes` needs, traps. Details and the remaining gaps in docs/shared-libraries.md.
+- **Not every jump table can be recovered.** A `br` that stays unresolved becomes an indirect jump that traps if its
+  target is not a function entry or a known label (docs/testing.md has the bugs the fuzzers found in this area).
+- **Go** programs need `--cooperative`. cgo programs need an external static link; if one is fully stripped and does not
+  have Go 1.27's `.go.module` section, its function addresses are a guess and it may trap.
 - **Threads are cooperative.** By default a thread runs to completion when another blocks in `futex`.
   For static programs with worker pools, enable **Cooperative threads** on the Try page or translate with
-  `--cooperative` and use the Node CLI. This mode requires WebAssembly JSPI. It parks Wasm stacks on
-  futex waits and polls for runnable workers every 4096 iterations of a loop. The synchronous `runNode`
+  `--cooperative` and use the Node CLI, or set `cooperative: true` on a worker pool job. This mode requires
+  WebAssembly JSPI. It parks Wasm stacks on futex waits and polls for runnable workers every 4096 iterations of a loop.
+  Workers also run while another thread waits for an asynchronous stdin, such as a prompt. The synchronous `runNode`
   API still uses nested execution. There is no parallel execution or general preemption.
-  Timed waits can expire early and a blocking pipe still needs a peer that can run to completion.
+  Timed waits can expire early when no other thread can run. In the default mode a blocking pipe needs a peer that can
+  run to completion.
   Pipes hold up to 64 KiB. Blocking reads and writes need a runnable peer. The host tracks alternate signal stacks.
   No `fork`, `exec`, signal delivery or `popen`. `ldaxr/stlxr` are plain loads/stores. Self-signals with a fatal default end the process with 128+signal.
 - **Host semantics are minimal.** One process, `mmap` of files copies the bytes (no shared mappings), record locks
@@ -195,10 +233,9 @@ sandbox around it.
 - **FP:** scalar ops match ARM on arm64 hosts; fused multiply-add uses relaxed SIMD and NaN payloads follow the host
   CPU, so x86-64 hosts may differ. Rounding modes and FP exception flags are not modelled.
 - **Speed vs building from source:** about 2–3.5× slower than the same program compiled from source to Wasm on
-  the same engine, mostly because guest registers cross calls through Wasm globals (calling-convention recovery is
-  the known fix, not built; direct calls already skip registers the callee provably does not touch) and because
-  translated functions are large and compile slowly in V8. Against an
-  emulator (unkernel's JIT) it is 4–9× faster.
+  the same engine when last measured (before calls passed arguments as Wasm values). Indirect calls, calls between
+  libraries and registers outside the signature still go through Wasm globals, and translated functions are large and
+  compile slowly in V8. Against an emulator (unkernel's JIT) it is 4–9× faster.
 - Guest addresses are wrapped to 32 bits; programs that tag high pointer bits break.
 - Run-time code generation (JITs) cannot be translated ahead of time.
 
