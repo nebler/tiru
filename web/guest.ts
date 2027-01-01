@@ -5,10 +5,10 @@
 //             COOP same-origin + COEP require-corp; the dev server and _headers set them), or
 //   "jspi":   the guest runs on the main thread; env.sys is a WebAssembly.Suspending import, so read(0) returns a
 //             Promise and the whole Wasm stack suspends (no headers needed; the tab is busy while the guest computes).
-import { LinuxHost } from "../host/core.ts";
+import { LinuxHost, type GuestModule } from "../host/core.ts";
 import { MemFs } from "../host/memfs.ts";
 import { compileWasm, fetchOk } from "./net.ts";
-import type { RunMsg } from "./guest-worker.ts";
+import type { DynamicBundle, LoadedLibInfo, RunMsg } from "./guest-worker.ts";
 
 export type StdinMode = "worker" | "jspi";
 
@@ -21,9 +21,10 @@ function resolveStdinMode(): StdinMode {
 export const stdinMode: StdinMode = resolveStdinMode();
 export const dataBase = (prog: string) => new URL(`data/${prog}/`, document.baseURI).href;
 
-export interface RunResult { code: number; ms: number; files: Record<string, Uint8Array> }
-export interface LoadInfo { fetchMs: number; compileMs: number; wasmBytes: number }
+export interface RunResult { code: number; ms: number; files: Record<string, Uint8Array>; loadedLibs?: LoadedLibInfo[]; lazy?: { mapped: number; materialized: number; deferred: number; crtNoopsSkipped: number; materializedLibs: string[]; deferredLibs: string[] } }
+export interface LoadInfo { fetchMs: number; compileMs: number; wasmBytes: number; dynamic?: boolean; libs?: string[] }
 export type RunOpts = Omit<RunMsg, "t" | "id" | "sab" | "stdin"> & { stdin?: Uint8Array | string };
+export interface GuestOpts { dynamic?: boolean; inTabTranslate?: boolean }
 
 interface PendingHandler {
   onMsg: (m: any) => void;
@@ -33,12 +34,13 @@ interface PendingHandler {
 /** one Worker running one program; runs are queued */
 export class Guest {
   readonly prog: string;
+  readonly opts: GuestOpts;
   private w: Worker | null = null;
   private loaded: Promise<LoadInfo> | null = null;
   private rejectLoad: ((err: Error) => void) | null = null;
   private seq = 0;
   private handlers = new Map<number, PendingHandler>();
-  constructor(prog: string) { this.prog = prog; }
+  constructor(prog: string, opts: GuestOpts = {}) { this.prog = prog; this.opts = opts; }
   private failAll(err: Error) {
     const rej = this.rejectLoad;
     this.rejectLoad = null;
@@ -84,7 +86,7 @@ export class Guest {
       };
       w.onerror = (e) => fail(new Error(e.message || "worker error"));
     });
-    w.postMessage({ t: "load", base: dataBase(this.prog) });
+    w.postMessage({ t: "load", base: dataBase(this.prog), dynamic: this.opts.dynamic, inTabTranslate: this.opts.inTabTranslate });
     return this.loaded;
   }
   /** run one guest process to exit; output arrives through onOut as it is produced */
@@ -94,6 +96,7 @@ export class Guest {
     sab?: SharedArrayBuffer,
     onState?: (waiting: boolean) => void,
     onAck?: () => void,
+    onLib?: (lib: LoadedLibInfo) => void,
   ): Promise<RunResult> {
     await this.load();
     if (!this.w) throw new Error("guest worker is not running");
@@ -102,10 +105,11 @@ export class Guest {
       this.handlers.set(id, {
         onMsg: (m) => {
           if (m.t === "out") onOut?.(m.fd, m.b);
+          else if (m.t === "lib") onLib?.(m.lib);
           else if (m.t === "ack") onAck?.();
           else if (m.t === "wait") onState?.(true);
           else if (m.t === "running") onState?.(false);
-          else if (m.t === "exit") { this.handlers.delete(id); res({ code: m.code, ms: m.ms, files: m.files }); }
+          else if (m.t === "exit") { this.handlers.delete(id); res({ code: m.code, ms: m.ms, files: m.files, loadedLibs: m.loadedLibs, lazy: m.lazy }); }
         },
         reject: rej,
       });
@@ -127,15 +131,65 @@ export interface Session {
   exited: Promise<number>;
   stop(): void;
 }
-export interface SessionOpts { winsize?: { rows: number; cols: number }; argv: string[]; cwd?: string; files?: Record<string, string | Uint8Array>; onOut: (b: Uint8Array) => void; onWait: (waiting: boolean) => void; onLoad?: (i: LoadInfo) => void }
+export interface SessionOpts {
+  winsize?: { rows: number; cols: number };
+  argv: string[];
+  cwd?: string;
+  files?: Record<string, string | Uint8Array>;
+  dynamic?: boolean;
+  onOut: (b: Uint8Array) => void;
+  onWait: (waiting: boolean) => void;
+  onLoad?: (i: LoadInfo) => void;
+  onLib?: (lib: LoadedLibInfo) => void;
+}
 
-interface MainBundle { mod: WebAssembly.Module; elf: Uint8Array; meta: any; info: LoadInfo }
+interface MainBundle {
+  mod: WebAssembly.Module;
+  elf: Uint8Array;
+  meta: any;
+  info: LoadInfo;
+  dynamic?: {
+    bundle: DynamicBundle;
+    elfs: Map<string, Uint8Array>;
+    mods: Map<string, GuestModule>;
+  };
+}
 const mainBundles = new Map<string, Promise<MainBundle>>();
-function loadMainBundle(prog: string): Promise<MainBundle> {
-  if (!mainBundles.has(prog)) {
+function loadMainBundle(prog: string, dynamic = false): Promise<MainBundle> {
+  const key = `${dynamic ? "dyn:" : ""}${prog}`;
+  if (!mainBundles.has(key)) {
     const p = (async () => {
       const base = dataBase(prog);
       const t0 = performance.now();
+      if (dynamic) {
+        const bundleUrl = new URL("bundle.json", base).href;
+        const bundle: DynamicBundle = await fetchOk(bundleUrl).then((r) => r.json());
+        const elfs = new Map<string, Uint8Array>();
+        const mods = new Map<string, GuestModule>();
+        await Promise.all(Object.entries(bundle.files).map(async ([guestPath, spec]) => {
+          const elfBuf = new Uint8Array(await fetchOk(new URL(spec.elf, bundleUrl).href).then((r) => r.arrayBuffer()));
+          elfs.set(guestPath, elfBuf);
+          if (spec.wasm && spec.meta) {
+            const [compiled, j] = await Promise.all([
+              compileWasm(new URL(spec.wasm, bundleUrl).href),
+              fetchOk(new URL(spec.meta, bundleUrl).href).then((r) => r.json()),
+            ]);
+            mods.set(guestPath, { mod: compiled.mod, meta: j });
+          }
+        }));
+        const exeMod = mods.get(bundle.exe);
+        const exeElf = elfs.get(bundle.exe);
+        if (!exeMod || !exeElf) throw new Error(`dynamic bundle missing executable ${bundle.exe}`);
+        const elapsed = performance.now() - t0;
+        const wasmBytes = bundle.page?.totalWasmBytes ?? Object.values(bundle.files).reduce((s, f) => s + (f.wasmBytes || 0), 0);
+        return {
+          mod: exeMod.mod,
+          elf: exeElf,
+          meta: exeMod.meta,
+          info: { fetchMs: elapsed, compileMs: 0, wasmBytes, dynamic: true, libs: Object.keys(bundle.files) },
+          dynamic: { bundle, elfs, mods },
+        };
+      }
       const [wasm, e, j] = await Promise.all([
         compileWasm(base + "prog.wasm"),
         fetchOk(base + "prog.elf").then((r) => r.arrayBuffer()),
@@ -149,12 +203,12 @@ function loadMainBundle(prog: string): Promise<MainBundle> {
         info: { fetchMs: elapsed, compileMs: 0, wasmBytes: j.wasm_bytes ?? wasm.bytes },
       };
     })().catch((err) => {
-      mainBundles.delete(prog);
+      mainBundles.delete(key);
       throw err;
     });
-    mainBundles.set(prog, p);
+    mainBundles.set(key, p);
   }
-  return mainBundles.get(prog)!;
+  return mainBundles.get(key)!;
 }
 
 /** an interactive guest (REPL) in the chosen stdin mode */
@@ -163,7 +217,7 @@ export async function startSession(prog: string, o: SessionOpts, mode: StdinMode
     if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer === "undefined") {
       throw new Error("Worker stdin mode requires a cross-origin isolated page (COOP/COEP headers)");
     }
-    const g = new Guest(prog);
+    const g = new Guest(prog, { dynamic: o.dynamic });
     try {
       o.onLoad?.(await g.load());
     } catch (e) {
@@ -196,6 +250,7 @@ export async function startSession(prog: string, o: SessionOpts, mode: StdinMode
         o.onWait(waiting);
       },
       pump,
+      o.onLib,
     ).then((r) => r.code);
     return {
       send(line) {
@@ -218,17 +273,32 @@ export async function startSession(prog: string, o: SessionOpts, mode: StdinMode
   if (!W.Suspending) {
     throw new Error("Interactive prompts require either cross-origin isolation (COOP/COEP) or WebAssembly JSPI");
   }
-  const bundle = await loadMainBundle(prog);
+  const bundle = await loadMainBundle(prog, o.dynamic);
   o.onLoad?.(bundle.info);
   const fs = new MemFs();
+  const enc = new TextEncoder();
+  if (bundle.dynamic) {
+    for (const [p, bytes] of bundle.dynamic.elfs) fs.writeFile(p, bytes);
+    for (const [p, txt] of Object.entries(bundle.dynamic.bundle.textFiles ?? {})) fs.writeFile(p, enc.encode(txt));
+    for (const [linkPath, target] of Object.entries(bundle.dynamic.bundle.symlinks ?? {})) fs.writeSymlink(target, linkPath);
+  }
   const b64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
   for (const [p, d] of Object.entries(o.files ?? {})) fs.writeFile(p, typeof d === "string" ? b64(d) : d);
   let resolveLine: ((b: Uint8Array) => void) | null = null;
   let pending = new Uint8Array(0);
   const lineQueue: Uint8Array[] = [];
   const take = (max: number) => { const r = pending.subarray(0, max); pending = pending.subarray(r.length); return r; };
+  const loadModule = bundle.dynamic
+    ? (_elf: Uint8Array, fsPath: string): GuestModule => {
+        let canon = fsPath;
+        try { canon = fs.realpath(fsPath); } catch { /* keep raw */ }
+        const gm = bundle.dynamic!.mods.get(canon);
+        if (!gm) throw new Error(`missing precompiled PIC module for ${canon}`);
+        return gm;
+      }
+    : undefined;
   const host = new LinuxHost({
-    elf: bundle.elf, meta: bundle.meta, argv: o.argv, fs, cwd: o.cwd ?? "/", tty: true, winsize: o.winsize,
+    elf: bundle.elf, meta: bundle.meta, argv: o.argv, fs, cwd: o.cwd ?? "/", exePath: bundle.dynamic?.bundle.exe, tty: true, winsize: o.winsize,
     stdout: (b) => o.onOut(b.slice()), stderr: (b) => o.onOut(b.slice()),
     stdin: { read: (max) => {
       if (pending.length) return take(max);
@@ -236,10 +306,14 @@ export async function startSession(prog: string, o: SessionOpts, mode: StdinMode
       o.onWait(true);
       return new Promise<Uint8Array>((res) => { resolveLine = (b) => { pending = b; res(take(max)); }; });
     } },
+    loadModule,
+    lazy: false, // main-thread JSPI pre-compiles all modules async; avoid sync WebAssembly.Module on main thread
+    onLoadLib: o.onLib ? (lib) => o.onLib!({ path: lib.path, base: lib.base, lo: lib.lo, hi: lib.hi }) : undefined,
   });
-  host.boot(await WebAssembly.instantiate(bundle.mod, host.imports(new W.Suspending(host.sys))));
+  const suspendingSys = new W.Suspending(host.sys);
+  if (bundle.meta.pic) host.bootDynamic({ mod: bundle.mod, meta: bundle.meta }, suspendingSys);
+  else host.boot(await WebAssembly.instantiate(bundle.mod, host.imports(suspendingSys)));
   const exited = host.runAsync();
-  const enc = new TextEncoder();
   return {
     send(line) {
       const b = line === null ? new Uint8Array(0) : enc.encode(line + "\n");
