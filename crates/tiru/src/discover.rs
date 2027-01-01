@@ -38,10 +38,12 @@ pub(crate) fn discover(text: &Text, tables: &Tables, seeds: &Seeds, cfg: &Config
 /// the functions that may return (least fixpoint)
 fn returning(funcs: &[Func], text: &Text, seeds: &Seeds) -> HashSet<u64> {
     let known: HashSet<u64> = funcs.iter().map(|f| f.entry).collect();
-    let mut returns: HashSet<u64> = HashSet::new();
+    // Go runtime context-switch/stack-split helpers (`morestack*`, `mcall`, `gopanic`, etc.) resume callers
+    // at `a + 4` via `runtime.gogo`, so they must be treated as returning during noreturn propagation.
+    let mut returns: HashSet<u64> = if text.elf.is_go { text.elf.go_returning.clone() } else { HashSet::new() };
     loop {
         let before = returns.len();
-        for f in funcs {
+        for f in funcs.iter().rev() {
             if returns.contains(&f.entry) || seeds.noreturn.contains(&f.entry) {
                 continue;
             }
@@ -96,6 +98,9 @@ impl Finder<'_, '_> {
         let text = self.text;
         let n = text.infos.len();
         let mut entries: BTreeSet<u64> = self.seeds.entries.clone();
+        if text.elf.is_go {
+            entries.extend(text.elf.go_entries.iter().copied().filter(|&a| text.is_code(a)));
+        }
         let mut is_entry = vec![false; n];
         for &a in entries.iter().filter(|&&a| text.intext(a)) {
             is_entry[text.index(a)] = true
@@ -137,13 +142,26 @@ impl Finder<'_, '_> {
                         match inf.ctl {
                             Ctl::Next | Ctl::Svc => {}
                             Ctl::CallReg(_) if self.ends_at_call(a, None) => break,
-                            Ctl::CallReg(_) => {}
+                            Ctl::CallReg(_) => {
+                                // In Go binaries, goroutines yield/migrate/grow stacks via `gogo`, so any call
+                                // return address may be resumed from the trampoline without its caller on the Wasm stack.
+                                if text.elf.is_go && text.intext(a + 4) && !is_entry[text.index(a + 4)] {
+                                    new.insert(a + 4);
+                                }
+                            }
                             Ctl::Call(t) => {
                                 if text.intext(t) && !is_entry[text.index(t)] {
                                     new.insert(t);
                                 }
+                                // Go's `runtime.recovery` jumps via `gogo` directly to `bl runtime.deferreturn`.
+                                if text.elf.is_go && text.elf.go_deferreturn.contains(&t) && !is_entry[k] {
+                                    new.insert(a);
+                                }
                                 if self.ends_at_call(a, Some(t)) {
                                     break;
+                                }
+                                if text.elf.is_go && text.intext(a + 4) && !is_entry[text.index(a + 4)] {
+                                    new.insert(a + 4);
                                 }
                             }
                             Ctl::Jump(t) => {

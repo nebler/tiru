@@ -7,7 +7,7 @@ use crate::eh_frame;
 use crate::error::Error;
 use crate::reader::BinaryReader;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const ET_EXEC: u16 = 2;
 pub(crate) const ET_DYN: u16 = 3;
@@ -61,6 +61,29 @@ pub(crate) fn is_setjmp(name: &str) -> bool {
     SETJMP_NAMES.contains(&name)
 }
 
+/// Go runtime stack-split and goroutine-switch helpers that save x30 and resume callers via `runtime.gogo` (`br`).
+/// They must be treated as returning during noreturn analysis even though their own CFG ends in `newstack`/`badmcall2`.
+const GO_RETURNING_NAMES: &[&str] = &[
+    "runtime.morestack",
+    "runtime.morestack.abi0",
+    "runtime.morestack_noctxt",
+    "runtime.morestack_noctxt.abi0",
+    "runtime.mcall",
+    "runtime.mcall.abi0",
+    "runtime.systemstack_switch",
+    "runtime.systemstack_switch.abi0",
+];
+fn is_go_returning(name: &str) -> bool {
+    GO_RETURNING_NAMES.contains(&name)
+        || name == "runtime.gopanic"
+        || name == "runtime.gopanic.abi0"
+        || name.starts_with("runtime.panic")
+}
+
+/// Go pclntab magic numbers (Go 1.20+ and Go 1.18–1.19).
+const GOPCLNTAB_MAGIC_120: u32 = 0xffff_fff1;
+const GOPCLNTAB_MAGIC_118: u32 = 0xffff_fff0;
+
 /// a PT_LOAD segment; its file range lies inside the file and its address range does not wrap
 pub(crate) struct Seg {
     pub(crate) vaddr: u64,
@@ -110,6 +133,17 @@ pub(crate) struct Elf<'a> {
     pub(crate) dynfuncs: Vec<u64>,
     pub(crate) symnames: HashMap<u64, Cow<'a, str>>,
     pub(crate) setjmp_syms: Vec<u64>,
+    /// true when a valid Go `.gopclntab` section was parsed (goroutines switch stacks via `gogo`)
+    pub(crate) is_go: bool,
+    /// Go runtime helpers (`morestack*`, `mcall`, `gopanic`, etc.) that resume their callers via `gogo`
+    pub(crate) go_returning: HashSet<u64>,
+    /// addresses of `runtime.deferreturn` (Go `runtime.recovery` jumps directly to `bl runtime.deferreturn` sites)
+    pub(crate) go_deferreturn: HashSet<u64>,
+    /// extra Go entry points seeded directly in discovery (`runtime.goexit+4`, `_func.deferreturn` sites,
+    /// and `.gopclntab` function entries when `.eh_frame` already populated `fdes`)
+    pub(crate) go_entries: Vec<u64>,
+    /// address of `runtime.text` from `.symtab` (used when `.gopclntab`'s `textStart` is 0, e.g. cgo static binaries)
+    go_text_start: Option<u64>,
     /// ifunc resolvers of a static binary
     pub(crate) irel: Vec<u64>,
     sections: Vec<Section<'a>>,
@@ -194,6 +228,11 @@ impl<'a> Elf<'a> {
             dynfuncs: Vec::new(),
             symnames: HashMap::new(),
             setjmp_syms: Vec::new(),
+            is_go: false,
+            go_returning: HashSet::new(),
+            go_deferreturn: HashSet::new(),
+            go_entries: Vec::new(),
+            go_text_start: None,
             irel: Vec::new(),
             sections: read_sections(bytes, shoff, shent, shnum, shstrndx).unwrap_or_default(),
         };
@@ -220,6 +259,8 @@ impl<'a> Elf<'a> {
                 elf.fdes.sort();
             }
         }
+        // Go binaries carry function tables in .gopclntab instead of .eh_frame (retained even when stripped)
+        elf.read_gopclntab();
         Ok(elf)
     }
 
@@ -360,7 +401,20 @@ impl<'a> Elf<'a> {
         let (Ok(name), Ok(info), Ok(_other), Ok(shndx), Ok(value)) = (r.u32(), r.u8(), r.u8(), r.u16(), r.u64()) else {
             return;
         };
-        if !matches!(info & 0xF, STT_FUNC | STT_GNU_IFUNC) || shndx == 0 {
+        if shndx == 0 {
+            return;
+        }
+        let st_type = info & 0xF;
+        if !matches!(st_type, STT_FUNC | STT_GNU_IFUNC) {
+            // `runtime.text` is typically STT_NOTYPE; capture it so `.gopclntab` gets the exact base
+            // even when externally linked CRT code precedes Go's text in `.text`.
+            if table == SHT_SYMTAB && self.go_text_start.is_none() {
+                if let Some(sym_name) = strings.get(name as usize..).and_then(|s| names.read(s)) {
+                    if sym_name.as_ref() == "runtime.text" {
+                        self.go_text_start = Some(value);
+                    }
+                }
+            }
             return;
         }
         if table == SHT_SYMTAB { &mut self.funcsyms } else { &mut self.dynfuncs }.push(value);
@@ -368,8 +422,219 @@ impl<'a> Elf<'a> {
         if is_setjmp(&name) {
             self.setjmp_syms.push(value);
         }
+        if name.as_ref() == "runtime.text" {
+            self.go_text_start = Some(value);
+        }
         if !name.is_empty() {
             self.symnames.entry(value).or_insert(name);
+        }
+    }
+
+    /// `runtime.firstmoduledata.text`, if the `.go.module` section has it and describes the table at `pclntab`.
+    fn go_module_text(&self, pclntab: u64) -> Option<u64> {
+        // moduledata starts with pcHeader, 6 slices, findfunctab, minpc, maxpc, text (Go 1.27)
+        let sec = self.sections.iter().find(|s| s.name == b".go.module")?;
+        let mut r = BinaryReader::new(self.file_range(sec.off, sec.size));
+        // In a PIE the pointers are still zero (they are relocations), so this also rejects those.
+        if r.u64().ok()? != pclntab {
+            return None;
+        }
+        r.skip(6 * 24 + 8).ok()?;
+        let (minpc, _maxpc, text) = (r.u64().ok()?, r.u64().ok()?, r.u64().ok()?);
+        // The first function starts at runtime.text. Anything else means a different layout.
+        (text == minpc).then_some(text)
+    }
+
+    /// Parse Go's `.gopclntab` section (Go 1.18+ / 1.20+ header) to seed function entries, names,
+    /// `runtime.goexit+4` return stubs, `_func.deferreturn` recovery sites, and Go runtime returning
+    /// helpers.
+    ///
+    /// The table stores offsets from `runtime.text`. Its header has that address (`textStart`) only for binaries
+    /// linked by Go itself. In cgo binaries, where C code can come first in `.text`, the header says 0 and the address
+    /// comes from, in this order: the `runtime.text` symbol, `runtime.firstmoduledata` (Go 1.27 has it in
+    /// `.go.module`, which survives stripping), or a function that is in both `.symtab` and the table. A stripped cgo
+    /// binary from an older Go has none of these. The start of `.text` is then only a guess, and if it is wrong the
+    /// seeded addresses are all off by the same distance.
+    fn read_gopclntab(&mut self) {
+        let Some(sec) = self.sections.iter().find(|s| s.name == b".gopclntab").cloned() else {
+            return;
+        };
+        let Ok((text_lo, text_hi)) = self.text_range() else { return };
+        let data = self.file_range(sec.off, sec.size);
+        let mut r = BinaryReader::new(data);
+        let (Ok(magic), Ok(_pad1), Ok(_pad2), Ok(min_lc), Ok(ptr_size)) = (r.u32(), r.u8(), r.u8(), r.u8(), r.u8())
+        else {
+            return;
+        };
+        if !matches!(magic, GOPCLNTAB_MAGIC_120 | GOPCLNTAB_MAGIC_118) || min_lc != 4 || ptr_size != 8 {
+            return;
+        }
+        let (Ok(nfunc), Ok(_nfiles), Ok(header_text_start), Ok(funcname_off)) = (r.u64(), r.u64(), r.u64(), r.u64())
+        else {
+            return;
+        };
+        if r.skip(24).is_err() {
+            return;
+        }
+        let Ok(pcln_off) = r.u64() else { return };
+        let (Ok(ftab_start), Ok(funcname_start), Ok(nfunc)) =
+            (usize::try_from(pcln_off), usize::try_from(funcname_off), usize::try_from(nfunc))
+        else {
+            return;
+        };
+        // Bound nfunc by the section size (each ftab entry is 8 bytes).
+        let Some(avail) = data.len().checked_sub(ftab_start) else { return };
+        let max_funcs = avail / 8;
+        if nfunc == 0 || nfunc > max_funcs {
+            return;
+        }
+        let mut text_base = match header_text_start {
+            0 => self.go_text_start.or_else(|| self.go_module_text(sec.addr)).unwrap_or(0),
+            start => start,
+        };
+        if text_base == 0 && !self.symnames.is_empty() {
+            let by_name: HashMap<&str, u64> = self.symnames.iter().map(|(&addr, n)| (n.as_ref(), addr)).collect();
+            let mut probe_names = NameLimit(self.read_limit());
+            for i in 0..nfunc.min(64) {
+                let Some(entry_pos) = i.checked_mul(8).and_then(|o| ftab_start.checked_add(o)) else { break };
+                let Some(chunk) = data.get(entry_pos..entry_pos + 8) else { break };
+                let mut er = BinaryReader::new(chunk);
+                let (Ok(entry_off), Ok(func_off)) = (er.u32(), er.u32()) else { break };
+                let Some(fpos) = ftab_start.checked_add(func_off as usize) else { continue };
+                let Some(name_bytes) = fpos.checked_add(8).and_then(|e| data.get(fpos + 4..e)) else { continue };
+                let Ok(name_off) = BinaryReader::new(name_bytes).u32() else { continue };
+                let Some(npos) = funcname_start.checked_add(name_off as usize) else { continue };
+                let Some(slice) = data.get(npos..) else { continue };
+                if let Some(name) = probe_names.read(slice) {
+                    if let Some(&sym_addr) = by_name.get(name.as_ref()) {
+                        if let Some(cand) = sym_addr.checked_sub(u64::from(entry_off)) {
+                            if cand >= text_lo && cand < text_hi && cand & 3 == 0 {
+                                text_base = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if text_base == 0 {
+            text_base = self
+                .sections
+                .iter()
+                .find(|s| s.name == b".text" && s.flags & SHF_EXECINSTR != 0)
+                .map(|s| s.addr)
+                .or_else(|| self.xsecs.first().map(|&(lo, _)| lo))
+                .unwrap_or(0);
+        }
+        if text_base == 0 || text_base < text_lo || text_base >= text_hi || text_base & 3 != 0 {
+            return;
+        }
+        let in_text = |a: u64| a >= text_lo && a < text_hi && a & 3 == 0;
+        let had_eh_fdes = !self.fdes.is_empty();
+        let mut names = NameLimit(self.read_limit());
+        let mut go_fdes: Vec<(u64, u64)> = Vec::with_capacity(nfunc + 1);
+        for i in 0..nfunc {
+            let Some(entry_pos) = i.checked_mul(8).and_then(|o| ftab_start.checked_add(o)) else { break };
+            let Some(entry_end) = entry_pos.checked_add(8) else { break };
+            let Some(chunk) = data.get(entry_pos..entry_end) else { break };
+            let mut er = BinaryReader::new(chunk);
+            let (Ok(entry_off), Ok(func_off)) = (er.u32(), er.u32()) else { break };
+            let Some(start) = text_base.checked_add(u64::from(entry_off)) else { continue };
+            if !in_text(start) {
+                continue;
+            }
+            let next_off = entry_end
+                .checked_add(4)
+                .and_then(|e| data.get(entry_end..e))
+                .and_then(|c| BinaryReader::new(c).u32().ok())
+                .filter(|&n| n > entry_off);
+            let end = next_off
+                .and_then(|n| text_base.checked_add(u64::from(n)))
+                .unwrap_or_else(|| start.saturating_add(4))
+                .min(text_hi);
+            self.funcsyms.push(start);
+            if had_eh_fdes {
+                self.go_entries.push(start);
+            }
+            let mut is_goexit = false;
+            if let Some(fpos) = ftab_start.checked_add(func_off as usize) {
+                // `_func` layout (Go 1.18+): +0 entryOff(u32), +4 nameOff(i32), +8 args(i32), +12 deferreturn(u32).
+                if let Some(name_bytes) = fpos.checked_add(8).and_then(|e| data.get(fpos + 4..e)) {
+                    if let Ok(name_off) = BinaryReader::new(name_bytes).u32() {
+                        if let Some(npos) = funcname_start.checked_add(name_off as usize) {
+                            if let Some(slice) = data.get(npos..) {
+                                if let Some(name) = names.read(slice) {
+                                    if is_go_returning(&name) {
+                                        self.go_returning.insert(start);
+                                    }
+                                    if matches!(name.as_ref(), "runtime.deferreturn" | "runtime.deferreturn.abi0") {
+                                        self.go_deferreturn.insert(start);
+                                    }
+                                    if matches!(name.as_ref(), "runtime.goexit" | "runtime.goexit.abi0") {
+                                        is_goexit = true;
+                                    }
+                                    if !name.is_empty() {
+                                        self.symnames.entry(start).or_insert(name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(defer_bytes) = fpos.checked_add(16).and_then(|e| data.get(fpos + 12..e)) {
+                    if let Ok(defer_off) = BinaryReader::new(defer_bytes).u32() {
+                        if defer_off != 0 {
+                            if let Some(defer_pc) = start.checked_add(u64::from(defer_off)) {
+                                if in_text(defer_pc) {
+                                    self.go_entries.push(defer_pc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if is_goexit {
+                // New goroutines set LR = runtime.goexit + 4 so returning from the goroutine enters goexit1.
+                // Always seed goexit + 4 in `go_entries` so it survives even when `.eh_frame` populated `fdes`.
+                if let Some(after) = start.checked_add(4) {
+                    if in_text(after) {
+                        self.go_entries.push(after);
+                        if end > after {
+                            go_fdes.push((start, after));
+                            go_fdes.push((after, end));
+                            continue;
+                        }
+                    }
+                }
+            }
+            go_fdes.push((start, end));
+        }
+        if go_fdes.is_empty() {
+            return;
+        }
+        self.is_go = true;
+        // Also seed any Go runtime symbols from `.symtab` (e.g. `.abi0` wrappers) now that `is_go` is confirmed.
+        for (&addr, name) in &self.symnames {
+            if !in_text(addr) {
+                continue;
+            }
+            if is_go_returning(name) {
+                self.go_returning.insert(addr);
+            }
+            if matches!(name.as_ref(), "runtime.deferreturn" | "runtime.deferreturn.abi0") {
+                self.go_deferreturn.insert(addr);
+            }
+            if matches!(name.as_ref(), "runtime.goexit" | "runtime.goexit.abi0") {
+                if let Some(after) = addr.checked_add(4) {
+                    if in_text(after) {
+                        self.go_entries.push(after);
+                    }
+                }
+            }
+        }
+        if !had_eh_fdes {
+            go_fdes.sort_unstable();
+            self.fdes = go_fdes;
         }
     }
 
@@ -685,5 +950,145 @@ mod tests {
     fn a_file_without_code() {
         let bytes = put(file(), E_PHNUM, [0, 0]);
         assert!(matches!(Elf::parse(&bytes).unwrap().text_range(), Err(Error::NoExecutableSegment)));
+    }
+
+    fn attach_gopclntab(mut bytes: Vec<u8>, pcln: &[u8]) -> Vec<u8> {
+        let pcln_file_off = bytes.len() as u64;
+        bytes.extend(pcln);
+        let shstr_off = bytes.len() as u64;
+        let shstr = b"\0.gopclntab\0.shstrtab\0";
+        bytes.extend(shstr);
+        let shoff = bytes.len() as u64;
+        let mut shdr = |name: u32, ty: u32, off: u64, size: u64| {
+            bytes.extend(name.to_le_bytes());
+            bytes.extend(ty.to_le_bytes());
+            bytes.extend(0u64.to_le_bytes()); // flags
+            bytes.extend(0u64.to_le_bytes()); // addr
+            bytes.extend(off.to_le_bytes());
+            bytes.extend(size.to_le_bytes());
+            bytes.extend([0u8; 24]); // link, info, addralign, entsize
+        };
+        shdr(0, 0, 0, 0);
+        shdr(1, SHT_PROGBITS, pcln_file_off, pcln.len() as u64);
+        shdr(12, 3, shstr_off, shstr.len() as u64);
+        bytes = put(bytes, E_SHOFF, shoff.to_le_bytes());
+        bytes = put(bytes, 58, 64u16.to_le_bytes()); // e_shentsize
+        bytes = put(bytes, E_SHNUM, 3u16.to_le_bytes());
+        put(bytes, 62, 2u16.to_le_bytes()) // e_shstrndx
+    }
+
+    #[test]
+    fn gopclntab_seeds_functions_deferreturn_and_go_runtime_helpers() {
+        // Build a minimal Go 1.20+ .gopclntab with 4 functions: main.main (deferreturn=+4),
+        // runtime.morestack, runtime.deferreturn, runtime.goexit.
+        let mut pcln = Vec::new();
+        pcln.extend(GOPCLNTAB_MAGIC_120.to_le_bytes());
+        pcln.extend([0, 0, 4, 8]); // pad1, pad2, minLC=4, ptrSize=8
+        pcln.extend(4u64.to_le_bytes()); // nfunc
+        pcln.extend(0u64.to_le_bytes()); // nfiles
+        pcln.extend(TEXT.to_le_bytes()); // textStart
+        let funcname_off = 72u64;
+        pcln.extend(funcname_off.to_le_bytes());
+        pcln.extend([0u64; 3].map(u64::to_le_bytes).concat()); // cu, filetab, pctab
+        let names = b"main.main\0runtime.morestack.abi0\0runtime.deferreturn\0runtime.goexit.abi0\0";
+        let pcln_off = funcname_off + names.len() as u64;
+        pcln.extend(pcln_off.to_le_bytes());
+        assert_eq!(pcln.len(), funcname_off as usize);
+        pcln.extend(names);
+        // ftab: (nfunc + 1) * 8 bytes, followed by 4 _func records (16 bytes each: entryOff, nameOff, args, deferreturn)
+        let func_recs_base = (5 * 8) as u32;
+        let name_offs: [u32; 4] = [0, 10, 33, 53];
+        let entry_offs: [u32; 5] = [0, 8, 16, 24, 36];
+        let defer_offs: [u32; 4] = [4, 0, 0, 0];
+        for (i, &off) in entry_offs[..4].iter().enumerate() {
+            pcln.extend(off.to_le_bytes());
+            pcln.extend((func_recs_base + (i as u32) * 16).to_le_bytes());
+        }
+        pcln.extend(entry_offs[4].to_le_bytes());
+        pcln.extend(0u32.to_le_bytes());
+        for i in 0..4 {
+            pcln.extend(entry_offs[i].to_le_bytes());
+            pcln.extend(name_offs[i].to_le_bytes());
+            pcln.extend(0u32.to_le_bytes()); // args
+            pcln.extend(defer_offs[i].to_le_bytes()); // deferreturn
+        }
+
+        let base = TestElf::new(&[movz(0, 1), RET, movz(0, 2), RET, movz(0, 3), RET, movz(0, 4), RET, RET]).build();
+        let bytes = attach_gopclntab(base, &pcln);
+        let elf = Elf::parse(&bytes).unwrap();
+        assert!(elf.is_go);
+        assert!(elf.go_returning.contains(&(TEXT + 8)) && elf.go_returning.len() == 1);
+        assert!(elf.go_deferreturn.contains(&(TEXT + 16)) && elf.go_deferreturn.len() == 1);
+        // main.main's _func.deferreturn (+4) and runtime.goexit+4 (+28) are always seeded in go_entries.
+        assert!(elf.go_entries.contains(&(TEXT + 4)));
+        assert!(elf.go_entries.contains(&(TEXT + 28)));
+        assert_eq!(
+            elf.fdes,
+            [
+                (TEXT, TEXT + 8),
+                (TEXT + 8, TEXT + 16),
+                (TEXT + 16, TEXT + 24),
+                (TEXT + 24, TEXT + 28),
+                (TEXT + 28, TEXT + 36),
+            ]
+        );
+        assert_eq!(elf.symnames.get(&(TEXT + 24)).map(Cow::as_ref), Some("runtime.goexit.abi0"));
+    }
+
+    #[test]
+    fn stripped_cgo_text_base_comes_from_firstmoduledata() {
+        let word = |v: u64| v.to_le_bytes();
+        let module = |pclntab: u64, minpc: u64, text: u64| {
+            [word(pclntab).to_vec(), vec![0; 6 * 24 + 8], word(minpc).to_vec(), word(0).to_vec(), word(text).to_vec()]
+                .concat()
+        };
+        let text_of = |data: &[u8]| {
+            let bytes = TestElf::new(&[RET]).build();
+            let mut elf = Elf::parse(&bytes).unwrap();
+            elf.bytes = data;
+            let size = data.len() as u64;
+            elf.sections = vec![Section { name: b".go.module", ty: 1, flags: 0, addr: 0, off: 0, size, link: 0 }];
+            elf.go_module_text(0x5000)
+        };
+        assert_eq!(text_of(&module(0x5000, TEXT + 80, TEXT + 80)), Some(TEXT + 80));
+        assert_eq!(text_of(&module(0x6000, TEXT, TEXT)), None); // another table
+        assert_eq!(text_of(&module(0, 0, 0)), None); // unrelocated PIE
+        assert_eq!(text_of(&module(0x5000, TEXT, TEXT + 80)), None); // another layout
+        assert_eq!(text_of(&module(0x5000, TEXT, TEXT)[..100]), None);
+    }
+
+    #[test]
+    fn malformed_gopclntab_overflows_do_not_panic() {
+        for (text_start, entry_off, defer_off) in
+            [(u64::MAX - 3, 0u32, 0u32), (TEXT, u32::MAX, 0u32), (TEXT, 0u32, u32::MAX)]
+        {
+            let mut pcln = Vec::new();
+            pcln.extend(GOPCLNTAB_MAGIC_120.to_le_bytes());
+            pcln.extend([0, 0, 4, 8]);
+            pcln.extend(1u64.to_le_bytes());
+            pcln.extend(0u64.to_le_bytes());
+            pcln.extend(text_start.to_le_bytes());
+            let funcname_off = 72u64;
+            pcln.extend(funcname_off.to_le_bytes());
+            pcln.extend([0u64; 3].map(u64::to_le_bytes).concat());
+            let names = b"runtime.goexit.abi0\0";
+            let pcln_off = funcname_off + names.len() as u64;
+            pcln.extend(pcln_off.to_le_bytes());
+            pcln.extend(names);
+            // ftab: 2 entries (16 bytes), followed by 1 _func record (16 bytes)
+            pcln.extend(entry_off.to_le_bytes());
+            pcln.extend(16u32.to_le_bytes());
+            pcln.extend(u32::MAX.to_le_bytes());
+            pcln.extend(0u32.to_le_bytes());
+            pcln.extend(entry_off.to_le_bytes());
+            pcln.extend(0u32.to_le_bytes());
+            pcln.extend(0u32.to_le_bytes());
+            pcln.extend(defer_off.to_le_bytes());
+
+            let base = TestElf::new(&[movz(0, 1), RET]).build();
+            let bytes = attach_gopclntab(base, &pcln);
+            let elf = Elf::parse(&bytes).unwrap();
+            assert!(elf.go_entries.iter().all(|&a| (TEXT..TEXT + 8).contains(&a)));
+        }
     }
 }
