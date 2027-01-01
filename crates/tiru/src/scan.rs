@@ -1,48 +1,36 @@
 //! The per-instruction pass over the executable segments, and the entry points that follow from it.
+use crate::arch::a64::{self, Addr, Ctl, Effects, Insn, LoadExt};
 use crate::config::Config;
 use crate::elf::{is_setjmp, Elf};
 use crate::error::Error;
-use crate::lift::{lift, Ctl, Em};
 use crate::tables::Tables;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// what one instruction word does, as recorded by a trial run of the lifter
+/// one instruction word: decoded, and what it does (see `Effects`)
 #[derive(Clone)]
 pub(crate) struct Info {
     /// supported; if not, the word acts as a trap
     pub(crate) ok: bool,
     pub(crate) ctl: Ctl,
-    /// registers read before they are written, and registers written (bits as in `lift`)
     pub(crate) uses: u128,
     pub(crate) defs: u128,
-    /// conditions tested, and whether the flags are also read in another way
     pub(crate) cond_uses: u16,
-    pub(crate) raw: bool,
-    /// adr and adrp: the register and the address it is set to
-    pub(crate) konst: Option<(u8, u64)>,
+    pub(crate) raw_flags: bool,
     pub(crate) word: u32,
+    pub(crate) insn: Insn,
 }
 
 impl Info {
     pub(crate) fn decode(a: u64, word: u32) -> Info {
-        let mut em = Em::new();
-        em.begin_insn();
-        match lift(&mut em, a, word) {
-            Ok(ctl) => Info {
-                ok: true,
-                ctl,
-                uses: em.uses,
-                defs: em.defs,
-                cond_uses: em.cond_uses,
-                raw: em.raw_flags,
-                konst: em.konst,
-                word,
-            },
-            Err(_) => Info::unsupported(word),
-        }
+        Info::new(word, a64::decode(word, a))
     }
-    fn unsupported(word: u32) -> Info {
-        Info { ok: false, ctl: Ctl::Trap, uses: 0, defs: 0, cond_uses: 0, raw: false, konst: None, word }
+    fn new(word: u32, insn: Insn) -> Info {
+        let Effects { ctl, uses, defs, cond_uses, raw_flags } = a64::effects(&insn);
+        Info { ok: insn != Insn::Unsupported, ctl, uses, defs, cond_uses, raw_flags, word, insn }
+    }
+    pub(crate) fn effects(&self) -> Effects {
+        let Info { ctl, uses, defs, cond_uses, raw_flags, .. } = *self;
+        Effects { ctl, uses, defs, cond_uses, raw_flags }
     }
 }
 
@@ -69,7 +57,7 @@ impl<'a> Text<'a> {
             let word = t.elf.u32at(a).unwrap_or(0) as u32;
             let in_code = t.intext(a);
             // a zero word is padding (or udf #0)
-            let info = if word == 0 || !in_code { Info::unsupported(word) } else { Info::decode(a, word) };
+            let info = if word == 0 || !in_code { Info::new(word, Insn::Unsupported) } else { Info::decode(a, word) };
             if let Ctl::Call(target) = info.ctl {
                 t.calls.insert(target);
             }
@@ -106,13 +94,34 @@ impl<'a> Text<'a> {
         let end = self.index(end.clamp(self.lo, self.hi));
         self.index(start.clamp(self.lo, self.hi)).min(end)..end
     }
-    /// the addresses of all `br` instructions
-    pub(crate) fn indirect_branches(&self) -> impl Iterator<Item = u64> + '_ {
-        self.supported().filter(|(_, _, i)| matches!(i.ctl, Ctl::JumpReg(_))).map(|(_, a, _)| a)
-    }
     /// supported instructions with their addresses
     fn supported(&self) -> impl Iterator<Item = (usize, u64, &Info)> {
         self.infos.iter().enumerate().filter(|(_, i)| i.ok).map(|(k, i)| (k, self.addr(k), i))
+    }
+
+    /// PLT stubs: adrp x16 ; ldr x17, [x16, #off] ; add x16, x16, #off ; br x17
+    pub(crate) fn plt_stubs(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..self.infos.len()).map(|k| self.addr(k)).filter(|&a| self.import_slot(a).is_some())
+    }
+    /// the address of the slot that the PLT stub at `a` loads, if there is one
+    fn import_slot(&self, a: u64) -> Option<u64> {
+        let stub = self.infos.get(self.index(a)..)?.get(..4)?;
+        let Insn::Adr { page: true, rd: 16, target: page } = stub[0].insn else { return None };
+        let addr = match stub[1].insn {
+            Insn::Load { size: 3, ext: LoadExt::Zero, rt: 17, rn: 16, addr } => addr,
+            _ => return None,
+        };
+        let (Addr::Offset(offset), Insn::Br { rn: 17 }) = (addr, stub[3].insn) else { return None };
+        let add = matches!(stub[2].insn, Insn::AddSubImm { sf: true, sub: false, s: false, rd: 16, rn: 16, .. });
+        add.then(|| page.wrapping_add(offset as u64))
+    }
+    /// the name of the function that the PLT stub at `a` calls
+    fn import_of(&self, a: u64) -> Option<&str> {
+        self.elf.jmpslots.get(&self.import_slot(a)?).map(|name| name.as_ref())
+    }
+    /// whether there is a PLT stub at `a` for a function that does not return
+    pub(crate) fn is_noreturn_stub(&self, a: u64) -> bool {
+        self.import_of(a).is_some_and(|name| NORETURN_NAMES.contains(&name))
     }
 
     /// code addresses stored in the data segments: (where, address)
@@ -231,10 +240,9 @@ impl Seeds {
     /// addresses computed by adr, or by adrp and an add shortly after it
     fn add_code_pointers(&mut self, text: &Text, tables: &Tables) {
         // the base address of a relative jump table is not a function
-        let anchors: HashSet<u64> = tables.sites.values().map(|t| t.anchor_insn).collect();
         for (k, inf) in text.infos.iter().enumerate() {
-            let Some((r, v)) = inf.konst else { continue };
-            if anchors.contains(&text.addr(k)) {
+            let Insn::Adr { page, rd, target: v } = inf.insn else { continue };
+            if tables.anchors.contains(&text.addr(k)) {
                 continue;
             }
             let mut add = |target: u64| {
@@ -242,16 +250,18 @@ impl Seeds {
                     self.counts.code_taken += 1
                 }
             };
-            if inf.word >> 31 == 0 {
+            if !page {
                 add(v);
                 continue;
             }
             for next in text.infos.iter().skip(k + 1).take(15) {
-                let w = next.word;
-                if w & 0xFFC0_0000 == 0x9100_0000 && ((w >> 5) & 31) as u8 == r {
-                    add(v.wrapping_add(((w >> 10) & 0xFFF).into()));
+                match next.insn {
+                    Insn::AddSubImm { sf: true, sub: false, s: false, rn, imm: imm @ 0..=0xFFF, .. } if rn == rd => {
+                        add(v.wrapping_add(imm.into()))
+                    }
+                    _ => {}
                 }
-                if (next.defs >> r) & 1 == 1 {
+                if (next.defs >> rd) & 1 == 1 {
                     break;
                 }
             }
@@ -281,25 +291,13 @@ impl Seeds {
         self.entries.extend(functions.filter(|&a| text.is_code(a)));
     }
 
-    /// PLT stubs: adrp x16 ; ldr x17, [x16, #off] ; add x16, x16, #off ; br x17
     fn find_plt(&mut self, text: &Text, setjmp: &mut HashSet<u64>) {
-        for (k, stub) in text.infos.windows(4).enumerate() {
-            let [adrp, ldr, add, br] = [stub[0].word, stub[1].word, stub[2].word, stub[3].word];
-            if adrp & 0x9F00_001F != 0x9000_0010
-                || ldr & 0xFFC0_03FF != 0xF940_0211
-                || add & 0xFFC0_03FF != 0x9100_0210
-                || br != 0xD61F_0220
-            {
-                continue;
-            }
-            let a = text.addr(k);
+        for a in text.plt_stubs() {
             self.plt.insert(a);
-            let slot = stub[0].konst.map(|(_, page)| page.wrapping_add(u64::from((ldr >> 10) & 0xFFF) * 8));
-            let Some(name) = slot.and_then(|slot| text.elf.jmpslots.get(&slot)) else { continue };
-            if NORETURN_NAMES.contains(&name.as_ref()) {
+            if text.is_noreturn_stub(a) {
                 self.noreturn.insert(a);
             }
-            if is_setjmp(name) {
+            if text.import_of(a).is_some_and(is_setjmp) {
                 setjmp.insert(a);
             }
         }

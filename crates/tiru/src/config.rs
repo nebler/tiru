@@ -43,6 +43,8 @@ pub struct Config {
     pub reentry_period: i32,
     /// at direct calls, synchronise only the registers the callee can touch
     pub summaries: bool,
+    /// pass the argument and result registers of direct calls as Wasm parameters and results (needs `summaries`)
+    pub call_abi: bool,
     /// LD2 with one shuffle per register instead of lane by lane
     pub ld2_shuffle: bool,
 
@@ -111,6 +113,7 @@ impl Default for Config {
             reentry: true,
             reentry_period: REENTRY_PERIOD,
             summaries: true,
+            call_abi: true,
             ld2_shuffle: true,
             regmem: false,
             trust_abi: false,

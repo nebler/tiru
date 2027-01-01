@@ -1,12 +1,25 @@
-//! Jump-table recovery: what each `br` can jump to, found by following registers backwards from it.
+//! Jump-table recovery: what each `br` can jump to.
 //!
-//! A table is only trusted as far as its evidence goes (see `Bound`), and the dispatch code that `emit` generates
-//! always compares the actual target address, so a missed entry costs speed and not correctness.
+//! The code around every `br` is run on abstract values (`crate::arch::a64::values`), forward from the entries of
+//! functions and through loops until nothing changes. A `br` that turns out to go through a table adds edges to the
+//! graph, which may lead to code with further tables. A base address that was computed long before its use, copied,
+//! spilled to the stack, or that arrives along several paths, needs no special treatment in this.
+//!
+//! Where that does not tell the targets, a `br` gets all labels of its function that it could go to. Either way, the
+//! code that `emit` generates compares the actual target address, so a wrong entry costs speed and not correctness, and
+//! so does a missed one that is found as a function or label in another way.
+//!
+//! `Table::bounded` is different: it must be right. `dataflow` and `abi` take it as proof that the `br` only goes to the
+//! targets of the table, and keep registers in locals that other code would look for in their globals. So it needs more
+//! than finding the table: a limit of the index from a range check or the number of its bits, entries that cannot change,
+//! no assumption on the way to the table's address (`State::is_assumed`), and a function in which every way to the `br`
+//! was followed (`Flow::incomplete`).
+use crate::arch::a64::values::{read_slot, EntryExt, Limit, Shape, Shapes, State, Value};
+use crate::arch::a64::{Ctl, Extend, Insn};
 use crate::config::Config;
-use crate::lift::{Ctl, FLAGS};
-use crate::scan::{Info, Text};
+use crate::scan::Text;
 use crate::types::IndexExt;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 /// a resolved `br`
@@ -20,7 +33,7 @@ pub(crate) struct Table {
     pub(crate) esize: u8,
     /// the entries are addresses, not offsets
     pub(crate) absolute: bool,
-    /// a range check gave the number of entries
+    /// these are all targets: the number of entries is known, and the program cannot change them
     pub(crate) bounded: bool,
     /// the table address was computed before the straight-line code that ends in the `br`
     pub(crate) hoisted: bool,
@@ -45,260 +58,21 @@ pub(crate) struct Tables {
     pub(crate) sites: HashMap<u64, Table>,
     /// `br`s that load their target from a table that could not be read
     pub(crate) unresolved: HashSet<u64>,
+    /// what relative entries are added to: labels, too
+    pub(crate) anchors: HashSet<u64>,
     /// code addresses in data that are labels of a function and not functions
     pub(crate) label_targets: HashSet<u64>,
     /// how many sites got the label set of their function
     pub(crate) labelset_sites: u32,
 }
 
-/// The number of entries of a table.
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct Bound {
-    value: u64,
-    /// Whether the compare tested the register that indexes the table. If not (a two-level dispatch `ldrb w0, [map,
-    /// w1]; ldr x1, [labels, x0, lsl #3]`, or an unrelated compare), `read_table` reads up to the larger of the
-    /// bound and the next known table, and stops at an invalid entry instead of failing.
-    certain: bool,
-}
-
-/// where the entries of a table are, and how they become a target
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct Load {
-    tbl: u64,
-    esize: u8,
-    signed: bool,
-    hoisted: bool,
-    index: Option<TableIndex>,
-    /// the number of entries, if a compare tested this load's index register (see `Bound::certain`)
-    limit: Option<u64>,
-}
-
-/// the symbolic value of a register
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Sym {
-    Unknown,
-    /// a constant, and the instruction that computed it (0: before the window)
-    Const(u64, u64),
-    /// a code address loaded from one fixed slot of a read-only table
-    Slot {
-        addr: u64,
-        hoisted: bool,
-    },
-    Load(Load),
-    /// anchor + (entry << shift)
-    Target {
-        load: Load,
-        anchor: u64,
-        shift: u8,
-        anchor_insn: u64,
-    },
-}
-
-/// result of the backwards search for a constant
-#[derive(Clone, Copy, PartialEq)]
-enum Reaching {
-    Value(u64),
-    Conflict,
-    /// no path reached a definition
-    Nothing,
-}
-
-// instruction fields and forms
-fn rd(w: u32) -> usize {
-    (w & 31) as usize
-}
-fn rn(w: u32) -> usize {
-    ((w >> 5) & 31) as usize
-}
-fn rt2(w: u32) -> usize {
-    ((w >> 10) & 31) as usize
-}
-fn rm(w: u32) -> usize {
-    ((w >> 16) & 31) as usize
-}
-fn imm12(w: u32) -> u64 {
-    ((w >> 10) & 0xFFF).into()
-}
-/// the byte offset of a 64-bit ldp or stp
-fn pair_offset(w: u32) -> u64 {
-    (i64::from((w >> 15) & 0x7F) << 57 >> 54) as u64
-}
-/// add xd, xn, #imm (imm not shifted)
-fn is_add_imm(w: u32) -> bool {
-    w & 0xFFC0_0000 == 0x9100_0000
-}
-/// mov xd, xm
-fn is_mov(w: u32) -> bool {
-    w & 0xFFE0_FFE0 == 0xAA00_03E0
-}
-/// add xd, xn, xm with a shift or an extension
-fn is_add_reg(w: u32) -> bool {
-    w & 0xFF20_0000 == 0x8B00_0000 || w & 0xFFE0_0000 == 0x8B20_0000
-}
-/// cmp wn or xn, #imm
-fn is_cmp_imm(w: u32) -> bool {
-    w & 0x7F80_001F == 0x7100_001F
-}
-/// b.cond
-fn is_cond_branch(w: u32) -> bool {
-    w & 0xFF00_0010 == 0x5400_0000
-}
-const HS: u32 = 2;
-const LO: u32 = 3;
-const HI: u32 = 8;
-const LS: u32 = 9;
-
-/// an integer load with the stack pointer as its base: a spill reload or the restore of a callee-saved register
-fn is_stack_load(w: u32) -> bool {
-    (w & 0x3A00_0000 == 0x2800_0000 || w & 0x3A00_0000 == 0x3800_0000) && rn(w) == 31 && (w >> 26) & 1 == 0
-}
-
-/// a 64-bit store of one or two registers at sp + offset
-struct StackStore {
-    offset: u64,
-    regs: [Option<usize>; 2],
-    writeback: bool,
-}
-
-impl StackStore {
-    fn decode(w: u32) -> Option<StackStore> {
-        if rn(w) != 31 {
-            return None;
-        }
-        let pair = |writeback| StackStore { offset: pair_offset(w), regs: [Some(rd(w)), Some(rt2(w))], writeback };
-        match w & 0xFFC0_0000 {
-            0xF900_0000 => Some(StackStore { offset: imm12(w) * 8, regs: [Some(rd(w)), None], writeback: false }),
-            0xA900_0000 => Some(pair(false)),
-            0xA980_0000 | 0xA880_0000 => Some(pair(true)),
-            _ => None,
-        }
-    }
-    /// the register stored in the slot at sp + `offset`
-    fn to_slot(&self, offset: u64) -> Option<usize> {
-        if self.offset == offset {
-            self.regs[0]
-        } else if self.offset.wrapping_add(8) == offset {
-            self.regs[1]
-        } else {
-            None
-        }
-    }
-}
-
-/// whether control continues at the next instruction
-fn falls_through(inf: &Info) -> bool {
-    inf.ok && !matches!(inf.ctl, Ctl::Jump(_) | Ctl::Ret(_) | Ctl::JumpReg(_) | Ctl::Trap)
-}
-
-impl Info {
-    fn sets(&self, reg: usize) -> bool {
-        (self.defs >> reg) & 1 == 1
-    }
-}
-
 impl Tables {
     /// `data_pointers`: see `Text::data_pointers`
     pub(crate) fn resolve(text: &Text, data_pointers: &[(u64, u64)], cfg: &Config) -> Tables {
-        let labelsets = cfg.fdes && !text.elf.fdes.is_empty();
-        let mut tables = Tables::default();
-        let search = Search::new(text);
-        let found = search.all_sites();
-        let starts: BTreeSet<u64> = found
-            .iter()
-            .filter_map(|(_, sym, _)| match sym {
-                Sym::Load(l) | Sym::Target { load: l, .. } => Some(l.tbl),
-                _ => None,
-            })
-            .collect();
-        tables.read_sites(text, found, &starts, labelsets);
-        if labelsets {
-            tables.add_switch_targets(&search, &starts);
-            tables.add_labels(text, data_pointers);
-        }
-        tables
-    }
-
-    /// `labelsets`: unresolved `br`s will get the label set of their function, so label tables whose base register
-    /// comes from outside the straight-line window are left to that: clang tail-merges the dispatch code of computed
-    /// gotos, and the blocks that reach such a merged dispatch can be entered through other tables, where the
-    /// backward search cannot see
-    fn read_sites(
-        &mut self,
-        text: &Text,
-        found: Vec<(u64, Sym, Option<Bound>)>,
-        starts: &BTreeSet<u64>,
-        labelsets: bool,
-    ) {
-        let mut failed: HashSet<u64> = HashSet::new();
-        for (a, sym, bound) in found {
-            let hoisted_labels =
-                matches!(sym, Sym::Load(Load { hoisted: true, esize: 8, .. }) | Sym::Slot { hoisted: true, .. });
-            if hoisted_labels && labelsets {
-                self.unresolved.insert(a);
-                continue;
-            }
-            let Some(table) = read_table(text, sym, bound, starts) else {
-                if matches!(sym, Sym::Load(Load { esize: 8, .. }) | Sym::Slot { .. } | Sym::Target { .. }) {
-                    failed.insert(a);
-                    self.unresolved.insert(a);
-                }
-                continue;
-            };
-            // several entries for one site (a reloaded spill slot written from several tables): the union
-            match self.sites.get_mut(&a) {
-                Some(t) => {
-                    t.index = None;
-                    t.add_targets(table.targets)
-                }
-                None => {
-                    self.sites.insert(a, table);
-                }
-            }
-        }
-        for a in failed {
-            self.sites.remove(&a);
-        }
-    }
-
-    /// An unresolved `br` in a function that computes switch targets elsewhere (kept in a register or a spill slot
-    /// across a long stretch of code) may go to any of them: it gets the union of the switch tables computed in its
-    /// function. A real tail call through such a `br` still leaves through the indirect-jump fallback.
-    fn add_switch_targets(&mut self, search: &Search, starts: &BTreeSet<u64>) {
-        let mut per_function: HashMap<(u64, u64), Vec<u64>> = HashMap::new();
-        for a in search.text.indirect_branches() {
-            let Some(f) = search.text.elf.fde_of(a).filter(|_| !self.sites.contains_key(&a)) else { continue };
-            let targets = per_function.entry(f).or_insert_with(|| search.switch_targets(f, starts));
-            if !targets.is_empty() {
-                self.sites.insert(a, Table::label_set(targets.clone(), 4, true));
-            }
-        }
-    }
-
-    /// An unresolved `br` may go to any address-taken label inside its own function. Typically it is fed by a scaled
-    /// 8-byte table load nearby, but the load of a computed-goto target can also be far from the `br` (hoisted, or
-    /// kept in a register across a long handler), so every unresolved `br` in a function with address-taken labels
-    /// gets the label set; a target outside the set still leaves through the indirect-jump fallback (a real tail
-    /// call).
-    fn add_labels(&mut self, text: &Text, data_pointers: &[(u64, u64)]) {
-        let functions: HashSet<u64> = text.elf.fdes.iter().map(|f| f.0).collect();
-        let taken: BTreeSet<u64> = data_pointers.iter().map(|x| x.1).collect();
-        for a in text.indirect_branches() {
-            if self.sites.get(&a).is_some_and(|t| !t.labelset) {
-                continue;
-            }
-            let Some((start, end)) = text.elf.fde_of(a) else { continue };
-            let labels = taken.range(start + 1..end.max(start + 1)).copied();
-            let targets: Vec<u64> = labels.filter(|t| !functions.contains(t) && !text.calls.contains(t)).collect();
-            self.label_targets.extend(&targets);
-            match self.sites.get_mut(&a) {
-                Some(t) => t.add_targets(targets),
-                None if targets.is_empty() => continue,
-                None => {
-                    self.sites.insert(a, Table::label_set(targets, 8, false));
-                }
-            }
-            self.labelset_sites += 1
-        }
+        let mut flow = Flow::new(text);
+        let labels = if cfg.fdes { Labels::new(text, data_pointers) } else { Labels::default() };
+        flow.run(&labels);
+        flow.tables(&labels)
     }
 
     pub(crate) fn describe(&self, out: &mut String) {
@@ -316,7 +90,7 @@ impl Tables {
 }
 
 impl Table {
-    fn label_set(targets: Vec<u64>, esize: u8, hoisted: bool) -> Table {
+    fn label_set(targets: Vec<u64>, esize: u8) -> Table {
         Table {
             labelset: true,
             targets,
@@ -324,706 +98,696 @@ impl Table {
             esize,
             absolute: false,
             bounded: false,
-            hoisted,
+            hoisted: false,
             anchor_insn: 0,
             index: None,
         }
     }
-    fn add_targets(&mut self, targets: Vec<u64>) {
-        for t in targets {
-            if !self.targets.contains(&t) {
-                self.targets.push(t)
-            }
+}
+
+/// The address-taken labels: code addresses in data that are inside a function, so that they can only be the targets of a
+/// computed goto.
+#[derive(Default)]
+struct Labels {
+    functions: HashSet<u64>,
+    taken: BTreeSet<u64>,
+}
+
+impl Labels {
+    fn new(text: &Text, data_pointers: &[(u64, u64)]) -> Labels {
+        Labels {
+            functions: text.elf.fdes.iter().map(|f| f.0).collect(),
+            taken: data_pointers.iter().map(|x| x.1).collect(),
         }
+    }
+    fn of<'s>(&'s self, text: &'s Text, (start, end): (u64, u64)) -> impl Iterator<Item = u64> + 's {
+        let inside = self.taken.range(start + 1..end.max(start + 1)).copied();
+        inside.filter(|t| !self.functions.contains(t) && !text.calls.contains(t))
     }
 }
 
-/// the table a symbolic value describes (None if it is not a table or does not read as one)
-fn read_table(text: &Text, sym: Sym, bound: Option<Bound>, starts: &BTreeSet<u64>) -> Option<Table> {
-    let (load, anchor, shift, anchor_insn) = match sym {
-        Sym::Load(load) if load.esize == 8 => (Load { signed: false, ..load }, None, 0, 0),
-        Sym::Slot { addr, hoisted } => {
-            (Load { tbl: addr, esize: 8, signed: false, hoisted, index: None, limit: None }, None, 0, 0)
+/// a table as its entries give it
+struct Entries {
+    targets: Vec<u64>,
+    bounded: bool,
+    /// The number of entries is not known, so the last ones may not belong to the table.
+    unsure: bool,
+}
+
+/// Read the table that a `br` to `value` goes through (None if it is not a table or does not read as one).
+fn read_table(text: &Text, shapes: &Shapes, value: Value, starts: &BTreeSet<u64>) -> Option<Entries> {
+    let shape = match value {
+        Value::Slot(at) => {
+            let target = read_slot(&text.elf, at).filter(|&t| text.is_code(t))?;
+            return Some(Entries { targets: vec![target], bounded: true, unsure: false });
         }
-        Sym::Target { load, anchor, shift, anchor_insn } => (load, Some(anchor), shift, anchor_insn),
+        Value::TableLoad(id) if shapes.get(id).esize == 8 => shapes.get(id),
+        Value::TableTarget(id) => shapes.get(id),
         _ => return None,
     };
-    let Load { tbl, esize, signed, hoisted, index, .. } = load;
-    let next_table = starts.range(tbl.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
-    let room = next_table.saturating_sub(tbl) / u64::from(esize);
-    let bound = if matches!(sym, Sym::Slot { .. }) { Some(Bound { value: 1, certain: true }) } else { bound };
-    // `exact`: every entry must be valid
-    let (exact, count) = match bound {
-        Some(Bound { value, certain: true }) => (true, value),
-        Some(Bound { value, certain: false }) => (false, value.max(room).min(1024)),
-        None => (false, room.min(1024)),
-    };
-    let mut targets = Vec::new();
-    for k in 0..count {
+    let &Shape { tbl, esize, ext, limit, anchor, .. } = shape;
+    let entry = |k: u64| {
         let at = tbl.wrapping_add(k * u64::from(esize));
+        let signed = ext != EntryExt::Zero;
         let raw = match esize {
-            1 => text.elf.u8at(at),
-            2 => text.elf.u16at(at),
-            4 => text.elf.u32at(at),
-            _ => text.elf.relmap.get(&at).copied().or(text.elf.u64at(at)),
+            1 => text.elf.u8at(at)?,
+            2 => text.elf.u16at(at)?,
+            4 => text.elf.u32at(at)?,
+            _ => read_slot(&text.elf, at)?,
         };
-        let target = raw.map(|raw| {
-            let entry = match esize {
-                1 if signed => raw as i8 as u64,
-                2 if signed => raw as i16 as u64,
-                4 if signed => raw as i32 as u64,
-                _ => raw,
-            };
-            anchor.map_or(raw, |anchor| anchor.wrapping_add(entry << shift))
-        });
-        match target.filter(|&t| text.is_code(t)) {
-            Some(t) => targets.push(t),
-            None if exact => return None,
-            None => break,
-        }
-    }
-    if targets.is_empty() {
+        let entry = match esize {
+            1 if signed => raw as i8 as u64,
+            2 if signed => raw as i16 as u64,
+            4 if signed => raw as i32 as u64,
+            _ => raw,
+        };
+        let target = anchor.map_or(entry, |anchor| anchor.address.wrapping_add(entry << anchor.shift));
+        text.is_code(target).then_some(target)
+    };
+    let next_table = starts.range(tbl.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
+    let room = (next_table.saturating_sub(tbl) / u64::from(esize)).min(MAX_ENTRIES);
+    // after a range check, every entry must be valid
+    let (count, checked) = match limit {
+        Some(limit) if limit.is_proof() && limit.count > MAX_CHECKED_ENTRIES => return None,
+        Some(limit) if limit.is_proof() => (limit.count, true),
+        Some(limit) => (limit.count.min(room), false),
+        None => (room, false),
+    };
+    let targets: Vec<u64> = (0..count).map_while(entry).collect();
+    let complete = targets.len() as u64 == count;
+    if targets.is_empty() || checked && !complete {
         return None;
     }
-    let absolute = anchor.is_none();
-    Some(Table { labelset: false, targets, tbl, esize, absolute, bounded: exact, hoisted, anchor_insn, index })
+    let all = limit.is_some_and(|limit| !limit.assumed && limit.count == targets.len() as u64);
+    let bounded = all && count.checked_mul(u64::from(esize)).is_some_and(|bytes| text.elf.readonly(tbl, bytes));
+    Some(Entries { targets, bounded, unsure: !all })
 }
 
-/// the backwards search
-struct Search<'t, 'a> {
-    text: &'t Text<'a>,
-    /// direct branches by target: join points
-    preds: HashMap<u64, Vec<u64>>,
+// what is known about an instruction
+/// it is called, or the program starts there
+const CALLED: u8 = 1;
+/// the unwind tables have a function that starts there: a real one, or the cold part of another one
+const START: u8 = 2;
+/// paths may meet before it, so it has a state
+const LEADER: u8 = 4;
+/// it can lead to a `br` in the same function
+const RELEVANT: u8 = 8;
+const VISITED: u8 = 16;
+/// it can lead to a return
+const RETURNS: u8 = 32;
+
+/// Nodes for the names of values are instruction numbers, or hubs.
+const HUB: u32 = 1 << 30;
+/// the most entries that are read of a table of unknown size
+const MAX_ENTRIES: u64 = 1024;
+/// Nor is a table read that a range check says is larger. (The constant is from the program, so it can be anything.)
+const MAX_CHECKED_ENTRIES: u64 = 1 << 16;
+/// After so many changes, a state is given up. (States only change in one direction, so this should not happen; the
+/// largest functions need some hundreds.)
+const MAX_CHANGES: u32 = 5000;
+
+/// what paths have brought to a node
+#[derive(Default)]
+struct Node {
+    state: Option<Box<State>>,
+    changes: u32,
 }
 
-impl<'t, 'a> Search<'t, 'a> {
-    fn new(text: &'t Text<'a>) -> Self {
-        let mut preds: HashMap<u64, Vec<u64>> = HashMap::new();
-        for (k, inf) in text.infos.iter().enumerate() {
-            if let (true, Ctl::Jump(t) | Ctl::Cond(t)) = (inf.ok, inf.ctl) {
-                preds.entry(t).or_default().push(text.addr(k))
-            }
-        }
-        Search { text, preds }
-    }
-
-    fn at(&self, k: usize) -> &'t Info {
-        &self.text.infos[k]
-    }
-    fn is_join(&self, k: usize) -> bool {
-        self.preds.contains_key(&self.text.addr(k))
-    }
-
-    /// what every indirect branch jumps to; a site can appear several times
-    fn all_sites(&self) -> Vec<(u64, Sym, Option<Bound>)> {
-        let mut found = Vec::new();
-        for (k, inf) in self.text.infos.iter().enumerate() {
-            let (true, Ctl::JumpReg(reg)) = (inf.ok, inf.ctl) else { continue };
-            let reg = usize::from(reg);
-            let a = self.text.addr(k);
-            let w = self.window(k, 40);
-            let slot = || w.reloaded[reg].or_else(|| self.reload_above(k, reg));
-            match w.regs[reg] {
-                Sym::Unknown => {
-                    let parts = slot().and_then(|slot| self.spilled_targets(a, slot)).unwrap_or_default();
-                    found.extend(parts.into_iter().map(|(sym, bound)| (a, sym, bound)))
-                }
-                sym => {
-                    // no range check in the window: look for one in a predecessor that branches to its start (GCC)
-                    let early = || w.index_at_start.and_then(|reg| self.pred_bound(w.start, reg));
-                    found.push((a, sym, w.bound(sym).or_else(early)))
-                }
-            }
-        }
-        found
-    }
-
-    /// The target of the `br` at `a` was reloaded from a stack slot written outside the window (a switch target
-    /// computed in one block and kept in a spill slot): every store to that slot in the function must hold a table
-    /// target, and the `br` gets the union of their tables.
-    fn spilled_targets(&self, a: u64, slot: u64) -> Option<Vec<(Sym, Option<Bound>)>> {
-        let mut parts = Vec::new();
-        for k in self.text.range(self.text.elf.fde_of(a)?) {
-            let Some(store) = StackStore::decode(self.at(k).word).filter(|_| self.at(k).ok) else { continue };
-            if store.writeback && store.offset != 0 {
-                return None;
-            }
-            let Some(reg) = store.to_slot(slot) else { continue };
-            // a long window: the target may be computed well before it is spilled
-            let w = self.window(k, 400);
-            // (the table load is in another block: no dispatch by index)
-            let sym = match w.regs[reg] {
-                Sym::Target { load, anchor, shift, anchor_insn } => {
-                    Sym::Target { load: Load { index: None, ..load }, anchor, shift, anchor_insn }
-                }
-                Sym::Load(load) if load.esize == 8 => Sym::Load(Load { index: None, ..load }),
-                _ => return None,
-            };
-            parts.push((sym, w.bound(sym)))
-        }
-        Some(parts)
-    }
-
-    /// every relative switch-table target computed (adr, table load and add) inside a function
-    fn switch_targets(&self, function: (u64, u64), starts: &BTreeSet<u64>) -> Vec<u64> {
-        let mut out: Vec<u64> = Vec::new();
-        for k in self.text.range(function) {
-            let w = self.at(k).word;
-            if !self.at(k).ok || rd(w) == 31 || !is_add_reg(w) {
-                continue;
-            }
-            let window = self.window(k + 1, 40);
-            let sym = window.regs[rd(w)];
-            if !matches!(sym, Sym::Target { .. }) {
-                continue;
-            }
-            for t in read_table(self.text, sym, window.bound(sym), starts).map_or(Vec::new(), |t| t.targets) {
-                if !out.contains(&t) {
-                    out.push(t)
-                }
-            }
-        }
-        out
-    }
-
-    /// The constant `reg` holds when control reaches `from`, if every path into it (fall-through and direct
-    /// branches, followed backwards) defines it as the same constant. A join point can merge different values: clang
-    /// tail-merges the identical dispatch code of two computed gotos (`ldr x8, [x9, x8, lsl #3]; br x8` reached with
-    /// x9 = either label table). None also when only paths from a function entry reach `from`, or the search gets too
-    /// long.
-    fn constant_at(&self, from: u64, reg: usize) -> Option<u64> {
-        match self.reaching(from, reg) {
-            Reaching::Value(v) => Some(v),
-            Reaching::Conflict => None,
-            // all paths start at jump-table targets, e.g. inside a computed-goto interpreter: fall back to the
-            // nearest definition in the code above
-            Reaching::Nothing => self.constant_above(from, reg),
-        }
-    }
-
-    /// The search state is (position, register, addend): `add xd, xn, #imm` and `mov xd, xn` continue the path with xn
-    /// (adrp and add are often scheduled apart; a hoisted base may be copied back and forth between registers in a
-    /// loop, which a bounded recursion would give up on)
-    fn reaching(&self, from: u64, reg: usize) -> Reaching {
-        let text = self.text;
-        let mut value: Option<u64> = None;
-        // A path that reaches the function's entry without a definition: the register holds the caller's value there,
-        // which no correct program uses as a table base, so such paths only count when no path has a value (GCC hoists
-        // the adrp/add of a jump-table base into the block before a loop that some other path from the entry
-        // bypasses).
-        let mut from_entry = false;
-        let mut work = vec![(from, reg, 0u64)];
-        let mut seen: HashSet<(u64, usize, u64)> = HashSet::new();
-        let mut budget = 16384;
-        while let Some((pos, reg, add)) = work.pop() {
-            if !seen.insert((pos, reg, add)) {
-                continue;
-            }
-            if pos <= text.lo || text.calls.contains(&pos) {
-                from_entry = true;
-                continue;
-            }
-            // The instructions that can execute right before `pos`: every direct branch to it, and the one before it if
-            // it falls through. A position reached only through indirect jumps (a jump-table case) ends the path
-            // without a value.
-            let branches = self.preds.get(&pos).into_iter().flatten().copied();
-            let above = falls_through(text.info(pos - 4)).then_some(pos - 4);
-            for a in branches.chain(above) {
-                budget -= 1;
-                let inf = text.info(a);
-                if budget == 0 || !inf.ok {
-                    return Reaching::Conflict;
-                }
-                let w = inf.word;
-                if !inf.sets(reg) {
-                    work.push((a, reg, add));
-                } else if is_stack_load(w) {
-                    // ends this path without a value: assume it restores what the other paths establish
-                } else if let Some((_, v)) = inf.konst {
-                    let v = v.wrapping_add(add);
-                    if value.is_some_and(|x| x != v) {
-                        return Reaching::Conflict;
-                    }
-                    value = Some(v);
-                } else if w & 0xFF80_0000 == 0x9100_0000 && rn(w) != 31 {
-                    let imm = imm12(w) << if (w >> 22) & 1 == 1 { 12 } else { 0 };
-                    work.push((a, rn(w), add.wrapping_add(imm)))
-                } else if is_mov(w) && rm(w) != 31 {
-                    work.push((a, rm(w), add))
-                } else {
-                    return Reaching::Conflict;
-                }
-            }
-        }
-        match value {
-            Some(v) => Reaching::Value(v),
-            None if from_entry => Reaching::Conflict,
-            None => Reaching::Nothing,
-        }
-    }
-
-    /// the nearest definition of `reg` above `from`, in address order, if it is a constant
-    fn constant_above(&self, from: u64, reg: usize) -> Option<u64> {
-        let text = self.text;
-        let mut a = from;
-        for _ in 0..8192 {
-            if a <= text.lo || text.calls.contains(&a) {
-                return None;
-            }
-            a -= 4;
-            let inf = text.info(a);
-            if !inf.ok {
-                return None;
-            }
-            let w = inf.word;
-            if !inf.sets(reg) || is_stack_load(w) {
-                continue;
-            }
-            if let Some((_, v)) = inf.konst {
-                return Some(v);
-            }
-            if is_add_imm(w) && rn(w) == reg {
-                return self.adrp_above(a, reg).map(|page| page.wrapping_add(imm12(w)));
-            }
-            return None;
-        }
-        None
-    }
-
-    /// the page `reg` holds at `from` if the nearest definition above is an adrp
-    fn adrp_above(&self, from: u64, reg: usize) -> Option<u64> {
-        let text = self.text;
-        let mut a = from;
-        for _ in 0..64 {
-            if a <= text.lo || text.calls.contains(&a) {
-                return None;
-            }
-            a -= 4;
-            let inf = text.info(a);
-            if !inf.ok {
-                return None;
-            }
-            if inf.sets(reg) {
-                return inf.konst.filter(|&(r, _)| usize::from(r) == reg && inf.word >> 31 == 1).map(|(_, v)| v);
-            }
-        }
-        None
-    }
-
-    /// if `reg` was last set, in straight-line code above `k` (no join point, no branch), by a 64-bit reload from the
-    /// stack `ldr reg, [sp, #offset]`, that offset
-    fn reload_above(&self, k: usize, reg: usize) -> Option<u64> {
-        for j in (k.saturating_sub(4096)..k).rev() {
-            let inf = self.at(j);
-            if self.is_join(j + 1) || !inf.ok || inf.ctl != Ctl::Next {
-                return None;
-            }
-            if inf.sets(reg) {
-                return (inf.word & 0xFFC0_03E0 == 0xF940_03E0).then(|| imm12(inf.word) * 8);
-            }
-        }
-        None
-    }
-
-    /// a constant spilled to a stack slot: the nearest `str xS, [sp, #slot]` above `from`, and xS's constant there (GCC
-    /// keeps jump-table bases in the frame across a switch inside a loop)
-    fn slot_constant(&self, from: u64, slot: u64) -> Option<u64> {
-        let text = self.text;
-        let mut a = from;
-        for _ in 0..512 {
-            if a <= text.lo || text.calls.contains(&a) {
-                return None;
-            }
-            a -= 4;
-            let inf = text.info(a);
-            if !inf.ok || inf.sets(31) {
-                return None;
-            }
-            // a branch ends the straight-line search: then every store to the slot in the function decides
-            if !falls_through(inf) {
-                return self.slot_constant_in_function(from, slot);
-            }
-            let w = inf.word;
-            if w & 0xFFC0_03E0 == 0xF900_03E0 && imm12(w) * 8 == slot {
-                return if rd(w) == 31 { None } else { self.constant_at(a, rd(w)) };
-            }
-        }
-        None
-    }
-
-    /// The constant in the stack slot at sp + `slot` if every 64-bit store to it in the function (FDE) around `from`
-    /// stores that same constant (GCC spills a jump-table base once, before a loop, and reloads it in the loop far
-    /// away). None if the function adjusts sp by a register (alloca: offsets would not name one slot) or stores
-    /// anything else there.
-    fn slot_constant_in_function(&self, from: u64, slot: u64) -> Option<u64> {
-        let mut value: Option<u64> = None;
-        for k in self.text.range(self.text.elf.fde_of(from)?) {
-            let inf = self.at(k);
-            if !inf.ok {
-                continue;
-            }
-            // sub sp, sp, xN (extended register)
-            if inf.word & 0xFFE0_03FF == 0xCB20_03FF {
-                return None;
-            }
-            let Some(store) = StackStore::decode(inf.word) else { continue };
-            if store.writeback && store.offset == 0 {
-                continue;
-            }
-            let Some(reg) = store.to_slot(slot) else { continue };
-            if store.writeback || reg == 31 {
-                return None;
-            }
-            let v = self.constant_at(self.text.addr(k), reg)?;
-            if value.is_some_and(|x| x != v) {
-                return None;
-            }
-            value = Some(v);
-        }
-        value
-    }
-
-    /// Range check in a predecessor that branches to the table code (window start `s`) only when the index register is
-    /// in range: `cmp wI, #m ; b.ls` (bound m+1), `cmp wI, #m ; b.lo` (m), or GCC's biased form `adds wI, wI, #m ; b.hs`
-    /// (index = old + m, in range when it carried: bound m). The largest bound over all such branches wins; any other
-    /// kind of predecessor is ignored, so this only ever replaces the 1024-entry guess.
-    fn pred_bound(&self, s: usize, index: usize) -> Option<Bound> {
-        let checked = |branch: &u64| {
-            let b = self.text.index(*branch);
-            if !is_cond_branch(self.at(b).word) {
-                return None;
-            }
-            let cc = self.at(b).word & 15;
-            for inf in self.text.infos[b.saturating_sub(12)..b].iter().rev() {
-                if !inf.ok || inf.ctl != Ctl::Next {
-                    return None;
-                }
-                let w = inf.word;
-                if w & 0x7FC0_001F == 0x7100_001F && rn(w) == index && matches!(cc, LO | LS) {
-                    return Some(imm12(w) + u64::from(cc == LS));
-                }
-                if w & 0xFFC0_0000 == 0x3100_0000 && rn(w) == index && rd(w) == index && cc == HS {
-                    return Some(imm12(w));
-                }
-                if inf.defs & (FLAGS | (1 << index)) != 0 {
-                    return None;
-                }
-            }
-            None
+impl Node {
+    /// add a path; whether that changed the state
+    fn join(&mut self, state: &State, node: u32, shapes: &mut Shapes) -> bool {
+        let Some(old) = &mut self.state else {
+            let mut state = Box::new(state.clone());
+            state.tidy();
+            self.state = Some(state);
+            return true;
         };
-        let value = self.preds.get(&self.text.addr(s))?.iter().filter_map(checked).max()?;
-        Some(Bound { value, certain: true })
-    }
-
-    /// The symbolic register state right before instruction `end`, from at most `max` instructions of straight-line code
-    /// above it.
-    fn window(&self, end: usize, max: usize) -> Window<'_, 't, 'a> {
-        let mut start = end;
-        // a join point ends the window: values computed before it may differ by path (`constant_at` handles them)
-        while start > 0 && end - start < max && !self.is_join(start) && falls_through(self.at(start - 1)) {
-            start -= 1
-        }
-        let mut w = Window {
-            search: self,
-            start,
-            end,
-            regs: [Sym::Unknown; 32],
-            reloaded: [None; 32],
-            index_at_start: None,
-            slots: HashMap::new(),
-            constants: [None; 32],
-            limit: None,
-            compared: 0,
-            last_cmp: None,
-        };
-        w.guard_of_start();
-        for k in start..end {
-            w.step(k)
-        }
-        w
-    }
-}
-
-/// see `Search::window`
-struct Window<'s, 't, 'a> {
-    search: &'s Search<'t, 'a>,
-    start: usize,
-    end: usize,
-    regs: [Sym; 32],
-    /// the offset from sp, for a register reloaded from a stack slot that the window did not write
-    reloaded: [Option<u64>; 32],
-    /// the table load's index register, if it still holds its value from the window start (for `pred_bound`)
-    index_at_start: Option<usize>,
-
-    /// 64-bit stack slots written in the window: clang may spill a computed switch target and reload it right before
-    /// the br (`str x11, [sp, #8]; ... ldp x8, x26, [sp]; br x26`)
-    slots: HashMap<u64, Sym>,
-    /// the results of `constant_at_start` so far
-    constants: [Option<Option<u64>>; 32],
-    /// The number of table entries from a compare and branch. It is certain for the next table load if that indexes with
-    /// a register in `compared`: the register the compare tested, or a copy of it.
-    limit: Option<u64>,
-    compared: u32,
-    /// the last compare: its index, immediate and register
-    last_cmp: Option<(usize, u64, usize)>,
-}
-
-impl Window<'_, '_, '_> {
-    /// the size of the table that `sym` was loaded from
-    fn bound(&self, sym: Sym) -> Option<Bound> {
-        let tested = match sym {
-            Sym::Load(load) | Sym::Target { load, .. } => load.limit,
-            _ => None,
-        };
-        let certain = tested.map(|value| Bound { value, certain: true });
-        certain.or(self.limit.map(|value| Bound { value, certain: false }))
-    }
-    fn set_limit(&mut self, value: u64, reg: usize) {
-        self.limit = Some(value);
-        self.compared = 1 << reg;
-    }
-
-    /// a window that starts at a join point reached only by one conditional branch (`cmp wN, #imm; b.ls table_code`)
-    /// takes its bound from that compare
-    fn guard_of_start(&mut self) {
-        let (search, s) = (self.search, self.start);
-        let Some([branch]) = search.preds.get(&search.text.addr(s)).map(Vec::as_slice) else { return };
-        if s > 0 && falls_through(search.at(s - 1)) {
-            return;
-        }
-        let b = search.text.index(*branch);
-        let w = search.at(b).word;
-        if !is_cond_branch(w) {
-            return;
-        }
-        let Some(cmp) = (b.saturating_sub(4)..b).rev().map(|j| search.at(j).word).find(|&w| is_cmp_imm(w)) else {
-            return;
-        };
-        self.compared = 1 << rn(cmp);
-        match w & 15 {
-            LS => self.limit = Some(imm12(cmp) + 1),
-            LO => self.limit = Some(imm12(cmp)),
-            _ => {}
-        }
-    }
-
-    /// the constant in `reg` before instruction `k`, if it was set before the window
-    fn constant_at_start(&mut self, k: usize, reg: usize) -> Option<u64> {
-        let (search, start) = (self.search, self.start);
-        if reg == 31 || search.text.infos[start..k].iter().any(|i| i.sets(reg)) {
-            return None;
-        }
-        *self.constants[reg].get_or_insert_with(|| search.constant_at(search.text.addr(start), reg))
-    }
-    /// the constant in `reg` before instruction `k`, and the instruction that computed it (0: before the window)
-    fn constant(&mut self, k: usize, reg: usize) -> Option<(u64, u64)> {
-        match self.regs[reg] {
-            Sym::Const(v, at) => Some((v, at)),
-            _ => self.constant_at_start(k, reg).map(|v| (v, 0)),
-        }
-    }
-
-    fn step(&mut self, k: usize) {
-        let inf = self.search.at(k);
-        let w = inf.word;
-        for r in (0..31).filter(|&r| inf.sets(r)) {
-            self.reloaded[r] = None
-        }
-        // before this instruction: a table load may overwrite its own index (`ldrh w1, [x23, w1, uxtw #1]`)
-        let compared = self.compared;
-        // `mov wd, ws` and `mov xd, xs` copy the register; any other definition removes it
-        let copy = w & 0x7FE0_FFE0 == 0x2A00_03E0 && (compared >> rm(w)) & 1 == 1;
-        self.compared = if copy { compared | (1 << rd(w)) } else { compared & !(inf.defs as u32) };
-
-        if is_cmp_imm(w) {
-            self.last_cmp = Some((k, imm12(w), rn(w)))
-        } else if is_cond_branch(w) {
-            self.range_check(k)
-        } else if let Some((r, v)) = inf.konst {
-            self.regs[usize::from(r)] = Sym::Const(v, self.search.text.addr(k))
-        } else if is_add_imm(w) && rd(w) != 31 {
-            let base = self.constant(k, rn(w));
-            self.regs[rd(w)] = base.map_or(Sym::Unknown, |(c, at)| Sym::Const(c.wrapping_add(imm12(w)), at))
-        } else if is_mov(w) && rd(w) != 31 {
-            let zero = rm(w) == 31;
-            self.regs[rd(w)] = if zero { Sym::Unknown } else { self.regs[rm(w)] };
-            self.reloaded[rd(w)] = if zero { None } else { self.reloaded[rm(w)] }
-        } else if !self.stack_access(k) {
-            if inf.sets(31) || matches!(inf.ctl, Ctl::Call(_) | Ctl::CallReg(_)) {
-                self.slots.clear()
-            }
-            if w & 0xFFC0_0000 == 0xF940_0000 && rd(w) != 31 {
-                self.load_slot(k)
-            } else if w & 0x3F20_0C00 == 0x3820_0800 && (w >> 26) & 1 == 0 && rd(w) != 31 {
-                self.load_entry(k, compared)
-            } else if is_add_reg(w) && rd(w) != 31 {
-                self.regs[rd(w)] = self.add(k)
-            } else {
-                let call = matches!(inf.ctl, Ctl::Call(_) | Ctl::CallReg(_));
-                // x0-x18 and x30 do not survive a call
-                let clobbered = inf.defs as u32 | if call { 0x4007_FFFF } else { 0 };
-                for r in (0..31).filter(|r| (clobbered >> r) & 1 == 1) {
-                    self.regs[r] = Sym::Unknown;
-                    self.reloaded[r] = None
-                }
-            }
-        }
-    }
-
-    /// b.cond after a compare
-    fn range_check(&mut self, k: usize) {
-        let inf = self.search.at(k);
-        let Some((_, imm, reg)) = self.last_cmp.filter(|c| k - c.0 <= 4) else { return };
-        // b.hi and b.hs skip the table code when out of range; b.ls and b.lo jump forward to it when in range
-        let text = self.search.text;
-        let forward = matches!(inf.ctl, Ctl::Cond(t) if t > text.addr(k) && t <= text.addr(self.end));
-        match inf.word & 15 {
-            HI => self.set_limit(imm + 1, reg),
-            HS => self.set_limit(imm, reg),
-            LS if forward => self.set_limit(imm + 1, reg),
-            LO if forward => self.set_limit(imm, reg),
-            _ => {}
-        }
-    }
-
-    /// loads and stores of 64-bit stack slots; false if instruction `k` is not one
-    fn stack_access(&mut self, k: usize) -> bool {
-        let w = self.search.at(k).word;
-        if rn(w) != 31 || (w >> 25) & 5 != 4 {
+        if self.changes == MAX_CHANGES {
             return false;
         }
-        let (single, pair) = (imm12(w) * 8, pair_offset(w));
-        match w & 0xFFC0_0000 {
-            0xF900_0000 => self.store(single, rd(w)),
-            0xA900_0000 => {
-                self.store(pair, rd(w));
-                self.store(pair.wrapping_add(8), rt2(w))
-            }
-            0xF940_0000 => {
-                self.reload(single, rd(w));
-                // a constant spilled before the window
-                if rd(w) != 31 && !self.slots.contains_key(&single) {
-                    if let Some(c) = self.search.slot_constant(self.search.text.addr(k), single) {
-                        self.regs[rd(w)] = Sym::Const(c, 0)
-                    }
-                }
-            }
-            0xA940_0000 => {
-                self.reload(pair, rd(w));
-                self.reload(pair.wrapping_add(8), rt2(w))
-            }
-            // any other access through sp (or writeback): forget the slots
-            _ => {
-                self.slots.clear();
+        let changed = old.join(state, node, shapes);
+        self.changes += u32::from(changed);
+        if self.changes == MAX_CHANGES {
+            **old = State::unknown(node)
+        }
+        changed
+    }
+}
+
+/// All `br`s through the same table, or with the label set of the same function, go through one node. It keeps the
+/// number of edges low: an interpreter can have hundreds of `br`s that share hundreds of targets.
+#[derive(Default)]
+struct Hub {
+    node: Node,
+    targets: BTreeSet<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum HubKey {
+    /// table address, entry size, anchor
+    Table(u64, u8, Option<(u64, u8)>),
+    Slot(u64),
+    /// by the start of the function
+    LabelSet(u64),
+}
+
+/// a `br`, or the computation of a switch target, when it was last passed
+struct Site {
+    value: Value,
+    /// see `State::is_assumed`
+    assumed: bool,
+    /// see `State::frame`
+    depth: Option<i64>,
+    /// The targets of its table if it had one, but another path then brought something else. These remain possible.
+    past: BTreeSet<u64>,
+}
+
+/// where the unresolved `br`s of a function can go
+#[derive(Default, PartialEq)]
+struct LabelSet {
+    labels: BTreeSet<u64>,
+    /// from switch tables
+    switches: BTreeSet<u64>,
+    /// The function makes its jumps with a stack frame. A `br` without one is a tail call.
+    framed: bool,
+}
+
+impl LabelSet {
+    fn is_for(&self, depth: Option<i64>) -> bool {
+        let is_tail_call = self.framed && depth == Some(0);
+        !(self.is_empty() || is_tail_call)
+    }
+    fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.switches.is_empty()
+    }
+}
+
+/// the abstract interpretation of the code around `br`s
+struct Flow<'t, 'a> {
+    text: &'t Text<'a>,
+    shapes: Shapes,
+    /// per instruction
+    marks: Vec<u8>,
+    /// the states before leaders
+    nodes: HashMap<u32, Node>,
+    /// the leaders whose state changed since they were last passed
+    queue: BTreeSet<u32>,
+    hubs: Vec<Hub>,
+    hub_numbers: HashMap<HubKey, usize>,
+    /// `br`s by number
+    sites: BTreeMap<u32, Site>,
+    /// the additions that compute a target from a relative table entry
+    switches: BTreeMap<u32, Site>,
+    /// the addresses of all tables: where one starts, the one before it ends
+    starts: BTreeSet<u64>,
+    /// The `br`s whose index passes no range check. Their table is only read when nothing changes any more: a path with
+    /// the check may still come, and the next table may not be known yet.
+    unchecked: HashSet<u32>,
+    /// by the start of the function
+    label_sets: HashMap<u64, LabelSet>,
+    /// Functions with code that may be reached in a way that was not followed. No table there counts as bounded. All code
+    /// that the unwind tables do not have is one function here (None), as nothing tells where its functions end.
+    incomplete: HashSet<Option<(u64, u64)>>,
+}
+
+impl<'t, 'a> Flow<'t, 'a> {
+    fn new(text: &'t Text<'a>) -> Self {
+        let mut marks = vec![0; text.infos.len()];
+        for &a in text.calls.iter().chain([&text.elf.entry]).filter(|&&a| text.intext(a)) {
+            marks[text.index(a)] |= CALLED | LEADER
+        }
+        for &(a, _) in text.elf.fdes.iter().filter(|f| text.intext(f.0)) {
+            marks[text.index(a)] |= START | LEADER
+        }
+        let mut flow = Flow {
+            text,
+            shapes: Shapes::default(),
+            marks,
+            nodes: HashMap::new(),
+            queue: BTreeSet::new(),
+            hubs: Vec::new(),
+            hub_numbers: HashMap::new(),
+            sites: BTreeMap::new(),
+            switches: BTreeMap::new(),
+            starts: BTreeSet::new(),
+            unchecked: HashSet::new(),
+            label_sets: HashMap::new(),
+            incomplete: HashSet::new(),
+        };
+        flow.mark_branches();
+        flow
+    }
+
+    fn is(&self, k: usize, mark: u8) -> bool {
+        self.marks[k] & mark != 0
+    }
+    /// whether control can go from instruction `k` to the next one
+    fn falls_through(&self, k: usize) -> bool {
+        let inf = &self.text.infos[k];
+        match inf.ctl {
+            Ctl::Jump(_) | Ctl::Ret(_) | Ctl::JumpReg(_) | Ctl::Trap => false,
+            Ctl::Call(t) if self.text.intext(t) => inf.ok && self.is(self.text.index(t), RETURNS),
+            _ => inf.ok,
+        }
+    }
+    /// whether instruction `k` is reached from the one above it, in the same function
+    fn continues(&self, k: usize) -> bool {
+        k > 0 && !self.is(k, CALLED | START) && self.falls_through(k - 1)
+    }
+    /// the first instruction of the straight-line code that `k` belongs to
+    fn leader_of(&self, mut k: usize) -> usize {
+        while !self.is(k, LEADER) && self.continues(k) {
+            k -= 1
+        }
+        k
+    }
+
+    /// whether the code before instruction `k`, apart from padding, does not lead to it
+    fn starts_block(&self, mut k: usize) -> bool {
+        while self.continues(k) {
+            k -= 1;
+            if self.text.infos[k].insn != Insn::Nop {
                 return false;
             }
         }
         true
     }
-    fn store(&mut self, slot: u64, reg: usize) {
-        self.slots.insert(slot, if reg == 31 { Sym::Unknown } else { self.regs[reg] });
+
+    /// Mark the targets of direct branches, the code that can return, and the code that can lead to a `br` (everything
+    /// else is left out).
+    fn mark_branches(&mut self) {
+        let text = self.text;
+        let mut sources: Vec<(u32, u32)> = Vec::new();
+        let (mut jumps, mut returns) = (Vec::new(), Vec::new());
+        for (k, inf) in text.infos.iter().enumerate().filter(|(_, i)| i.ok) {
+            match inf.ctl {
+                Ctl::Jump(t) | Ctl::Cond(t) | Ctl::Call(t) if text.intext(t) => {
+                    sources.push((text.index(t) as u32, k as u32));
+                    if !matches!(inf.ctl, Ctl::Call(_)) {
+                        self.marks[text.index(t)] |= LEADER
+                    }
+                }
+                Ctl::Jump(_) | Ctl::Ret(_) => returns.push(k),
+                Ctl::JumpReg(_) => {
+                    jumps.push(k);
+                    if k < 3 || !text.is_noreturn_stub(text.addr(k - 3)) {
+                        returns.push(k)
+                    }
+                }
+                _ => {}
+            }
+        }
+        sources.sort_unstable();
+        let sources_of = |k: usize| {
+            let first = sources.partition_point(|s| (s.0 as usize) < k);
+            sources[first..].iter().take_while(move |s| s.0 as usize == k).map(|s| s.1 as usize)
+        };
+        while let Some(k) = returns.pop() {
+            if self.is(k, RETURNS) {
+                continue;
+            }
+            self.marks[k] |= RETURNS;
+            if k > 0 && self.falls_through(k - 1) {
+                returns.push(k - 1)
+            }
+            for source in sources_of(k) {
+                // after a call, the code there counts
+                if !matches!(text.infos[source].ctl, Ctl::Call(_))
+                    || self.marks.get(source + 1).is_some_and(|m| m & RETURNS != 0)
+                {
+                    returns.push(source)
+                }
+            }
+        }
+        while let Some(k) = jumps.pop() {
+            if self.is(k, RELEVANT) {
+                continue;
+            }
+            self.marks[k] |= RELEVANT;
+            if self.continues(k) {
+                jumps.push(k - 1)
+            }
+            if !self.is(k, CALLED) {
+                jumps.extend(sources_of(k))
+            }
+        }
     }
-    fn reload(&mut self, slot: u64, reg: usize) {
-        if reg == 31 {
+
+    fn run(&mut self, labels: &Labels) {
+        for k in 0..self.marks.len() {
+            if self.is(k, CALLED) {
+                self.enter(k, &State::entry(true))
+            }
+        }
+        self.pass();
+        // What nothing leads to yet: functions that are only called by pointer, what an unwinder resumes, and the targets
+        // of jumps that are not resolved. Going by address reaches most of the latter through what comes first.
+        for only_heads in [true, false] {
+            loop {
+                while self.read_unchecked() || self.update_label_sets(labels) {
+                    self.pass()
+                }
+                let mut found = false;
+                for k in 0..self.marks.len() {
+                    let new = self.marks[k] & (RELEVANT | VISITED) == RELEVANT && self.starts_block(k);
+                    let is_padding = self.text.infos[k].insn == Insn::Nop;
+                    if !new || is_padding || only_heads && self.is(k, LEADER) && !self.is(k, START) {
+                        continue;
+                    }
+                    found = true;
+                    let f = self.text.elf.fde_of(self.text.addr(k));
+                    let inside = f.is_some() && !self.is(k, START);
+                    if inside || f.is_none() {
+                        self.incomplete.insert(f);
+                    }
+                    self.enter(k, &State::entry(!inside));
+                    self.pass()
+                }
+                if !found {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// pass code until no state changes
+    fn pass(&mut self) {
+        while let Some(k) = self.queue.pop_first() {
+            self.pass_from(k as usize)
+        }
+    }
+
+    /// A path leads to instruction `k`.
+    fn enter(&mut self, k: usize, state: &State) {
+        if !self.is(k, RELEVANT) {
             return;
         }
-        let known = self.slots.get(&slot).copied();
-        self.regs[reg] = known.unwrap_or(Sym::Unknown);
-        if known.is_none() {
-            self.reloaded[reg] = Some(slot)
+        if !self.is(k, LEADER) {
+            // it ends the straight-line code above it
+            let above = self.leader_of(k);
+            self.marks[k] |= LEADER;
+            if self.nodes.contains_key(&(above as u32)) {
+                self.queue.insert(above as u32);
+            }
+        }
+        if self.nodes.entry(k as u32).or_default().join(state, k as u32, &mut self.shapes) {
+            self.queue.insert(k as u32);
         }
     }
 
-    /// ldr xd, [xn, #imm]: `goto *tbl[k]` with a constant k loads one slot of a label table
-    fn load_slot(&mut self, k: usize) {
-        let w = self.search.at(k).word;
-        self.regs[rd(w)] = match self.constant(k, rn(w)).map(|(c, at)| (c.wrapping_add(imm12(w) * 8), at == 0)) {
-            Some((addr, hoisted)) if self.search.text.elf.readonly(addr, 8) => Sym::Slot { addr, hoisted },
-            _ => Sym::Unknown,
-        }
-    }
-
-    /// a load with a register index; `compared`: `self.compared` before this instruction
-    fn load_entry(&mut self, k: usize, compared: u32) {
-        let w = self.search.at(k).word;
-        let index = rm(w);
-        let (size, opc) = (w >> 30, (w >> 22) & 3);
-        let scaled = (w >> 12) & 1 == 1 || size == 0;
-        let base = self.constant(k, rn(w));
-        let guarded = if base.is_none() && size < 3 && scaled { self.guarded_base(k) } else { None };
-        // the compare says nothing about later loads (their index may be what this one loads)
-        let tested = if compared == 0 { guarded.is_some() } else { (compared >> index) & 1 == 1 };
-        let limit = self.limit.filter(|_| tested);
-        self.compared = 0;
-        let ext = match (w >> 13) & 7 {
-            2 => Some(IndexExt::U32),
-            6 => Some(IndexExt::I32),
-            3 => Some(IndexExt::U64),
-            7 => Some(IndexExt::I64),
-            _ => None,
-        };
-        let load = self.search.text.addr(k);
-        let table_index =
-            ext.filter(|_| index != 31 && guarded.is_none()).map(|ext| TableIndex { reg: index as u8, ext, load });
-        let Some((tbl, at)) = base.or(guarded).filter(|_| scaled && matches!(opc, 1 | 2)) else {
-            self.regs[rd(w)] = Sym::Unknown;
+    /// a jump to an address
+    fn branch(&mut self, target: u64, state: &State) {
+        if !self.text.is_code(target) {
             return;
+        }
+        let k = self.text.index(target);
+        if self.is(k, CALLED) {
+            return;
+        }
+        match state.frame() {
+            // a tail call
+            Some(0) | None if self.is(k, START) => self.enter(k, &State::entry(true)),
+            _ => self.enter(k, state),
+        }
+    }
+
+    /// Run the code from leader `k` to where the next one starts or control goes elsewhere.
+    fn pass_from(&mut self, mut k: usize) {
+        let text = self.text;
+        let Some(mut state) = self.nodes[&(k as u32)].state.as_deref().cloned() else { return };
+        loop {
+            let again = self.is(k, VISITED);
+            self.marks[k] |= VISITED;
+            let inf = &text.infos[k];
+            if !inf.ok {
+                return;
+            }
+            match inf.ctl {
+                Ctl::Ret(_) | Ctl::Trap => return,
+                Ctl::Jump(t) => return self.branch(t, &state),
+                Ctl::JumpReg(r) => return self.jump(k, r, &state),
+                _ => {}
+            }
+            state.step((k as u32, again), &inf.insn, inf.effects(), &text.elf, &mut self.shapes);
+            if let Insn::AddSubReg { rd, .. } | Insn::AddSubExt { rd, .. } = inf.insn {
+                // (31 is not always sp, but never a target)
+                let value = if rd == 31 { Value::Const(0, None) } else { state.reg(rd) };
+                if matches!(value, Value::TableTarget(_)) || self.switches.contains_key(&(k as u32)) {
+                    self.note(k, rd, value, &state)
+                }
+            }
+            if let Ctl::Cond(t) = inf.ctl {
+                let mut taken = state.clone();
+                if taken.assume(&inf.insn, true) {
+                    self.branch(t, &taken)
+                }
+                if !state.assume(&inf.insn, false) {
+                    return;
+                }
+            }
+            k += 1;
+            if k == text.infos.len() || !self.is(k, RELEVANT) || !self.continues(k) {
+                return;
+            }
+            if self.is(k, LEADER) {
+                return self.enter(k, &state);
+            }
+        }
+    }
+
+    /// what a `br` or the computation of a switch target has in its register `r` now
+    fn note(&mut self, k: usize, r: u8, value: Value, state: &State) {
+        if let Value::TableLoad(id) | Value::TableTarget(id) = value {
+            self.starts.insert(self.shapes.get(id).tbl);
+        }
+        let is_jump = matches!(self.text.infos[k].ctl, Ctl::JumpReg(_));
+        let sites = if is_jump { &mut self.sites } else { &mut self.switches };
+        let (depth, assumed) = (state.frame(), state.is_assumed(r));
+        let old = match sites.get_mut(&(k as u32)) {
+            Some(site) => {
+                site.depth = depth;
+                site.assumed |= assumed;
+                std::mem::replace(&mut site.value, value)
+            }
+            None => {
+                sites.insert(k as u32, Site { value, assumed, depth, past: BTreeSet::new() });
+                return;
+            }
         };
-        self.regs[rd(w)] =
-            Sym::Load(Load { tbl, esize: 1 << size, signed: opc == 2, hoisted: at == 0, index: table_index, limit });
-        let from_start = !self.search.text.infos[self.start..k].iter().any(|i| i.sets(index));
-        self.index_at_start = from_start.then_some(index)
+        if old == value || self.read(value).is_some() || self.is_early(k, old) {
+            return;
+        }
+        if let Some(table) = self.read(old) {
+            let sites = if is_jump { &mut self.sites } else { &mut self.switches };
+            sites.entry(k as u32).and_modify(|site| site.past.extend(table.targets));
+        }
     }
 
-    /// The table base for a load at the start of the window. A range check may branch over a non-returning error call,
-    /// whose apparent fall-through can hide a constant on the guarded edge. Use that edge only for discovering relative
-    /// targets, never for dispatch by index.
-    fn guarded_base(&mut self, k: usize) -> Option<(u64, u64)> {
-        let (search, w) = (self.search, self.search.at(k).word);
-        if k != self.start || rn(w) == 31 || rm(w) == 31 {
-            return None;
+    /// `br` to register `r`
+    fn jump(&mut self, k: usize, r: u8, state: &State) {
+        let value = if r == 31 { Value::Const(0, None) } else { state.reg(r) };
+        self.note(k, r, value, state);
+        if self.is_early(k, value) {
+            return;
         }
-        let [branch] = search.preds.get(&search.text.addr(k))?.as_slice() else { return None };
-        let j = search.text.index(*branch);
-        let cc = search.at(j).word;
-        if j == 0 || !is_cond_branch(cc) || !matches!(cc & 15, LO | LS) {
-            return None;
+        if let Some(table) = self.read(value) {
+            let key = match value {
+                Value::TableLoad(id) | Value::TableTarget(id) => {
+                    let shape = self.shapes.get(id);
+                    HubKey::Table(shape.tbl, shape.esize, shape.anchor.map(|a| (a.address, a.shift)))
+                }
+                Value::Slot(at) => HubKey::Slot(at),
+                _ => return,
+            };
+            let (sure, unsure): (&[u64], &[u64]) =
+                if table.unsure { (&[], &table.targets) } else { (&table.targets, &[]) };
+            return self.jump_through(key, sure, unsure, state);
         }
-        let cmp = search.at(j - 1).word;
-        if cmp & 0x7FC0_03FF != 0x7100_001F | ((rm(w) as u32) << 5) {
-            return None;
-        }
-        let count = imm12(cmp) + u64::from(cc & 15 == LS);
-        let base = search.constant_above(*branch, rn(w))?;
-        if count == 0 || !search.text.elf.readonly(base, count << (w >> 30)) {
-            return None;
-        }
-        self.limit = Some(count);
-        Some((base, 0))
+        let Some((start, _)) = self.text.elf.fde_of(self.text.addr(k)) else { return };
+        let Some(set) = self.label_sets.get(&start).filter(|set| set.is_for(state.frame())) else { return };
+        let labels: Vec<u64> = set.labels.iter().copied().collect();
+        let switches: Vec<u64> = set.switches.iter().copied().collect();
+        self.jump_through(HubKey::LabelSet(start), &labels, &switches, state)
     }
 
-    /// add xd, xn, xm: a table entry plus its anchor
-    fn add(&mut self, k: usize) -> Sym {
-        let w = self.search.at(k).word;
-        let extended = w & 0x0020_0000 != 0;
-        let option = (w >> 13) & 7;
-        // sxtb, sxth and sxtw (4..6) and their unsigned forms (0..2) override how the entry was loaded
-        let signed = (extended && option & 3 != 3).then_some(option >= 4);
-        if !extended && (w >> 22) & 3 != 0 {
-            return Sym::Unknown;
+    /// An `unsure` target is only followed if nothing else leads there, and not into the middle of a block. What this path
+    /// brings could hide what the real one brings, and with it other tables.
+    fn jump_through(&mut self, key: HubKey, sure: &[u64], unsure: &[u64], state: &State) {
+        let next = self.hubs.len();
+        let n = *self.hub_numbers.entry(key).or_insert(next);
+        if n == next {
+            self.hubs.push(Hub::default())
         }
-        let shift = (if extended { (w >> 10) & 7 } else { (w >> 10) & 63 }) as u8;
-        match (self.regs[rn(w)], self.regs[rm(w)]) {
-            (_, Sym::Load(load)) => {
-                let load = Load { signed: signed.unwrap_or(load.signed), ..load };
-                let anchor = self.constant(k, rn(w));
-                anchor.map_or(Sym::Unknown, |(anchor, at)| Sym::Target { load, anchor, shift, anchor_insn: at })
-            }
-            (Sym::Load(load), Sym::Const(anchor, at)) if shift == 0 && !extended => {
-                Sym::Target { load, anchor, shift, anchor_insn: at }
-            }
-            _ => Sym::Unknown,
+        let is_new = |t: &&u64| {
+            let k = self.text.index(**t);
+            self.starts_block(k) && !self.nodes.contains_key(&(k as u32))
+        };
+        let targets: Vec<u64> = sure.iter().chain(unsure.iter().filter(is_new)).copied().collect();
+        let hub = &mut self.hubs[n];
+        let changed = hub.node.join(state, HUB | n as u32, &mut self.shapes);
+        let mut to: Vec<u64> = targets.into_iter().filter(|&t| hub.targets.insert(t)).collect();
+        if changed {
+            to = hub.targets.iter().copied().collect()
         }
+        let Some(state) = hub.node.state.clone() else { return };
+        for t in to {
+            self.branch(t, &state)
+        }
+    }
+
+    fn read(&self, value: Value) -> Option<Entries> {
+        read_table(self.text, &self.shapes, value, &self.starts)
+    }
+
+    /// whether instruction `k` has a table without a range check, and it is too early to read that
+    fn is_early(&self, k: usize, value: Value) -> bool {
+        match value {
+            Value::TableLoad(id) | Value::TableTarget(id) => {
+                let checked = self.shapes.get(id).limit.is_some_and(Limit::is_proof);
+                !checked && !self.unchecked.contains(&(k as u32))
+            }
+            _ => false,
+        }
+    }
+    fn read_unchecked(&mut self) -> bool {
+        let sites = self.sites.iter().filter(|(&k, site)| self.is_early(k as usize, site.value));
+        let new: Vec<u32> = sites.map(|(&k, _)| k).collect();
+        for &k in &new {
+            self.unchecked.insert(k);
+            self.queue.insert(self.leader_of(k as usize) as u32);
+        }
+        !new.is_empty()
+    }
+
+    /// An unresolved `br` may go to any address-taken label of its function, and to any target that the function computes
+    /// from a switch table: the value is lost where it is kept in memory that other code can write, or in a register
+    /// across code that is not understood. A target outside the set still leaves through the indirect-jump fallback (a
+    /// real tail call).
+    fn update_label_sets(&mut self, labels: &Labels) -> bool {
+        let text = self.text;
+        if labels.functions.is_empty() {
+            return false;
+        }
+        let mut sets: BTreeMap<(u64, u64), LabelSet> = BTreeMap::new();
+        let mut unresolved = Vec::new();
+        for (&k, site) in &self.sites {
+            let Some(f) = text.elf.fde_of(text.addr(k as usize)) else { continue };
+            if self.read(site.value).is_none() {
+                sets.entry(f).or_default();
+                unresolved.push((k, f.0))
+            }
+        }
+        for (&f, set) in &mut sets {
+            let range = text.range(f);
+            let range = range.start as u32..range.end as u32;
+            for (_, site) in self.switches.range(range.clone()).chain(self.sites.range(range.clone())) {
+                set.switches.extend(&site.past);
+                set.framed |= site.depth.is_some_and(|d| d != 0);
+            }
+            for (_, switch) in self.switches.range(range) {
+                set.switches.extend(self.read(switch.value).into_iter().flat_map(|t| t.targets))
+            }
+            set.labels.extend(labels.of(text, f));
+        }
+        let mut changed = HashSet::new();
+        for ((start, _), mut set) in sets {
+            if let Some(old) = self.label_sets.get(&start) {
+                set.switches.extend(&old.switches);
+                set.framed |= old.framed
+            }
+            if !set.is_empty() && self.label_sets.get(&start) != Some(&set) {
+                changed.insert(start);
+                self.label_sets.insert(start, set);
+            }
+        }
+        for (k, _) in unresolved.iter().filter(|u| changed.contains(&u.1)) {
+            self.queue.insert(self.leader_of(*k as usize) as u32);
+        }
+        !changed.is_empty()
+    }
+
+    /// the result
+    fn tables(&self, labels: &Labels) -> Tables {
+        let text = self.text;
+        let mut tables = Tables::default();
+        let mut incomplete = self.incomplete.clone();
+        for (&k, site) in &self.sites {
+            let a = text.addr(k as usize);
+            let f = text.elf.fde_of(a);
+            if let Some(table) = self.table(k as usize, site) {
+                if !table.bounded {
+                    incomplete.insert(f);
+                }
+                if let Some(f) = f.filter(|_| table.absolute) {
+                    tables.label_targets.extend(labels.of(text, f))
+                }
+                tables.sites.insert(a, table);
+                continue;
+            }
+            // it may go anywhere, also to other code of the function
+            incomplete.insert(f);
+            if match site.value {
+                Value::Slot(_) | Value::TableTarget(_) => true,
+                Value::TableLoad(id) => self.shapes.get(id).esize == 8,
+                _ => false,
+            } {
+                tables.unresolved.insert(a);
+            }
+            let set = f.and_then(|f| self.label_sets.get(&f.0)).filter(|set| set.is_for(site.depth));
+            if let (Some(set), Some(f)) = (set, f) {
+                tables.label_targets.extend(labels.of(text, f));
+                tables.labelset_sites += 1;
+                let targets = set.switches.union(&set.labels).copied().collect();
+                tables.sites.insert(a, Table::label_set(targets, if set.switches.is_empty() { 8 } else { 4 }));
+            } else if !site.past.is_empty() {
+                tables.sites.insert(a, Table::label_set(site.past.iter().copied().collect(), 4));
+            }
+        }
+        for (&a, table) in &mut tables.sites {
+            table.bounded &= !incomplete.contains(&text.elf.fde_of(a))
+        }
+        for value in self.sites.values().chain(self.switches.values()).map(|s| s.value) {
+            if let Value::TableTarget(id) = value {
+                let at = self.shapes.get(id).anchor.and_then(|anchor| anchor.at);
+                tables.anchors.extend(at.map(|k| text.addr(k as usize)))
+            }
+        }
+        tables
+    }
+
+    /// the table of the `br` with number `k` (`bounded` is about the table alone: all ways to the `br` must be known, too)
+    fn table(&self, k: usize, site: &Site) -> Option<Table> {
+        let text = self.text;
+        let Entries { targets, bounded, .. } = self.read(site.value)?;
+        let shape = match site.value {
+            Value::TableLoad(id) | Value::TableTarget(id) => *self.shapes.get(id),
+            Value::Slot(tbl) => {
+                Shape { tbl, tbl_at: None, esize: 8, ext: EntryExt::Zero, index: None, limit: None, anchor: None }
+            }
+            _ => return None,
+        };
+        let start = self.leader_of(k);
+        let index = shape.index.filter(|i| (start..k).contains(&(i.0 as usize))).and_then(|(load, reg, ext)| {
+            let ext = match ext {
+                Extend::Uxtw => IndexExt::U32,
+                Extend::Sxtw => IndexExt::I32,
+                Extend::Uxtx => IndexExt::U64,
+                Extend::Sxtx => IndexExt::I64,
+                _ => return None,
+            };
+            Some(TableIndex { reg, ext, load: text.addr(load as usize) })
+        });
+        Some(Table {
+            labelset: false,
+            targets,
+            tbl: shape.tbl,
+            esize: shape.esize,
+            absolute: shape.anchor.is_none(),
+            bounded: bounded && !site.assumed,
+            hoisted: !shape.tbl_at.is_some_and(|at| (start..k).contains(&(at as usize))),
+            anchor_insn: shape.anchor.and_then(|anchor| anchor.at).map_or(0, |at| text.addr(at as usize)),
+            index,
+        })
     }
 }
 
@@ -1031,7 +795,7 @@ impl Window<'_, '_, '_> {
 mod tests {
     use super::*;
     use crate::elf::Elf;
-    use crate::testutil::{asm::*, unwind_tables, TestElf, DATA, TEXT};
+    use crate::testutil::{asm::*, unwind_tables, Rng, TestElf, DATA, TEXT};
 
     /// the tables of a program with `code` at TEXT and `data` at DATA
     fn resolve(code: &[u32], data: &[u8]) -> Tables {
@@ -1232,6 +996,354 @@ mod tests {
         assert!(t.labelset && !t.bounded);
         assert_eq!(t.targets, [at(2), at(3)]);
         assert_eq!(tables.label_targets, [at(2), at(3)].into());
+    }
+
+    /// the base takes different ways to its use, and the index is checked before them
+    #[test]
+    fn joins_of_equal_values() {
+        let code = |other: u32| {
+            [
+                cmp_imm(0, 1),
+                b_cond(HI, 11),
+                cbz(5, 4),
+                adrp(1, at(3), DATA),
+                mov(3, 1),
+                b(3),
+                adrp(2, at(6), DATA),
+                add_imm(3, 2, other),
+                ldr_uxtw(4, 3, 0), // both ways meet here
+                br(4),
+                RET,
+                RET,
+                RET,
+            ]
+        };
+        let data = pointers(&[at(10), at(11), at(12)]);
+        let tables = resolve(&code(0), &data);
+        let t = &tables.sites[&at(9)];
+        assert_eq!(t.targets, [at(10), at(11)]);
+        assert!(t.bounded && t.hoisted);
+        assert!(resolve(&code(8), &data).sites.is_empty());
+    }
+
+    /// A base is computed once before a loop around the switch, in a register that survives the call in the loop; the
+    /// cases lead back to the loop.
+    #[test]
+    fn base_hoisted_out_of_a_loop() {
+        let code = |base: u32| {
+            [
+                adrp(base, at(0), DATA),
+                bl(10), // loop
+                cmp_imm(0, 2),
+                b_cond(HI, 7),
+                ldr_uxtw(2, base, 0),
+                br(2),
+                b(-5),
+                add_imm(6, 6, 1),
+                b(-7),
+                cbz(6, -8),
+                RET,
+                RET, // the callee
+            ]
+        };
+        let data = pointers(&[at(6), at(7), at(9), at(8)]);
+        let tables = resolve(&code(19), &data);
+        let t = &tables.sites[&at(5)];
+        assert_eq!(t.targets, [at(6), at(7), at(9)]);
+        assert!(t.bounded && t.hoisted);
+        assert!(resolve(&code(9), &data).sites.is_empty(), "x9 does not survive the call");
+    }
+
+    #[test]
+    fn base_spilled_to_the_stack() {
+        let code = |argument: u32| {
+            [
+                sub_sp(32),
+                adrp(1, at(1), DATA),
+                str_sp(1, 8),
+                argument,
+                bl(8),
+                cmp_imm(0, 1),
+                b_cond(HI, 4),
+                ldr_sp(3, 8),
+                ldr_uxtw(2, 3, 0),
+                br(2),
+                RET,
+                RET,
+                RET, // the callee
+            ]
+        };
+        let data = pointers(&[at(10), at(11), at(10)]);
+        let table = |argument| resolve(&code(argument), &data).sites[&at(9)].clone();
+        let t = table(movz(0, 0));
+        assert_eq!((&t.targets[..], t.bounded), (&[at(10), at(11)][..], true));
+        // The callee gets the address of something above the slot. It could write below that.
+        let t = table(add_imm(0, 31, 16));
+        assert_eq!((&t.targets[..], t.bounded), (&[at(10), at(11)][..], false));
+        // or the address of the slot itself, which it is likely to write
+        assert!(resolve(&code(add_imm(0, 31, 8)), &data).sites.is_empty());
+    }
+
+    /// two checks of the same index: the weaker one holds after the paths meet, and none if one path has none
+    #[test]
+    fn limits_where_paths_meet() {
+        let code = |check: u32| {
+            [
+                adrp(1, at(0), DATA),
+                cbz(5, 4),
+                cmp_imm(0, 0),
+                b_cond(HI, 7),
+                b(3),
+                cmp_imm(0, 1),
+                check,
+                ldr_uxtw(2, 1, 0),
+                br(2),
+                RET,
+                RET,
+            ]
+        };
+        let data = pointers(&[at(9), at(10), at(9)]);
+        let table = |check| resolve(&code(check), &data).sites[&at(8)].clone();
+        let checked = table(b_cond(HI, 4));
+        assert_eq!((checked.targets.len(), checked.bounded), (2, true));
+        let unchecked = table(mov(7, 7));
+        assert_eq!((unchecked.targets.len(), unchecked.bounded), (3, false));
+    }
+
+    #[test]
+    fn limits_belong_to_values() {
+        let table = |index: &[u32], used: u32| {
+            let mut code = vec![adrp(1, at(0), DATA)];
+            code.extend(index);
+            let k = code.len() as u64;
+            code.extend([b_cond(HI, 4), ldr_uxtw(2, 1, used), br(2), RET, RET]);
+            resolve(&code, &pointers(&[at(k + 3), at(k + 4), at(k + 3)])).sites[&at(k + 2)].clone()
+        };
+        // a copy made before the check
+        assert!(table(&[mov(4, 0), cmp_imm(0, 1)], 4).bounded);
+        // the same bits of a register, taken twice
+        assert!(table(&[and_ff(3, 0), and_ff(4, 0), cmp_imm(3, 1)], 4).bounded);
+        // another register, or a value from before
+        assert!(!table(&[cmp_imm(0, 1)], 4).bounded);
+        assert!(!table(&[cmp_imm(0, 1), movz(4, 0), mov(0, 4)], 3).bounded);
+    }
+
+    /// A check that skips a call which does not return: what comes after the call in memory is no way to get there.
+    #[test]
+    fn calls_that_do_not_return() {
+        let code = |callee_end: u32| {
+            [
+                adrp(1, at(0), DATA),
+                cmp_imm(0, 1),
+                b_cond(LS, 2),
+                bl(5),
+                ldr_uxtw(2, 1, 0),
+                br(2),
+                RET,
+                RET,
+                add_imm(0, 0, 1), // the callee
+                callee_end,
+            ]
+        };
+        let data = pointers(&[at(6), at(7), at(6)]);
+        assert!(resolve(&code(b(-1)), &data).sites[&at(5)].bounded);
+        assert!(!resolve(&code(RET), &data).sites.get(&at(5)).is_some_and(|t| t.bounded));
+    }
+
+    /// The entries after the end of an unchecked table look like targets in the middle of other code. That must not
+    /// disturb what is known there. (But if these are targets, the other table can be reached with any index.)
+    #[test]
+    fn entries_after_the_end_of_a_table() {
+        let code = [
+            cbz(5, 6),
+            adrp(1, at(1), DATA),
+            ldrh_uxtw(1, 1, 0),
+            adr(2, at(3), at(5)),
+            add_sxth(1, 2, 1, 2),
+            br(1),
+            cmp_imm(0, 1),
+            b_cond(HI, 6),
+            adrp(3, at(8), DATA),
+            add_imm(3, 3, 16),
+            ldr_uxtw(4, 3, 0),
+            br(4),
+            RET,
+            RET,
+        ];
+        let mut data = [7i16, 7, 6, 7, 99].map(i16::to_le_bytes).concat();
+        data.resize(16, 0xFF);
+        data.extend(pointers(&[at(12), at(13)]));
+        let tables = resolve(&code, &data);
+        assert_eq!(tables.sites[&at(5)].targets, [at(12), at(12), at(11), at(12)]);
+        let t = &tables.sites[&at(11)];
+        assert_eq!((&t.targets[..], t.bounded), (&[at(12), at(13)][..], false));
+    }
+
+    /// the same with addresses in the table
+    #[test]
+    fn addresses_after_the_end_of_a_table() {
+        let code = [
+            cbz(5, 4),
+            adrp(1, at(1), DATA),
+            ldr_uxtw(1, 1, 0),
+            br(1),
+            cmp_imm(0, 1),
+            b_cond(HI, 5),
+            adrp(3, at(6), DATA),
+            add_imm(3, 3, 32),
+            ldr_uxtw(4, 3, 0), // the third entry
+            br(4),
+            RET,
+            RET,
+        ];
+        let tables = resolve(&code, &pointers(&[at(10), at(11), at(8), 99, at(10), at(11)]));
+        assert_eq!(tables.sites[&at(3)].targets, [at(10), at(11), at(8)]);
+        let t = &tables.sites[&at(9)];
+        assert_eq!((&t.targets[..], t.labelset), (&[at(10), at(11)][..], false));
+    }
+
+    /// Where x9 is what the caller left in it, no correct program gets to the `br`. That tells the table, but it is no
+    /// proof.
+    #[test]
+    fn a_base_that_is_junk_on_one_path() {
+        let code = |skip: u32, copy: u32| {
+            [skip, adrp(9, at(1), DATA), copy, cmp_imm(0, 1), b_cond(HI, 4), ldr_uxtw(2, 9, 0), br(2), RET, RET]
+        };
+        let data = pointers(&[at(7), at(8), at(7)]);
+        let table = |skip, copy| resolve(&code(skip, copy), &data).sites[&at(6)].clone();
+        let all_paths = table(mov(7, 7), mov(7, 7));
+        assert_eq!((&all_paths.targets[..], all_paths.bounded), (&[at(7), at(8)][..], true));
+        for copy in [mov(7, 7), add_imm(9, 9, 0), mov(9, 9)] {
+            let skipped = table(cbz(5, 2), copy);
+            assert_eq!((&skipped.targets[..], skipped.bounded), (&[at(7), at(8)][..], false));
+        }
+    }
+
+    /// the program masks the index, and the table has an entry for each value
+    #[test]
+    fn masked_index() {
+        // and w0, w0, #1
+        const AND_1: u32 = 0x1200_0000;
+        let code = [
+            AND_1,
+            adrp(1, at(1), DATA),
+            ldrh_uxtw(1, 1, 0),
+            adr(2, at(3), at(6)),
+            add_sxth(1, 2, 1, 2),
+            br(1),
+            RET,
+            RET,
+        ];
+        let data = [0i16, 1, 1, 0].map(i16::to_le_bytes).concat();
+        let t = &resolve(&code, &data).sites[&at(5)];
+        assert_eq!((&t.targets[..], t.bounded), (&[at(6), at(7)][..], true));
+        // not if an entry is bad
+        let t = &resolve(&code, &[0i16, 999].map(i16::to_le_bytes).concat()).sites[&at(5)];
+        assert_eq!((&t.targets[..], t.bounded), (&[at(6)][..], false));
+    }
+
+    /// The code at 8 is only reached by address. Without unwind tables, it may be a part of the function before it: then
+    /// the switch has an entry that was not seen.
+    #[test]
+    fn code_that_nothing_leads_to() {
+        let code = [
+            cmp_imm(0, 1),
+            b_cond(HI, 6),
+            adrp(1, at(2), DATA),
+            ldr_uxtw(2, 1, 0),
+            br(2),
+            RET,
+            RET,
+            RET,
+            adrp(3, at(8), DATA),
+            ldr_imm(3, 3, 0),
+            br(3),
+        ];
+        let data = pointers(&[at(5), at(6)]);
+        let bounded = |functions: &[(u64, u64, Option<u64>)]| {
+            let elf = TestElf::new(&code).data(&data);
+            let elf = if functions.is_empty() { elf } else { elf.unwind(unwind_tables(functions)) };
+            resolve_elf(&elf.build()).sites[&at(4)].bounded
+        };
+        assert!(!bounded(&[]));
+        assert!(!bounded(&[(at(0), at(11), None)]));
+        assert!(bounded(&[(at(0), at(8), None), (at(8), at(11), None)]));
+    }
+
+    /// the program compares with any constant it likes
+    #[test]
+    fn tables_have_a_reasonable_size() {
+        let code = |high: u32| {
+            [
+                movz(3, 0xFF),
+                movk(3, high, 1),
+                sub(31, 0, 3) | (1 << 29), // cmp x0, x3
+                b_cond(HI, 6),
+                adrp(1, at(4), DATA),
+                ldrb_reg(2, 1, 0),
+                adr(4, at(6), at(9)),
+                add_lsl(2, 4, 2, 2),
+                br(2),
+                RET,
+            ]
+        };
+        let data = vec![0; 0x3_0000];
+        assert_eq!(resolve(&code(0), &data).sites[&at(8)].targets.len(), 0x100);
+        assert!(resolve(&code(2), &data).sites.is_empty());
+    }
+
+    /// a `br` after the frame is gone leaves the function: it does not get the labels
+    #[test]
+    fn tail_calls_have_no_label_set() {
+        let code = [sub_sp(32), ldr_imm(2, 5, 0), cbz(4, 2), br(2), add_imm(31, 31, 32), br(2), RET, RET];
+        let data = pointers(&[at(6), at(7)]);
+        let unwind = unwind_tables(&[(at(0), at(8), None)]);
+        let tables = resolve_elf(&TestElf::new(&code).data(&data).unwind(unwind).build());
+        assert_eq!(tables.sites.keys().collect::<Vec<_>>(), [&at(3)]);
+        assert_eq!(tables.sites[&at(3)].targets, [at(6), at(7)]);
+    }
+
+    /// states only change in one direction, so the analysis ends by itself
+    #[test]
+    fn random_code_settles() {
+        let mut rng = Rng(42);
+        for _ in 0..100 {
+            let n = 60;
+            let code: Vec<u32> = (0..n)
+                .map(|k| {
+                    let [x, y, z] = [(); 3].map(|()| rng.below(6) as u32);
+                    let to = rng.below(n) as i32 - k as i32;
+                    let imm = 8 * rng.below(4) as u32;
+                    match rng.below(20) {
+                        0 | 1 => b_cond([HI, LS, LO, 0][rng.below(4)], to),
+                        2 => cbz(x, to),
+                        3 => b(to),
+                        4 => bl(to),
+                        5 => br(x),
+                        6 => adrp(x, at(k as u64), DATA),
+                        7 => add_imm(x, y, imm),
+                        8 => mov(x, y),
+                        9 => and_ff(x, y),
+                        10 | 11 => cmp_imm(x, rng.below(5) as u32),
+                        12 => str_sp(x, imm),
+                        13 => ldr_sp(x, imm),
+                        14 => ldr_uxtw(x, y, z),
+                        15 => ldrb_reg(x, y, z),
+                        16 => add_sxth(x, y, z, 2),
+                        17 => movz(x, rng.below(300) as u32),
+                        18 => [sub_sp(16), add_imm(31, 31, 16), add_imm(x, 31, imm)][rng.below(3)],
+                        _ => adr(x, at(k as u64), at(rng.below(n) as u64)),
+                    }
+                })
+                .collect();
+            let data: Vec<u8> = pointers(&std::array::from_fn::<_, 64, _>(|_| at(rng.below(n) as u64)));
+            let unwind = unwind_tables(&[(at(0), at(n as u64), None)]);
+            let elf = TestElf::new(&code).data(&data).unwind(unwind).build();
+            let text = Text::scan(Elf::parse(&elf).unwrap()).unwrap();
+            let mut flow = Flow::new(&text);
+            flow.run(&Labels::new(&text, &text.data_pointers()));
+            assert!(flow.nodes.values().all(|node| node.changes < 500));
+        }
     }
 
     #[test]

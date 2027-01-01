@@ -3,11 +3,13 @@
 //! A statically linked program is a self-contained module that exports its memory, indirect-call table and register file.
 //! In PIC mode these are shared by every module of the process, so they are imports, and `base` and `toff` say where the
 //! loader placed this file.
-use crate::emit::Body;
+use crate::abi::{registers, Abi, Signature};
+use crate::emit::{thunk, Body};
 use crate::lift::{regtype, F_SMULH, F_UMULH, G_PC, G_TOFF, NGLOBAL, NREG};
 use crate::reentry::Unit;
 use crate::wasm::{kind, op, sec, Code, Emit, Module, CONST, F64, FUNC, FUNCREF, I32, I64, VAR};
 use crate::Prog;
+use std::collections::HashMap;
 
 /// PIC modules: table slot k stands for guest address TBASE + 4k (one table shared by every loaded module; the host
 /// places position-independent files in a code arena starting here)
@@ -24,6 +26,8 @@ const T_VOID: u64 = 0;
 const T_SYS: u64 = 1;
 const T_TRAP: u64 = 2;
 const T_MULH: u64 = 3;
+/// the first type for a function with a `Signature` that is not plain
+const T_FIRST: u64 = 4;
 
 /// Indices of the module's own globals, which follow the register file (and in PIC modules the other imported globals).
 #[derive(Clone, Copy)]
@@ -63,18 +67,30 @@ fn global_type(g: u32) -> u8 {
 }
 
 /// the module, and the offset of each function body in it
-pub(crate) fn build(prog: &Prog, units: &[Unit], bodies: &[Body]) -> (Vec<u8>, Vec<usize>) {
+pub(crate) fn build(prog: &Prog, units: &[Unit], abi: &Abi, bodies: &[Body]) -> (Vec<u8>, Vec<usize>) {
     let pic = prog.cfg.pic;
     let mut m = Module::new();
-    m.section(sec::TYPE, &types());
+    let mut signatures = vec![Signature::PLAIN];
+    let mut type_of = HashMap::from([(Signature::PLAIN, T_VOID)]);
+    for u in units {
+        type_of.entry(abi.of(u.idx)).or_insert_with_key(|&signature| {
+            signatures.push(signature);
+            T_FIRST + signatures.len() as u64 - 2
+        });
+    }
+    m.section(sec::TYPE, &types(&signatures[1..]));
     m.section(sec::IMPORT, &imports(pic));
 
     let mut c = Code::default();
-    c.u(u64::from(HELPERS) + units.len() as u64);
+    let functions = u64::from(HELPERS) + (units.len() + abi.thunks.len()) as u64;
+    c.u(functions);
     for t in [T_MULH, T_MULH, T_VOID] {
         c.u(t)
     }
-    for _ in units {
+    for u in units {
+        c.u(type_of[&abi.of(u.idx)])
+    }
+    for _ in &abi.thunks {
         c.u(T_VOID)
     }
     m.section(sec::FUNCTION, &c);
@@ -96,10 +112,10 @@ pub(crate) fn build(prog: &Prog, units: &[Unit], bodies: &[Body]) -> (Vec<u8>, V
     let has_loops = units.iter().any(|u| u.is_loop);
     m.section(sec::GLOBAL, &globals(prog, !prog.cfg.tailcalls && has_loops));
     m.section(sec::EXPORT, &exports(pic));
-    m.section(sec::ELEMENT, &elements(prog, units));
+    m.section(sec::ELEMENT, &elements(prog, units, abi));
 
     let mut c = Code::default();
-    c.u(u64::from(HELPERS) + units.len() as u64);
+    c.u(functions);
     for body in [mulh(false), mulh(true), run(prog)] {
         c.sized(&body.0)
     }
@@ -109,25 +125,36 @@ pub(crate) fn build(prog: &Prog, units: &[Unit], bodies: &[Body]) -> (Vec<u8>, V
         offsets.push(c.0.len());
         c.ops(&body.code)
     }
+    for &f in &abi.thunks {
+        c.sized(&thunk(prog, abi.of(f), f))
+    }
     let start = m.section(sec::CODE, &c);
     for offset in &mut offsets {
         *offset += start
     }
     if prog.cfg.names {
-        m.section(sec::CUSTOM, &names(prog, units));
+        m.section(sec::CUSTOM, &names(prog, units, abi));
     }
     (m.finish(), offsets)
 }
 
-fn types() -> Code {
+/// `of_units`: the signatures that are not plain
+fn types(of_units: &[Signature]) -> Code {
     let mut c = Code::default();
     let signatures: [(usize, usize); 4] = [(0, 0), (7, 1), (1, 0), (2, 1)];
-    c.u(signatures.len() as u64);
+    c.u((signatures.len() + of_units.len()) as u64);
     for (params, results) in signatures {
         c.op(FUNC);
         for n in [params, results] {
             c.u(n as u64);
             c.ops(&vec![I64; n])
+        }
+    }
+    for signature in of_units {
+        c.op(FUNC);
+        for set in [signature.params, signature.results] {
+            c.u(set.count_ones().into());
+            registers(set).for_each(|r| c.op(regtype(r)))
         }
     }
     c
@@ -202,7 +229,7 @@ fn exports(pic: bool) -> Code {
 }
 
 /// one active segment per guest function: the table slot for its address
-fn elements(prog: &Prog, units: &[Unit]) -> Code {
+fn elements(prog: &Prog, units: &[Unit], abi: &Abi) -> Code {
     let guest = units.iter().filter(|u| !u.is_loop);
     let mut c = Code::default();
     c.u(guest.clone().count() as u64);
@@ -218,15 +245,15 @@ fn elements(prog: &Prog, units: &[Unit]) -> Code {
         }
         c.end();
         c.u(1);
-        c.u(u.idx.into())
+        c.u(abi.plain_index(u.idx).into())
     }
     c
 }
 
 /// the standard "name" custom section, subsection 1 (function names): devtools and stack traces show guest symbols
-fn names(prog: &Prog, units: &[Unit]) -> Code {
+fn names(prog: &Prog, units: &[Unit], abi: &Abi) -> Code {
     let mut c = Code::default();
-    c.u(u64::from(HELPERS) + units.len() as u64);
+    c.u(u64::from(HELPERS) + (units.len() + abi.thunks.len()) as u64);
     for (i, name) in [(F_UMULH, "umulh"), (F_SMULH, "smulh"), (F_RUN, "run")] {
         c.u(i.into());
         c.name(name)
@@ -234,6 +261,10 @@ fn names(prog: &Prog, units: &[Unit]) -> Code {
     for u in units {
         c.u(u.idx.into());
         c.name(&prog.name_of(u))
+    }
+    for u in units.iter().filter(|u| abi.plain_index(u.idx) != u.idx) {
+        c.u(abi.plain_index(u.idx).into());
+        c.name(&(prog.name_of(u) + ".thunk"))
     }
     let mut section = Code::default();
     section.name("name");

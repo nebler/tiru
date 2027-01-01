@@ -3,16 +3,19 @@
 //! `translate` is a pure function: no file, environment or clock access. Its phases, in order:
 //!
 //! - `elf` (with `reader`, `eh_frame`) parses the file: segments, relocations, symbols, unwind tables.
-//! - `scan` decodes every instruction word with a trial run of `lift`, and collects the entry points (`Seeds`).
+//! - `scan` decodes every instruction word (`arch`), and collects the entry points (`Seeds`).
 //! - `tables` resolves jump tables.
 //! - `discover` finds the functions and their basic blocks (`types`).
 //! - `cfg` and `reentry` restructure each function into one or two units that Wasm can express.
+//! - `abi` decides which registers direct calls pass as Wasm parameters and results.
 //! - `dataflow` decides where registers move between locals and the register file.
-//! - `emit` generates the function bodies, with `lift` and `lanes` for the instructions.
+//! - `emit` generates the function bodies, with `lift` and `lanes` for the decoded instructions.
 //! - `module` puts the Wasm module together (`wasm` has the encoding); `map` and `stats` describe the result.
 #![warn(unreachable_pub)]
 // see clippy.toml
 #![deny(clippy::disallowed_methods, clippy::disallowed_macros)]
+mod abi;
+mod arch;
 mod cfg;
 mod config;
 mod dataflow;
@@ -41,6 +44,7 @@ mod wasm;
 pub use config::{Config, Debug, REENTRY_PERIOD};
 pub use error::Error;
 
+use abi::Abi;
 use dataflow::{FlagFlow, Summaries};
 use discover::{discover, Discovery};
 use elf::Elf;
@@ -113,14 +117,16 @@ pub fn translate(elf_bytes: &[u8], cfg: &Config) -> Result<Artifacts, Error> {
     let analysis_done = elapsed();
 
     let (units, plan) = reentry::plan(&prog, funcs, module::FIRST_FUNC);
-    let summaries = (cfg.summaries && !cfg.eager_flush).then(|| Summaries::new(&prog, &units));
+    let summarize = cfg.summaries && !cfg.eager_flush;
+    let abi = if cfg.call_abi && summarize { Abi::new(&prog, &units) } else { Abi::plain(&units) };
+    let summaries = summarize.then(|| Summaries::new(&prog, &units, &abi));
     if let Some(s) = summaries.as_ref().filter(|_| cfg.debug.summaries) {
         debug += &s.describe()
     }
     let mut emit = EmitStats::default();
     let mut bodies: Vec<Body> = Vec::with_capacity(units.len());
     for unit in &units {
-        let plan = UnitPlan::new(&prog, unit, summaries.as_ref());
+        let plan = UnitPlan::new(&prog, unit, &abi, summaries.as_ref());
         emit.add_plan(&plan, !unit.is_loop && prog.seeds.true_entries.contains(&unit.f.entry));
         plan.describe(&mut debug);
         if !cfg.stats_only {
@@ -136,7 +142,7 @@ pub fn translate(elf_bytes: &[u8], cfg: &Config) -> Result<Artifacts, Error> {
     let (wasm, map) = if cfg.stats_only {
         (wasm::Module::new().finish(), None)
     } else {
-        let (wasm, offsets) = module::build(&prog, &units, &bodies);
+        let (wasm, offsets) = module::build(&prog, &units, &abi, &bodies);
         (wasm, cfg.map.then(|| map::render(&prog, &units, &bodies, &offsets)))
     };
     let times = Times { analysis: analysis_done, emit: emit_done.saturating_sub(analysis_done), total: elapsed() };

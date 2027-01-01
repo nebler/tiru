@@ -1,8 +1,9 @@
 //! Wasm function bodies: structured control flow around the lifted instructions, and the traffic between locals and the
 //! register file.
+use crate::abi::{registers, Abi, Signature};
 use crate::cfg::Structure;
-use crate::dataflow::{Flow, Summaries, TEMPS};
-use crate::lift::{lift, Ctl, Em, FSrc, Glue, FLAGS, F_SYS, F_TRAP, G_PC, G_TPIDR, NREG};
+use crate::dataflow::{Calls, Flow, Summaries, Summary, TEMPS};
+use crate::lift::{lift, Ctl, Em, FSrc, Glue, FLAGS, F_SYS, F_TRAP, G_PC, G_TPIDR};
 use crate::map::FuncMap;
 use crate::module::OwnGlobals;
 use crate::reentry::Unit;
@@ -80,6 +81,8 @@ pub(crate) struct Body {
 pub(crate) struct UnitPlan<'a> {
     prog: &'a Prog<'a>,
     unit: &'a Unit,
+    abi: &'a Abi,
+    calls: Option<Calls<'a>>,
     pub(crate) flow: Flow,
     /// None if the function is irreducible
     pub(crate) structure: Option<Structure>,
@@ -93,9 +96,15 @@ pub(crate) struct UnitPlan<'a> {
 }
 
 impl<'a> UnitPlan<'a> {
-    pub(crate) fn new(prog: &'a Prog<'a>, unit: &'a Unit, summaries: Option<&Summaries>) -> UnitPlan<'a> {
+    pub(crate) fn new(
+        prog: &'a Prog<'a>,
+        unit: &'a Unit,
+        abi: &'a Abi,
+        summaries: Option<&'a Summaries>,
+    ) -> UnitPlan<'a> {
         let f = &unit.f;
-        let mut flow = Flow::analyze(prog, f, unit.header, summaries, 0);
+        let calls = summaries.map(|s| s.calls(prog, unit));
+        let mut flow = Flow::analyze(prog, f, unit.header, calls, 0);
         if prog.cfg.eager_flush {
             flow.flush_everything(prog, f)
         }
@@ -104,7 +113,16 @@ impl<'a> UnitPlan<'a> {
         let header = unit.header.filter(|_| !dispatch && !flow.flags_at_header);
         let indexed_loads = indexed_loads(prog, unit);
         let globals = OwnGlobals::new(prog.cfg.pic);
-        UnitPlan { prog, unit, flow, structure, dispatch, header, indexed_loads, globals }
+        UnitPlan { prog, unit, abi, calls, flow, structure, dispatch, header, indexed_loads, globals }
+    }
+
+    fn signature(&self) -> Signature {
+        self.abi.of(self.unit.idx)
+    }
+
+    /// what a direct call or tail call may do
+    fn callee(&self, callee: Callee) -> Summary {
+        self.calls.map_or(Summary::ALL, |c| c.callee(self.prog, callee))
     }
 
     pub(crate) fn reads_temporaries(&self) -> bool {
@@ -128,9 +146,10 @@ impl<'a> UnitPlan<'a> {
     /// used ones get one-byte indices and the declarations group by type.
     pub(crate) fn emit(&self) -> Body {
         let first = self.pass(None);
-        let numbering = number_locals(&first.em.ltypes, &first.em.lcount);
+        let params = self.signature().params.count_ones() as usize;
+        let numbering = number_locals(&first.em.ltypes, &first.em.lcount, params);
         let Emitter { em, counts, .. } = self.pass(Some(numbering));
-        let mut code = declare_locals(&em);
+        let mut code = declare_locals(&em, params);
         let header = code.0.len() as u32;
         let map = self.prog.cfg.map.then(|| {
             let is_loop = |k: usize| self.structure.as_ref().is_some_and(|s| s.is_loop[k]);
@@ -158,6 +177,7 @@ impl<'a> UnitPlan<'a> {
             target: None,
             index: None,
             selectors: HashMap::new(),
+            results: 0,
             counts: Counts::default(),
         };
         e.function();
@@ -182,11 +202,12 @@ fn indexed_loads(prog: &Prog, unit: &Unit) -> HashMap<u64, u8> {
     loads.collect()
 }
 
-/// new index of each local
-fn number_locals(types: &[u8], uses: &[u32]) -> Vec<u32> {
+/// new index of each local. The first `params` stay where they are.
+fn number_locals(types: &[u8], uses: &[u32], params: usize) -> Vec<u32> {
     let mut order: Vec<usize> = (0..types.len()).collect();
-    order.sort_by_key(|&i| (Reverse(uses[i]), i));
-    let (hot, cold) = order.split_at_mut(types.len().min(HOT_LOCALS));
+    let others = &mut order[params..];
+    others.sort_by_key(|&i| (Reverse(uses[i]), i));
+    let (hot, cold) = others.split_at_mut(others.len().min(HOT_LOCALS - params));
     hot.sort_by_key(|&i| (types[i], i));
     cold.sort_by_key(|&i| (types[i], i));
     let mut numbering = vec![0; types.len()];
@@ -196,15 +217,15 @@ fn number_locals(types: &[u8], uses: &[u32]) -> Vec<u32> {
     numbering
 }
 
-/// the local declarations at the start of a function body: runs of one type
-fn declare_locals(em: &Em) -> Code {
+/// the local declarations at the start of a function body: runs of one type. The first `params` locals are parameters.
+fn declare_locals(em: &Em, params: usize) -> Code {
     let mut types: Vec<u8> = em.ltypes.clone();
     if let Some(numbering) = &em.remap {
         for (&new, &t) in numbering.iter().zip(&em.ltypes) {
             types[new as usize] = t
         }
     }
-    let runs: Vec<&[u8]> = types.chunk_by(|a, b| a == b).collect();
+    let runs: Vec<&[u8]> = types[params..].chunk_by(|a, b| a == b).collect();
     let mut c = Code::default();
     c.u(runs.len() as u64);
     for run in runs {
@@ -231,6 +252,8 @@ struct Emitter<'a> {
     index: Option<u32>,
     /// per `Term::Switch` block, the target that an `Edge::Via` selected
     selectors: HashMap<usize, u32>,
+    /// result registers of the last call, whose values are only in their locals if it did not return normally
+    results: u128,
     counts: Counts,
 }
 
@@ -238,6 +261,10 @@ impl<'a> Emitter<'a> {
     fn function(&mut self) {
         let plan = self.plan;
         let (cfg, entry) = (plan.prog.cfg, plan.unit.f.entry);
+        // the first locals are the parameters
+        for r in registers(plan.signature().params) {
+            self.em.local_of(r);
+        }
         if plan.prog.seeds.continuations.contains(&entry) && !plan.unit.is_loop {
             self.drive_continuations(entry)
         }
@@ -252,6 +279,7 @@ impl<'a> Emitter<'a> {
             self.em.gset(calls)
         }
         self.move_regs(plan.flow.entry_load, Glue::EntryLoad);
+        self.flush(plan.flow.entry_store);
         if plan.header.is_some() {
             let fuel = self.em.new_local(I32);
             self.em.i32c(cfg.reentry_period);
@@ -264,12 +292,17 @@ impl<'a> Emitter<'a> {
             self.steps.push(Step::Tree(0));
             self.run_steps()
         }
+        if plan.signature().results != 0 {
+            // control never gets here, but the validator wants results
+            self.em.unreachable()
+        }
         self.em.end();
         debug_assert!(self.labels.is_empty() && self.steps.is_empty());
     }
 
     /// record (entry, x30) in a ring buffer at 0x1000..0x21000, with its cursor at 0xFF8
     fn trace_entry(&mut self, entry: u64) {
+        let params = self.plan.signature().params;
         let e = &mut self.em;
         let cursor = e.new_local(I32);
         e.i32c(0xFF8);
@@ -286,7 +319,11 @@ impl<'a> Emitter<'a> {
         e.op(op::I32_SHL);
         e.i32c(0x1008);
         e.op(op::I32_ADD);
-        e.sget(30);
+        if (params >> 30) & 1 == 1 {
+            e.rget(30)
+        } else {
+            e.sget(30)
+        }
         e.mem_aligned(op::I64_STORE, 3);
         e.i32c(0xFF8);
         e.lget(cursor);
@@ -393,18 +430,24 @@ impl<'a> Emitter<'a> {
     /// copy registers from their locals to the register file, or back
     fn move_regs(&mut self, set: u128, kind: Glue) {
         let start = self.em.c.len();
-        for r in (0..NREG).filter(|r| (set >> r) & 1 == 1) {
-            let (l, g) = (self.em.local_of(r), r as u32);
-            if kind == Glue::Flush {
-                self.em.sset_pre(g);
-                self.em.lget(l);
-                self.em.sset_post(g)
-            } else {
-                self.em.sget(g);
+        if kind == Glue::Flush {
+            self.store(set)
+        } else {
+            for r in registers(set) {
+                let l = self.em.local_of(r);
+                self.em.sget(r as u32);
                 self.em.lset(l)
             }
         }
         self.em.span(start, kind)
+    }
+    fn store(&mut self, set: u128) {
+        for r in registers(set) {
+            let l = self.em.local_of(r);
+            self.em.sset_pre(r as u32);
+            self.em.lget(l);
+            self.em.sset_post(r as u32)
+        }
     }
     /// the pc in the register file becomes link-time address `a`
     fn set_pc(&mut self, a: u64) {
@@ -416,6 +459,44 @@ impl<'a> Emitter<'a> {
         self.em.sset_pre(G_PC);
         self.em.lget(l);
         self.em.sset_post(G_PC)
+    }
+    /// push registers, from their locals or (if not in `dirty`) from the register file
+    fn push(&mut self, set: u128, dirty: u128) {
+        for r in registers(set) {
+            if (dirty >> r) & 1 == 1 {
+                self.em.rget(r)
+            } else {
+                self.em.sget(r as u32)
+            }
+        }
+    }
+    /// call function `f`; `dirty` has the parameters that are in locals
+    fn call(&mut self, f: u32, callee: Summary, dirty: u128) {
+        self.push(callee.signature.params, dirty);
+        self.em.call(f);
+        self.take_results(callee)
+    }
+    /// The results are on the operand stack. Those that the callee does not write are of no use.
+    fn take_results(&mut self, callee: Summary) {
+        let written = callee.results_written();
+        for r in registers(callee.signature.results).rev() {
+            if (written >> r) & 1 == 1 {
+                self.em.rset(r)
+            } else {
+                self.em.op(op::DROP)
+            }
+        }
+        // (wherever the callee went: if it did not return here, `leave` needs them)
+        self.results = written
+    }
+    /// Return although control does not go on in the caller: an unwinder, longjmp or `run` continues at the guest pc. The
+    /// results of the last call and the register file say how. Some caller up the stack can be the one that the pc belongs
+    /// to, and then it takes this function's results.
+    fn leave(&mut self) {
+        let results = self.plan.signature().results;
+        self.store(self.results & !results);
+        self.push(results, self.results);
+        self.em.return_()
     }
     fn target_local(&mut self) -> u32 {
         *self.target.get_or_insert_with(|| self.em.new_local(I64))
@@ -499,14 +580,18 @@ impl<'a> Emitter<'a> {
         let prog = self.plan.prog;
         let Some(&pad) = prog.seeds.pads.get(&ret) else { return };
         let Some(&f) = prog.index.get(&pad) else { return };
+        let f = self.plan.abi.plain_index(f);
         let e = &mut self.em;
         e.sget(G_PC);
         e.addr64(pad as i64);
         e.op(op::I64_EQ);
         e.if_();
-        e.call(f);
-        e.return_();
-        e.end()
+        let results = std::mem::take(&mut self.results);
+        self.store(results);
+        self.em.call(f);
+        self.leave();
+        self.em.end();
+        self.results = results
     }
 
     /// After a call: if the callee did not return to `ret` (a longjmp unwinds), return too. At a call the x30 local still
@@ -522,8 +607,8 @@ impl<'a> Emitter<'a> {
         }
         e.op(op::I64_NE);
         e.if_();
-        e.return_();
-        e.end()
+        self.leave();
+        self.em.end()
     }
 
     /// the indirect-call table slot of the guest address in local `l`
@@ -589,7 +674,7 @@ impl<'a> Emitter<'a> {
                     self.em.rset(30);
                     self.flush(flow.flush[&a]);
                     match prog.index.get(&t) {
-                        Some(&f) => self.em.call(f),
+                        Some(&f) => self.call(f, self.plan.callee(Callee::Guest(t)), flow.passed[&a]),
                         None => {
                             self.em.addr64(t as i64);
                             self.em.call(F_TRAP)
@@ -627,7 +712,7 @@ impl<'a> Emitter<'a> {
                         self.em.addr64((a | (1 << 62)) as i64);
                         self.em.call(F_TRAP)
                     }
-                    lift(&mut self.em, a, inf.word).expect("the scan lifted this word");
+                    lift(&inf.insn, &mut self.em)
                 }
             }
         }
@@ -642,7 +727,8 @@ impl<'a> Emitter<'a> {
         }
         self.em.span(start, Glue::ReturnCheck);
         if !ends {
-            self.reload(self.plan.flow.reload[&a])
+            self.reload(self.plan.flow.reload[&a]);
+            self.results = 0
         }
         self.em.fsrc = FSrc::None
     }
@@ -658,7 +744,7 @@ impl<'a> Emitter<'a> {
             if !i.ok {
                 break;
             }
-            materialise |= i.raw;
+            materialise |= i.raw_flags;
             conditions |= i.cond_uses;
             if matches!(i.ctl, Ctl::Call(_) | Ctl::CallReg(_) | Ctl::Svc) {
                 return (materialise || flow.flush[&next] & FLAGS != 0, conditions);
@@ -681,8 +767,7 @@ impl<'a> Emitter<'a> {
             &Term::Jump(e) => self.edge(x, e),
             &Term::Cond(taken, not_taken) => {
                 self.em.begin_insn();
-                let word = self.plan.prog.text.info(b.last()).word;
-                lift(&mut self.em, b.last(), word).expect("the scan lifted this word");
+                lift(&self.plan.prog.text.info(b.last()).insn, &mut self.em);
                 self.cond(x, taken, not_taken)
             }
             &Term::Resume(e) => {
@@ -700,9 +785,11 @@ impl<'a> Emitter<'a> {
                 self.edge(x, e)
             }
             &Term::Ret(r) => {
-                self.flush(self.plan.flow.term_flush[x]);
+                let own = self.plan.calls.map_or(Summary::ALL, |c| c.own());
+                self.flush(self.plan.flow.term_flush[x] & own.stores_at_return());
                 let l = self.em.local_of(r.into());
                 self.set_pc_to_local(l);
+                self.push(self.plan.signature().results, self.plan.flow.dirty_at_end(x));
                 self.em.return_()
             }
             &Term::IndTail(r) => {
@@ -737,8 +824,14 @@ impl<'a> Emitter<'a> {
             }
             Term::Trap => self.trap(b.last()),
             // after a call that should not return; `body` left out the return check if a landing pad follows it
-            Term::Halt if self.landing_pad_follows(b) => self.em.return_(),
-            Term::Halt => self.trap(b.last()),
+            Term::Halt if self.landing_pad_follows(b) => {
+                self.leave();
+                self.results = 0
+            }
+            Term::Halt => {
+                self.results = 0;
+                self.trap(b.last())
+            }
             Term::Switch(targets) => self.switch(x, targets),
         }
     }
@@ -937,14 +1030,17 @@ impl<'a> Emitter<'a> {
 
     // ---- leaving the function ----
     fn tail_call(&mut self, x: usize, callee: Callee) {
-        let UnitPlan { prog, unit, globals, .. } = self.plan;
-        self.flush(self.plan.flow.term_flush[x]);
+        let UnitPlan { prog, unit, globals, calls, .. } = self.plan;
+        let summary = self.plan.callee(callee);
+        let own = calls.map_or(Summary::ALL, |c| c.own());
+        let results = self.plan.signature().results;
+        self.flush(self.plan.flow.term_flush[x] & own.stores_at_tail_call(summary));
         let f = match callee {
             Callee::Guest(t) => match prog.index.get(&t) {
                 Some(&f) => f,
                 None => {
                     self.set_pc(t);
-                    return self.em.return_();
+                    return self.leave();
                 }
             },
             Callee::LoopFn => {
@@ -954,6 +1050,7 @@ impl<'a> Emitter<'a> {
                 unit.loop_fn.expect("a function that enters a loop function has one")
             }
         };
+        self.push(summary.signature.params, self.plan.flow.dirty_at_end(x));
         if prog.cfg.tailcalls {
             return self.em.return_call(f);
         }
@@ -965,12 +1062,16 @@ impl<'a> Emitter<'a> {
             e.i32c(0);
             e.gset(globals.again);
             e.call(f);
-            e.gget(globals.again);
-            e.br_if(0);
-            e.end()
-        } else {
-            self.em.call(f)
+            self.take_results(summary);
+            self.em.gget(globals.again);
+            self.em.br_if(0);
+            self.em.end();
+            self.results = 0;
+            // (both functions have the same results)
+            self.push(results, summary.results_written());
+            return self.em.return_();
         }
+        self.em.call(f);
         self.em.return_()
     }
 
@@ -979,11 +1080,12 @@ impl<'a> Emitter<'a> {
         self.flush(self.plan.flow.term_flush[x]);
         self.set_pc_to_local(target);
         self.table_index(target);
-        if self.plan.prog.cfg.tailcalls {
+        // (a function with results gets here only when a fallback is emitted that never runs: `abi::leaves_indirectly`)
+        if self.plan.prog.cfg.tailcalls && self.plan.signature().results == 0 {
             self.em.return_call_indirect()
         } else {
             self.em.call_indirect();
-            self.em.return_()
+            self.leave()
         }
     }
 
@@ -1011,7 +1113,7 @@ impl<'a> Emitter<'a> {
         } else {
             self.em.i32c(1);
             self.em.gset(globals.again);
-            self.em.return_()
+            self.leave()
         }
         self.em.end()
     }
@@ -1036,6 +1138,32 @@ impl<'a> Emitter<'a> {
     }
 }
 
+/// The `() -> ()` function for function `f`: its parameters come from the register file, and its results go there.
+pub(crate) fn thunk(prog: &Prog, signature: Signature, f: u32) -> Vec<u8> {
+    let mut e = Em::new();
+    e.regmem = prog.cfg.regmem;
+    for r in registers(signature.params) {
+        e.sget(r as u32)
+    }
+    if signature.results == 0 && prog.cfg.tailcalls {
+        e.return_call(f)
+    } else {
+        e.call(f)
+    }
+    for r in registers(signature.results).rev() {
+        e.rset(r)
+    }
+    for r in registers(signature.results) {
+        e.sset_pre(r as u32);
+        e.rget(r);
+        e.sset_post(r as u32)
+    }
+    e.end();
+    let mut code = declare_locals(&e, 0);
+    code.ops(&e.c);
+    code.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,7 +1181,7 @@ mod tests {
         with_prog(&elf.build(), cfg, |prog, funcs| {
             let (units, _) = reentry::plan(prog, funcs, 5);
             let unit = units.iter().find(|u| u.f.entry == TEXT + 4 * k).unwrap();
-            UnitPlan::new(prog, unit, None).emit().code
+            UnitPlan::new(prog, unit, &Abi::plain(&units), None).emit().code
         })
     }
     fn code(emit: impl FnOnce(&mut Code)) -> Vec<u8> {
@@ -1113,6 +1241,30 @@ mod tests {
         }
     }
 
+    /// The callee returns to another address. That may be one in a caller further up, which looks for x0 in the register
+    /// file: this function has no results to pass it on with.
+    #[test]
+    fn leaving_stores_the_results_of_the_last_call() {
+        let code_words = [movz(0, 1), bl(4), mov(19, 0), movz(0, 2), RET, add_imm(0, 0, 1), add_imm(30, 30, 4), RET];
+        with_prog(&TestElf::new(&code_words).build(), &Config { pic: false, ..Config::default() }, |prog, funcs| {
+            let (units, _) = reentry::plan(prog, funcs, 5);
+            let abi = Abi::new(prog, &units);
+            let summaries = Summaries::new(prog, &units, &abi);
+            let at = |k: u64| units.iter().find(|u| u.f.entry == TEXT + 4 * k).unwrap();
+            assert_eq!((abi.of(at(0).idx).results, abi.of(at(5).idx).results), (0, 1));
+            let caller = UnitPlan::new(prog, at(0), &abi, Some(&summaries)).emit().code;
+            let store_x0_and_return = |local| {
+                let mut em = Em::new();
+                em.sset_pre(0);
+                em.lget(local);
+                em.sset_post(0);
+                em.return_();
+                em.c
+            };
+            assert!((0..8).any(|l| contains(&caller, &store_x0_and_return(l))));
+        })
+    }
+
     #[test]
     fn instrumentation_reports_run_time_addresses() {
         let cfg = Config { fntrace: true, coverage: [movz(0, 1)].into(), ..Config::default() };
@@ -1145,10 +1297,10 @@ mod tests {
 
     #[test]
     fn hot_locals_come_first_and_types_are_grouped() {
-        assert_eq!(number_locals(&[I64, I32, I64, I32], &[1, 9, 5, 0]), [0, 2, 1, 3]);
+        assert_eq!(number_locals(&[I64, I32, I64, I32], &[1, 9, 5, 0], 0), [0, 2, 1, 3]);
         let types: Vec<u8> = (0..130).map(|k| if k % 2 == 0 { I64 } else { I32 }).collect();
         let uses: Vec<u32> = (0..130).collect();
-        let numbers = number_locals(&types, &uses);
+        let numbers = number_locals(&types, &uses, 0);
         assert!(numbers[..3].iter().all(|&n| n >= 127), "the least used ones");
         assert!(numbers[3..].iter().all(|&n| n < 127));
     }

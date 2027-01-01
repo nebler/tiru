@@ -1,5 +1,6 @@
 // Unit tests for the lifter. The end-to-end checks (real programs, NEON differential test) are in tests/suite.ts;
 // these catch a lost or shadowed decoder arm without needing any guest binary.
+use crate::arch::a64::{decode, effects, Insn, FLAGS};
 use crate::dataflow::FlagFlow;
 use crate::lift::{lift, Em, G_BASE, R_Z};
 use crate::reentry::loop_body;
@@ -144,34 +145,63 @@ const SUPPORTED: &[(u32, &str)] = &[
 /// be mis-decoded as something else
 const UNSUPPORTED: &[(u32, &str)] = &[(0xd50b7423, "dc zva, x3"), (0xd9200800, "stg x0, [x0]")];
 
-fn lifts(word: u32) -> Result<(), String> {
-    let mut e = Em::new();
-    e.begin_insn();
-    lift(&mut e, 0x40_0000, word).map(|_| ())
+fn supported(word: u32) -> bool {
+    decode(word, 0x40_0000) != Insn::Unsupported
 }
 
 #[test]
-fn supported_forms_lift() {
+fn supported_forms_decode() {
     let bad: Vec<String> =
-        SUPPORTED.iter().filter_map(|&(w, s)| lifts(w).err().map(|e| format!("{w:08x} {s}: {e}"))).collect();
-    assert!(bad.is_empty(), "not lifted:\n{}", bad.join("\n"));
+        SUPPORTED.iter().filter(|&&(w, _)| !supported(w)).map(|(w, s)| format!("{w:08x} {s}")).collect();
+    assert!(bad.is_empty(), "not supported:\n{}", bad.join("\n"));
 }
 
 #[test]
 fn unsupported_forms_are_rejected() {
     for &(w, s) in UNSUPPORTED {
-        assert!(lifts(w).is_err(), "{w:08x} {s} should be unsupported");
+        assert!(!supported(w), "{w:08x} {s} should be unsupported");
     }
 }
 
 #[test]
 fn analysis_records_uses_and_defs() {
     // add x0, x1, x2: reads x1 and x2, writes x0
-    let mut e = Em::new();
-    e.begin_insn();
-    lift(&mut e, 0x40_0000, 0x8b02_0020).unwrap();
-    assert_eq!(e.uses & 0b111, 0b110);
-    assert_eq!(e.defs & 0b111, 0b001);
+    let add = Info::decode(0x40_0000, 0x8b02_0020);
+    assert_eq!((add.uses, add.defs), (0b110, 0b001));
+}
+
+/// `effects` has to list exactly the registers that the code of an instruction reads and writes: registers it misses
+/// would be lost at calls. This checks a sample of each encoding group.
+#[test]
+fn effects_match_the_code() {
+    // xorshift: the same words every time
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) as u32
+    };
+    let sample = (0..400_000).map(|k| random() & 0xE1FF_FFFF | ((k % 16) << 25));
+    let mut supported = 0;
+    for word in SUPPORTED.iter().map(|&(w, _)| w).chain(sample) {
+        let insn = decode(word, 0x40_0000);
+        if insn == Insn::Unsupported {
+            continue;
+        }
+        supported += 1;
+        let mut e = Em::new();
+        e.begin_insn();
+        // conditions read the flags themselves, and flag setters write them
+        e.mat = true;
+        lift(&insn, &mut e);
+        let expected = effects(&insn);
+        let (uses, defs) = e.touched;
+        assert_eq!(uses, expected.uses, "registers read by {word:08x} {insn:?}");
+        assert_eq!(defs, expected.defs, "registers written by {word:08x} {insn:?}");
+        assert!(expected.raw_flags || expected.cond_uses != 0 || uses & FLAGS == 0, "{word:08x} {insn:?}");
+    }
+    assert!(supported > 100_000, "{supported}");
 }
 
 /// PIC mode: pc-relative forms add the imported load base (global.get G_BASE); static mode emits a bare constant
@@ -187,7 +217,7 @@ fn pic_adds_load_base() {
             let mut e = Em::new();
             e.pic = pic;
             e.begin_insn();
-            lift(&mut e, 0x1000, word).unwrap();
+            lift(&decode(word, 0x1000), &mut e);
             e.c.windows(gget_base.len()).any(|w| w == gget_base.as_slice())
         };
         assert!(has(true), "{what}: PIC output lacks the load base");
@@ -264,6 +294,6 @@ fn reject_reserved_integer_fields_and_pac() {
         0xdac10020, 0xdac11020, 0xfac00020, 0x5ac00c20, 0xbac00820, 0x93e00000, 0x8bc00000, 0x8b201400, 0xbb000000,
         0x68400000,
     ] {
-        assert!(lift(&mut Em::new(), 0, word).is_err(), "{word:08x}");
+        assert!(!supported(word), "{word:08x}");
     }
 }

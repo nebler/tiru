@@ -117,9 +117,21 @@ pub(crate) fn with_prog<T>(elf: &[u8], cfg: &Config, test: impl FnOnce(&Prog, Ve
 /// instruction words; branch offsets count instructions
 pub(crate) mod asm {
     pub(crate) const RET: u32 = 0xD65F_03C0;
+    /// conditions: unsigned comparisons
+    pub(crate) const LO: u32 = 3;
+    pub(crate) const HI: u32 = 8;
+    pub(crate) const LS: u32 = 9;
 
     pub(crate) fn movz(rd: u32, imm: u32) -> u32 {
         0xD280_0000 | (imm << 5) | rd
+    }
+    /// movk xd, #imm, lsl #(16 * part)
+    pub(crate) fn movk(rd: u32, imm: u32, part: u32) -> u32 {
+        0xF280_0000 | (part << 21) | (imm << 5) | rd
+    }
+    /// the variant of an instruction with w registers, for those where bit 31 is `sf`
+    pub(crate) fn w(insn: u32) -> u32 {
+        insn & !(1 << 31)
     }
     pub(crate) fn mov(rd: u32, rm: u32) -> u32 {
         0xAA00_03E0 | (rm << 16) | rd
@@ -131,6 +143,10 @@ pub(crate) mod asm {
     pub(crate) fn add_lsl(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
         0x8B00_0000 | (rm << 16) | (shift << 10) | (rn << 5) | rd
     }
+    /// sub xd, xn, xm
+    pub(crate) fn sub(rd: u32, rn: u32, rm: u32) -> u32 {
+        add_lsl(rd, rn, rm, 0) | (1 << 30)
+    }
     /// add xd, xn, wm, sxth #shift
     pub(crate) fn add_sxth(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
         0x8B20_0000 | (rm << 16) | (5 << 13) | (shift << 10) | (rn << 5) | rd
@@ -138,6 +154,14 @@ pub(crate) mod asm {
     /// cmp wn, #imm
     pub(crate) fn cmp_imm(rn: u32, imm: u32) -> u32 {
         0x7100_001F | (imm << 10) | (rn << 5)
+    }
+    /// and wd, wn, #0xff
+    pub(crate) fn and_ff(rd: u32, rn: u32) -> u32 {
+        0x1200_1C00 | (rn << 5) | rd
+    }
+    /// sub sp, sp, #imm
+    pub(crate) fn sub_sp(imm: u32) -> u32 {
+        0xD100_03FF | (imm << 10)
     }
     pub(crate) fn b(offset: i32) -> u32 {
         0x1400_0000 | offset as u32 & 0x3FF_FFFF
@@ -188,8 +212,24 @@ pub(crate) mod asm {
     pub(crate) fn ldr_sp(rt: u32, offset: u32) -> u32 {
         ldr_imm(rt, 31, offset)
     }
+    /// str xt, [xn, #offset]
+    pub(crate) fn str_imm(rt: u32, rn: u32, offset: u32) -> u32 {
+        0xF900_0000 | ((offset / 8) << 10) | (rn << 5) | rt
+    }
     pub(crate) fn str_sp(rt: u32, offset: u32) -> u32 {
-        0xF900_03E0 | ((offset / 8) << 10) | rt
+        str_imm(rt, 31, offset)
+    }
+    /// str xt, [xn, xm]
+    pub(crate) fn str_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+        0xF820_6800 | (rm << 16) | (rn << 5) | rt
+    }
+    /// str xt, [xn, wm, uxtw]
+    pub(crate) fn str_uxtw(rt: u32, rn: u32, rm: u32) -> u32 {
+        0xF820_4800 | (rm << 16) | (rn << 5) | rt
+    }
+    /// stp xt, xu, [xn, #offset]
+    pub(crate) fn stp(rt: u32, ru: u32, rn: u32, offset: u32) -> u32 {
+        0xA900_0000 | ((offset / 8) << 15) | (ru << 10) | (rn << 5) | rt
     }
 }
 

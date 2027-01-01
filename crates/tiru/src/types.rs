@@ -27,9 +27,6 @@ impl Edge {
             Edge::Tail(_) => None,
         }
     }
-    pub(crate) fn is_tail(self) -> bool {
-        matches!(self, Edge::Tail(_))
-    }
     /// the guest address it tail-calls
     pub(crate) fn tail_address(self) -> Option<u64> {
         match self {

@@ -2,6 +2,7 @@
 //!
 //! Inside a function, guest registers live in Wasm locals. At calls, returns and system calls, the callee or the host
 //! sees them in globals (the register file). Register sets are bit masks, numbered as in `lift`.
+use crate::abi::{is_entered_by_address, Abi, Signature};
 use crate::lift::{Ctl, FLAGS, NREG, R_VHI, R_VLO};
 use crate::reentry::Unit;
 use crate::scan::Info;
@@ -115,6 +116,11 @@ impl FlagFlow {
 
 /// What a call to a function may do to the register globals. At a direct call the caller stores only dirty registers
 /// the callee reads, reloads only registers it writes, and keeps the rest in locals across the call.
+///
+/// The registers of the signature take another way. Parameters are dirty when the function starts: only the local has the
+/// value, until the function stores it. It has to store one before it returns only if it is in `writes`; otherwise the
+/// caller goes on with its own local. Results are dirty after the call in the same way, if they are in `writes`; the
+/// others are of no interest to the caller.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Summary {
     /// registers whose values at the call it may observe (its live-ins, transitively through the functions it calls and
@@ -122,11 +128,34 @@ pub(crate) struct Summary {
     reads: u128,
     /// registers it may store (its definitions, transitively)
     writes: u128,
+    pub(crate) signature: Signature,
 }
 
 impl Summary {
     /// anything that can reach an indirect branch, a system call or an unknown target
-    const ALL: Summary = Summary { reads: ALLREGS, writes: ALLREGS };
+    pub(crate) const ALL: Summary = Summary { reads: ALLREGS, writes: ALLREGS, signature: Signature::PLAIN };
+
+    /// the registers that a caller has to store if they are dirty (the flags have rules of their own)
+    fn globals_read(self) -> u128 {
+        self.reads & !self.signature.params
+    }
+    /// the results that replace the caller's registers
+    pub(crate) fn results_written(self) -> u128 {
+        self.signature.results & self.writes
+    }
+    /// what is dirty after a call, if `dirty` was before it
+    fn dirty_after(self, dirty: u128) -> u128 {
+        dirty & !self.globals_read() & !self.writes | self.results_written()
+    }
+    /// the dirty registers that this function has to store when it returns
+    pub(crate) fn stores_at_return(self) -> u128 {
+        FLAGS | self.writes & !self.signature.results
+    }
+    /// the dirty registers that this function has to store before it tail-calls `callee`, which stores the parameters that
+    /// it writes itself
+    pub(crate) fn stores_at_tail_call(self, callee: Summary) -> u128 {
+        FLAGS | callee.globals_read() | self.writes & !(callee.signature.params & callee.writes)
+    }
 }
 
 /// the summaries of all units, by Wasm function index
@@ -136,19 +165,30 @@ pub(crate) struct Summaries {
     of: Vec<Summary>,
 }
 
+/// the summaries, as the function that they are used for needs them
+#[derive(Clone, Copy)]
+pub(crate) struct Calls<'a> {
+    summaries: &'a Summaries,
+    own: Summary,
+    loop_fn: Option<u32>,
+}
+
 /// where registers are stored to and loaded from the register file
 #[derive(Default)]
 pub(crate) struct Flow {
     /// per call or system call: stores before it, loads after it
     pub(crate) flush: HashMap<u64, u128>,
+    /// per call: the parameters that are in locals (the register file has the current values of the others)
+    pub(crate) passed: HashMap<u64, u128>,
     pub(crate) reload: HashMap<u64, u128>,
     /// per block: stores at its end on every path, and stores only before it leaves the function
     pub(crate) end_flush: Vec<u128>,
     pub(crate) term_flush: Vec<u128>,
     /// per block: registers live after its terminator (only the flags matter)
     pub(crate) live_out: Vec<u128>,
-    /// loads at the function's entry
+    /// loads at the function's entry, and stores of parameters there
     pub(crate) entry_load: u128,
+    pub(crate) entry_store: u128,
     /// per block: what a re-entry from its back-edge to the loop header stores
     pub(crate) reentry_flush: Vec<u128>,
     /// flags are live at that header; a re-entry cannot pass them
@@ -160,7 +200,9 @@ struct Analysis<'a> {
     prog: &'a Prog<'a>,
     f: &'a Func,
     header: Option<usize>,
-    summaries: Option<&'a Summaries>,
+    calls: Option<Calls<'a>>,
+    /// the function's own summary
+    own: Summary,
     preds: Vec<Vec<usize>>,
     /// registers whose dirtiness is tracked (stored to globals at synchronisation points)
     tracked: u128,
@@ -177,23 +219,20 @@ fn update(slot: &mut u128, value: u128) -> bool {
 impl Flow {
     /// `header`: the block whose back-edges re-enter the function, if it starts with `Term::Resume`.
     ///
+    /// `calls`: None if nothing is known about the functions it calls.
+    ///
     /// `outputs`: when computing a summary, treat every possible output as live at each exit. A register written only on
     /// some paths needs its old value in the globals for the other paths. Actual emission leaves those untouched
     /// globals alone.
-    pub(crate) fn analyze(
-        prog: &Prog,
-        f: &Func,
-        header: Option<usize>,
-        summaries: Option<&Summaries>,
-        outputs: u128,
-    ) -> Flow {
+    pub(crate) fn analyze(prog: &Prog, f: &Func, header: Option<usize>, calls: Option<Calls>, outputs: u128) -> Flow {
         let tracked = if prog.cfg.trust_abi { ALLREGS & !TEMPS } else { ALLREGS };
-        let analysis = Analysis { prog, f, header, summaries, preds: f.preds(), tracked };
+        let own = calls.map_or(Summary::ALL, |c| c.own);
+        let analysis = Analysis { prog, f, header, calls, own, preds: f.preds(), tracked };
         let mut flow = Flow::default();
         analysis.stores(&mut flow);
         analysis.stores_at_exits(&mut flow);
         let live_in = analysis.loads(&mut flow, outputs);
-        flow.entry_load = live_in[0];
+        flow.entry_load = live_in[0] & !own.signature.params;
         if let Some(h) = header {
             let dirty = analysis.may_dirty(&flow);
             flow.reentry_flush =
@@ -201,6 +240,11 @@ impl Flow {
             flow.flags_at_header = live_in[h] & FLAGS != 0
         }
         flow
+    }
+
+    /// the registers whose values are in locals when a block ends, and not (or only now) in the register file
+    pub(crate) fn dirty_at_end(&self, block: usize) -> u128 {
+        self.end_flush[block] | self.term_flush[block]
     }
 
     /// Ablation: store and reload every register the function touches at every call. The calls themselves set x30, so it
@@ -221,10 +265,15 @@ impl Flow {
 impl Analysis<'_> {
     /// what a direct call to `t` may read and write
     fn callee(&self, t: u64) -> Summary {
-        match (self.summaries, self.prog.index.get(&t)) {
-            (Some(s), Some(&i)) => s.of[(i - s.first) as usize],
-            _ => Summary::ALL,
-        }
+        self.calls.map_or(Summary::ALL, |c| c.callee(self.prog, Callee::Guest(t)))
+    }
+
+    /// what is live at the end of a block that leaves the function along `e`, if it does. `flush` are the dirty
+    /// registers, and `dirty` includes those that the end of the block has stored.
+    fn live_at_exit(&self, e: Edge, flush: u128, dirty: u128, outputs: u128) -> u128 {
+        let Edge::Tail(t) = e else { return 0 };
+        let callee = self.calls.map_or(Summary::ALL, |c| c.callee(self.prog, t));
+        flush & self.own.stores_at_tail_call(callee) | dirty & callee.signature.params | outputs
     }
 
     /// Forward: a register is dirty at a block's entry only if it is dirty on every incoming edge (or on any edge, with
@@ -241,7 +290,8 @@ impl Analysis<'_> {
             }
         };
         let mut dirty_in = vec![if lazy { 0 } else { ALLREGS }; n];
-        dirty_in[0] = 0;
+        let params = self.own.signature.params;
+        dirty_in[0] = params;
         let mut dirty_out = vec![0u128; n];
         until_stable(|| {
             for (bi, b) in blocks.iter().enumerate() {
@@ -253,8 +303,9 @@ impl Analysis<'_> {
                         Ctl::Call(t) => {
                             let callee = self.callee(t);
                             dirty |= X30;
-                            flow.flush.insert(a, dirty & callee.reads | self.prog.flags.input(t));
-                            dirty &= !callee.reads & !callee.writes & self.tracked
+                            flow.flush.insert(a, dirty & callee.globals_read() | self.prog.flags.input(t));
+                            flow.passed.insert(a, dirty & callee.signature.params);
+                            dirty = callee.dirty_after(dirty) & self.tracked
                         }
                         Ctl::CallReg(_) => {
                             flow.flush.insert(a, dirty | X30 | self.prog.flags.indirect);
@@ -269,7 +320,12 @@ impl Analysis<'_> {
                 }
                 dirty_out[bi] = dirty;
             }
+            // the parameters are dirty at the entry, which may be a loop header, too
             let mut changed = false;
+            if !lazy {
+                let dirty = self.preds[0].iter().fold(params, |all, &p| all & dirty_out[p]);
+                changed |= update(&mut dirty_in[0], dirty)
+            }
             for (s, (dirty, preds)) in dirty_in.iter_mut().zip(&self.preds).enumerate().skip(1) {
                 // The resume edge into the loop header counts as dirty-everything, so the header keeps the dirty set it
                 // has without that edge (on the resume path these registers come freshly loaded from globals).
@@ -279,6 +335,7 @@ impl Analysis<'_> {
             }
             changed
         });
+        flow.entry_store = params & !dirty_in[0];
         for (b, dirty) in blocks.iter().zip(dirty_out) {
             let kept = b.succs.iter().fold(ALLREGS, |kept, &s| kept & dirty_in[s]);
             flow.end_flush.push(dirty & !kept);
@@ -323,19 +380,22 @@ impl Analysis<'_> {
             let mut changed = false;
             for (bi, b) in blocks.iter().enumerate().rev() {
                 let next = b.succs.iter().fold(0, |live, &s| live | live_in[s]);
-                let exit = flow.term_flush[bi] | outputs;
+                let (flush, dirty) = (flow.term_flush[bi], flow.dirty_at_end(bi));
+                let exit = flush | outputs;
                 flow.live_out[bi] = next | exit & FLAGS;
-                let exit_by = |tail: bool| if tail { exit } else { 0 };
+                let exit_by = |e: &Edge| self.live_at_exit(*e, flush, dirty, outputs);
                 let mut live = flow.end_flush[bi]
                     | match &b.term {
-                        Term::Ret(r) | Term::IndTail(r) => exit | (1 << r),
+                        Term::Ret(r) => {
+                            let results = dirty & self.own.signature.results;
+                            flush & self.own.stores_at_return() | results | outputs | (1 << r)
+                        }
+                        Term::IndTail(r) => exit | (1 << r),
                         Term::Table { src: TableSrc::Reg(r), .. } => next | exit | (1 << r),
                         Term::Table { src: TableSrc::Shared, .. } => next | exit,
-                        Term::TableJump(r, e) => next | exit_by(e.is_tail()) | (1 << r),
-                        Term::Jump(e) => next | exit_by(e.is_tail()),
-                        Term::Cond(x, y) => {
-                            next | exit_by(x.is_tail() || y.is_tail()) | self.prog.text.info(b.last()).uses
-                        }
+                        Term::TableJump(r, e) => next | exit_by(e) | (1 << r),
+                        Term::Jump(e) => next | exit_by(e),
+                        Term::Cond(x, y) => next | exit_by(x) | exit_by(y) | self.prog.text.info(b.last()).uses,
                         Term::Resume(_) | Term::Switch(_) => next,
                         Term::Trap | Term::Halt => 0,
                     };
@@ -343,9 +403,10 @@ impl Analysis<'_> {
                     let inf = self.prog.text.info(a);
                     match inf.ctl {
                         Ctl::Call(t) => {
-                            let written = returned & self.callee(t).writes | FLAGS;
-                            flow.reload.insert(a, live & written);
-                            live = live & !written | flow.flush[&a] & !X30
+                            let callee = self.callee(t);
+                            let written = returned & callee.writes | FLAGS;
+                            flow.reload.insert(a, live & written & !callee.signature.results);
+                            live = live & !written | (flow.flush[&a] | flow.passed[&a]) & !X30
                         }
                         Ctl::CallReg(r) => {
                             let written = returned | FLAGS;
@@ -382,7 +443,7 @@ impl Analysis<'_> {
                     match inf.ctl {
                         Ctl::Call(t) => {
                             let callee = self.callee(t);
-                            dirty = (dirty | X30) & !callee.reads & !callee.writes & self.tracked
+                            dirty = callee.dirty_after(dirty | X30) & self.tracked
                         }
                         Ctl::CallReg(_) | Ctl::Svc => dirty = 0,
                         _ => dirty |= inf.defs & self.tracked,
@@ -399,6 +460,20 @@ impl Analysis<'_> {
     }
 }
 
+impl Calls<'_> {
+    /// what a direct call or tail call may read and write
+    pub(crate) fn callee(&self, prog: &Prog, callee: Callee) -> Summary {
+        let idx = match callee {
+            Callee::Guest(t) => prog.index.get(&t).copied(),
+            Callee::LoopFn => self.loop_fn,
+        };
+        idx.map_or(Summary::ALL, |idx| self.summaries.get(idx))
+    }
+    pub(crate) fn own(&self) -> Summary {
+        self.own
+    }
+}
+
 /// what a unit does by itself: registers it writes, units it calls or tail-calls, and whether it can go anywhere else
 struct Effects {
     defs: u128,
@@ -408,7 +483,8 @@ struct Effects {
 
 impl Effects {
     fn of(prog: &Prog, u: &Unit, first: u32) -> Effects {
-        let mut e = Effects { defs: 0, callees: Vec::new(), unknown: false };
+        let unknown = prog.cfg.call_abi && is_entered_by_address(prog, u);
+        let mut e = Effects { defs: 0, callees: Vec::new(), unknown };
         for b in &u.f.blocks {
             for a in b.insns() {
                 let inf = prog.text.info(a);
@@ -440,6 +516,8 @@ impl Effects {
                     None => e.unknown = true,
                 },
                 Term::IndTail(_) | Term::Trap => e.unknown = true,
+                // (to where it was called, one would think)
+                Term::Ret(r) if prog.cfg.call_abi => e.unknown |= *r != 30,
                 term => {
                     for edge in term.edges() {
                         match edge {
@@ -468,7 +546,7 @@ impl Effects {
 impl Summaries {
     /// `writes` is a plain closure over the call graph; `reads` is the least fixpoint of "live-ins under the current
     /// summaries, plus the callees' reads", recomputing a unit's dataflow whenever a callee's summary grows
-    pub(crate) fn new(prog: &Prog, units: &[Unit]) -> Summaries {
+    pub(crate) fn new(prog: &Prog, units: &[Unit], abi: &Abi) -> Summaries {
         let n = units.len();
         let first = units.first().map_or(0, |u| u.idx);
         let effects: Vec<Effects> = units.iter().map(|u| Effects::of(prog, u, first)).collect();
@@ -478,8 +556,12 @@ impl Summaries {
                 callers[c].push(k)
             }
         }
-        let own = |e: &Effects| if e.unknown { Summary::ALL } else { Summary { reads: 0, writes: e.defs } };
-        let mut s = Summaries { first, of: effects.iter().map(own).collect() };
+        let own = |(e, u): (&Effects, &Unit)| {
+            let Summary { reads, writes, .. } = Summary::ALL;
+            let (reads, writes) = if e.unknown { (reads, writes) } else { (0, e.defs) };
+            Summary { reads, writes, signature: abi.of(u.idx) }
+        };
+        let mut s = Summaries { first, of: effects.iter().zip(units).map(own).collect() };
         until_stable(|| {
             let mut changed = false;
             for (k, e) in effects.iter().enumerate() {
@@ -495,8 +577,10 @@ impl Summaries {
             if s.of[k].reads == ALLREGS {
                 continue;
             }
-            let flow = Flow::analyze(prog, &units[k].f, units[k].header, Some(&s), s.of[k].writes);
-            let own = s.of[k].reads | flow.entry_load & ALLREGS;
+            let flow =
+                Flow::analyze(prog, &units[k].f, units[k].header, Some(s.calls(prog, &units[k])), s.of[k].writes);
+            // (where a parameter of a callee is not dirty, the callee's `reads` ask for it in the register file)
+            let own = s.of[k].reads | flow.entry_load & ALLREGS | s.of[k].signature.params;
             let reads = effects[k].callees.iter().fold(own, |all, &c| all | s.of[c].reads);
             if update(&mut s.of[k].reads, reads) {
                 for &c in &callers[k] {
@@ -509,9 +593,19 @@ impl Summaries {
         s
     }
 
+    pub(crate) fn calls(&self, prog: &Prog, unit: &Unit) -> Calls<'_> {
+        // (without signatures, every function stores all that is dirty when it returns)
+        let own = if prog.cfg.call_abi { self.get(unit.idx) } else { Summary::ALL };
+        Calls { summaries: self, own, loop_fn: unit.loop_fn }
+    }
+
+    fn get(&self, idx: u32) -> Summary {
+        self.of[(idx - self.first) as usize]
+    }
+
     /// how many functions have a precise summary, for `Debug::summaries`
     pub(crate) fn describe(&self) -> String {
-        let all = self.of.iter().filter(|s| **s == Summary::ALL).count();
+        let all = self.of.iter().filter(|s| (s.reads, s.writes) == (ALLREGS, ALLREGS)).count();
         format!("SUMM units={} all={all}\n", self.of.len())
     }
 }
@@ -534,9 +628,10 @@ mod tests {
     fn flow(code: &[u32], entry: u64, cfg: &Config) -> (Func, Flow) {
         with_prog(&TestElf::new(code).build(), cfg, |prog, funcs| {
             let (units, _) = reentry::plan(prog, funcs, 5);
-            let summaries = Summaries::new(prog, &units);
+            let abi = if cfg.call_abi { Abi::new(prog, &units) } else { Abi::plain(&units) };
+            let summaries = Summaries::new(prog, &units, &abi);
             let unit = units.iter().find(|u| u.f.entry == entry).unwrap();
-            (unit.f.clone(), Flow::analyze(prog, &unit.f, unit.header, Some(&summaries), 0))
+            (unit.f.clone(), Flow::analyze(prog, &unit.f, unit.header, Some(summaries.calls(prog, unit)), 0))
         })
     }
 
@@ -544,11 +639,72 @@ mod tests {
     fn a_call_moves_only_what_the_callee_uses() {
         // the callee reads x1 and writes x0
         let code = [movz(1, 1), movz(2, 2), bl(3), add_lsl(0, 0, 2, 0), RET, add_imm(0, 1, 1), RET];
-        let (_, f) = flow(&code, at(0), &Config::default());
+        let (_, f) = flow(&code, at(0), &Config { call_abi: false, ..Config::default() });
         assert_eq!(f.flush[&at(2)], x(&[1, 30]), "x2 stays in its local");
         assert_eq!(f.reload[&at(2)], x(&[0]));
         // the return stores what was written since: x0 by the add, and x2, which the callee does not touch
-        assert_eq!(f.term_flush[0] | f.end_flush[0], x(&[0, 2]));
+        assert_eq!(f.dirty_at_end(0), x(&[0, 2]));
+        // as Wasm parameters and results, none of these pass through the register file
+        let (_, f) = flow(&code, at(0), &Config::default());
+        assert_eq!((f.passed[&at(2)], f.flush[&at(2)], f.reload[&at(2)]), (x(&[1, 30]), 0, 0));
+        assert_eq!(f.dirty_at_end(0), x(&[0, 1, 2, 30]), "the callee changes neither x1 nor x30");
+    }
+
+    /// The function at 5 has the parameters x0, x1 and x30, and the result x0. It writes x1 on one path.
+    #[test]
+    fn a_function_stores_the_parameters_it_changes() {
+        let code = [movz(0, 1), movz(1, 1), bl(3), mov(19, 0), RET, cbz(0, 2), add_imm(1, 1, 1), add_imm(0, 1, 1), RET];
+        with_prog(&TestElf::new(&code).build(), &Config::default(), |prog, funcs| {
+            let (units, _) = reentry::plan(prog, funcs, 5);
+            let s = Summaries::new(prog, &units, &Abi::new(prog, &units));
+            let unit = units.iter().find(|u| u.f.entry == at(5)).unwrap();
+            let own = s.get(unit.idx);
+            assert_eq!(own.signature, Signature { params: x(&[0, 1, 30]), results: x(&[0]) });
+            assert_eq!(own.writes, x(&[0, 1]));
+            assert_eq!(own.stores_at_return() & !FLAGS, x(&[1]), "not x30, which the caller still has");
+            let f = Flow::analyze(prog, &unit.f, None, Some(s.calls(prog, unit)), 0);
+            assert_eq!((f.entry_load, f.entry_store), (0, 0));
+            assert_eq!(f.dirty_at_end(unit.f.blocks.len() - 1), x(&[0, 1, 30]));
+        });
+    }
+
+    /// a function that is entered by address may run for another activation than its caller's
+    #[test]
+    fn continuations_may_do_anything() {
+        let elf = TestElf::new(&[movz(0, 1), bl(2), RET, add_imm(0, 0, 1), RET]).build();
+        let cfg = Config::default();
+        let (mut prog, funcs, _) = crate::analyze(crate::elf::Elf::parse(&elf).unwrap(), &cfg).unwrap();
+        let mut writes = || {
+            let (units, _) = reentry::plan(&prog, funcs.clone(), 5);
+            let unit = units.iter().find(|u| u.f.entry == at(3)).unwrap();
+            let writes = Summaries::new(&prog, &units, &Abi::new(&prog, &units)).get(unit.idx).writes;
+            prog.seeds.continuations.insert(at(3));
+            writes
+        };
+        assert_eq!((writes(), writes()), (x(&[0]), ALLREGS));
+    }
+
+    /// a parameter that is not dirty on the way back to a loop at the entry has to be in the register file from the start
+    #[test]
+    fn a_loop_at_the_entry_stores_parameters() {
+        // f(x1): loop { x0 = x1() (which may change anything); if x0 != 0 break }
+        let blr = 0xD63F_0000 | (1 << 5);
+        let code = [movz(0, 1), movz(1, 1), bl(2), b(0), blr, cbz(0, -1), RET];
+        let (_, f) = flow(&code, at(4), &Config::default());
+        assert_eq!((f.entry_store, f.entry_load & x(&[1])), (x(&[1]), 0));
+        // (flushing lazily, this has to come to an end, too)
+        let (_, f) = flow(&code, at(4), &Config { lazy_flush: true, ..Config::default() });
+        assert_eq!(f.entry_store, 0);
+    }
+
+    #[test]
+    fn tail_calls_store_what_the_target_does_not() {
+        let signature = Signature { params: x(&[0, 1, 2]), results: x(&[0]) };
+        let own = Summary { reads: x(&[0, 1, 2]), writes: x(&[0, 1, 2, 3]), signature };
+        let callee = Summary { reads: x(&[0, 1, 2, 4]), writes: x(&[0, 1]), signature };
+        // x0 and x1: the target stores or returns them; x2: it keeps it; x4: it reads it from the register file
+        assert_eq!(own.stores_at_tail_call(callee) & !FLAGS, x(&[2, 3, 4]));
+        assert_eq!(own.stores_at_tail_call(Summary::ALL), ALLREGS | FLAGS);
     }
 
     #[test]
@@ -590,7 +746,7 @@ mod tests {
         let code = [mov(8, 7), bl(2), RET, movz(6, 1), b(1), movz(7, 1), RET];
         with_prog(&TestElf::new(&code).build(), &Config::default(), |prog, funcs| {
             let (units, _) = reentry::plan(prog, funcs, 5);
-            let s = Summaries::new(prog, &units);
+            let s = Summaries::new(prog, &units, &Abi::plain(&units));
             let of = |entry: u64| s.of[units.iter().position(|u| u.f.entry == entry).unwrap()];
             assert_eq!(of(at(3)).writes, x(&[6, 7]));
             assert_eq!(of(at(3)).reads, x(&[30]));

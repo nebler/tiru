@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use tiru::{translate, Config, Debug, Error};
 
 const USAGE: &str = "usage: tiru <elf> [-o out.wasm] [--map map.json] [--no-names] [--no-pic] [--cooperative] [--stats-only] [--syms] [--count-calls] [--fntrace]
-       ablations: [--trust-abi] [--lazy-flush] [--eager-flush] [--dispatch] [--no-irr-fix] [--no-share-tables] [--no-fuse] [--no-tailcalls] [--no-summaries] [--no-reentry] [--reentry-period N] [--regmem] [--no-fde] [--no-noreturn] [--no-ld2-shuffle]
+       ablations: [--trust-abi] [--lazy-flush] [--eager-flush] [--dispatch] [--no-irr-fix] [--no-share-tables] [--no-fuse] [--no-tailcalls] [--no-summaries] [--no-call-abi] [--no-reentry] [--reentry-period N] [--regmem] [--no-fde] [--no-noreturn] [--no-ld2-shuffle]
        debugging: [--coverage FILE] (hex instruction words to report to the host when they run)
                   [--debug LIST] (to stderr, comma-separated: tables, blocks=ENTRY, branches, unsupported, irreducible, reentry, summaries, functions)
        prints translation statistics as JSON on stdout (the host needs its entry and brk)";
@@ -83,6 +83,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Args>, CliEr
             "--no-tailcalls" => cfg.tailcalls = false,
             "--no-reentry" => cfg.reentry = false,
             "--no-summaries" => cfg.summaries = false,
+            "--no-call-abi" => cfg.call_abi = false,
             "--reentry-period" => cfg.reentry_period = period(&value("a number")?)?,
             "--regmem" => cfg.regmem = true,
             "--syms" => cfg.syms = true,
