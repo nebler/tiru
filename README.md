@@ -21,11 +21,9 @@ runs (most of its 8434 checks are single output lines of one SIMD test program) 
 
 | Path | What |
 |---|---|
-| `crates/tiru/` | the translator: `src/lift.rs` (A64 decoder + Wasm emitter, also the register use/def analysis), `src/main.rs` (ELF loading, function discovery, jump tables, structuring, irreducible-loop repair, register dataflow, module assembly), `src/tests.rs` |
+| `crates/tiru/` | the dependency-free translator: pure library (`src/lib.rs`, `reader.rs`, `elf.rs`, `eh_frame.rs`, `scan.rs`, `tables.rs`, `discover.rs`, `cfg.rs`, `reentry.rs`, `dataflow.rs`, `wasm.rs`, `emit.rs`, `lift.rs`, `lanes.rs`, `module.rs`, `map.rs`), thin CLI (`src/main.rs`, `cli.rs`), browser Wasm entry (`src/browser.rs`), and 80 unit tests |
 | `crates/tiru-fuzz/` | differential fuzzers: random A64 instruction sequences and random C programs, native arm64 Linux vs translated (see `docs/testing.md`) |
-| `host/core.ts` | platform-neutral Linux host: memory image, stack/auxv, brk/mmap, about 60 system calls; file calls go through an `fs`-shaped interface |
-| `host/node.ts` | Node adapter (real files via `node:fs`, CPU clocks) and command-line runner |
-| `host/memfs.ts` | in-memory file system for the browser |
+| `host/` | platform-neutral Linux host (`core.ts`, typed arm64 ABI in `abi.ts`, `CodeArena`/`MmapAllocator` in `arena.ts`, in-memory `memfs.ts`), Node adapter + atomic module cache (`node.ts`), and warm worker-pool runner (`runner.ts`, `service.ts`) |
 | `programs/` | `fetch.ts` builds/downloads the guest programs into `programs/bin/` (git-ignored); `manifest.json` has the round 6 hashes; `alpine.ts` fetches Alpine aarch64 packages in Docker into `programs/alpine/root/` (git-ignored) |
 | `docs/` | `shared-libraries.md`: PIC translation, loading through the guest's ld.so, what works; `testing.md`: the suite, the fuzzers and the bugs they found |
 | `web/` | the showcase site: the four programs in the browser (Worker + `Atomics.wait`, or JSPI), in-page correctness checks, the arm64 ↔ Wasm translation view, a race against unkernel; `build.ts` builds it into `out/site/`, `serve.ts` serves it, `check.ts` drives it headless |
@@ -167,9 +165,12 @@ function at the same interval without growing the Wasm stack.
 
 ## Current limits
 
-**tiru is experimental.** It still has known bugs that can give a wrong result without an error. Don't use it where
-a wrong answer matters. **It is not a security sandbox either:** the Node host gives guests your real files, `--root`
-can be escaped, and `getrandom` returns predictable bytes, so don't run untrusted programs or generate keys with it.
+**tiru is experimental.** While six major miscompilation bugs and dozens of ELF/host edge cases have been fixed and
+pinned by tests, it is not formally verified—don't use it where a silent wrong answer would be costly. **It is also
+not an OS-level security sandbox:** `--root` confines guest paths and symlinks within the root directory and
+`getrandom`/`AT_RANDOM` use the platform CSPRNG by default (opt-in deterministic mode for tests), but the Node host
+runs guests in-process without kernel/cgroups isolation, so don't run untrusted binaries in production without an OS
+sandbox around it.
 
 - **Dynamic linking is musl only, Node only.** The guest's own `ld-musl` loads libraries; glibc's `ld.so` is untested.
   The browser host runs the four static programs; dynamic programs need the Node host's module cache (each new ELF
@@ -186,7 +187,7 @@ can be escaped, and `getrandom` returns predictable bytes, so don't run untruste
   Pipes hold up to 64 KiB. Blocking reads and writes need a runnable peer. The host tracks alternate signal stacks.
   No `fork`, `exec`, signal delivery or `popen`. `ldaxr/stlxr` are plain loads/stores. Self-signals with a fatal default end the process with 128+signal.
 - **Host semantics are minimal.** One process, `mmap` of files copies the bytes (no shared mappings), record locks
-  are always granted, `ppoll` only checks pipes, `getrandom` is deterministic, no sockets, no `/proc`.
+  are always granted, `epoll`/`eventfd`/`ppoll` cover pipes and eventfds, no sockets, no `/proc`.
 - **Advanced SIMD** includes widening and narrowing, saturated and rounded integer arithmetic, indexed
   multiplies, byte permutations, lane and structure memory operations, FP comparisons and conversions.
   Gaps include half-precision conversion, round-to-odd, extended FP multiply and FP reciprocal estimates
