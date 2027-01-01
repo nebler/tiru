@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Binary bomb: defuse an arm64 Linux program in your browser · tiru</title>
+<meta name="description" content="Defuse an unmodified AArch64 Linux binary in your browser. Inspect its live arm64 to Wasm translation and every Linux system call it makes.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Binary bomb: defuse an arm64 Linux program in your browser">
+<meta property="og:description" content="Defuse an unmodified AArch64 Linux binary in your browser. Inspect its live arm64 to Wasm translation and every Linux system call it makes.">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Binary bomb: defuse an arm64 Linux program in your browser">
+<meta name="twitter:description" content="Defuse an unmodified AArch64 Linux binary in your browser. Inspect its live arm64 to Wasm translation and every Linux system call it makes.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231f6f4f'/><text x='16' y='23' text-anchor='middle' font-family='monospace' font-size='20' font-weight='bold' fill='%23fff'>t</text></svg>">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="bomb.css">
+<script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch {}</script>
+</head>
+<body>
+<header class="top"><div class="wrap bar">
+  <a class="brand" href="./">tiru</a>
+  <nav aria-label="Primary"><a href="./">Showcase</a><a href="crash.html">Crash Explorer</a><a href="bomb.html" aria-current="page">Binary Bomb</a><a href="try.html">Try your own</a></nav>
+  <button id="theme" class="ghost" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
+</div></header>
+<main class="wrap">
+  <div class="b-hero">
+    <div>
+      <h1>Defuse the binary bomb</h1>
+      <p>Defuse an unmodified AArch64 Linux binary in your browser — inspect its live arm64 ↔ Wasm translation and Linux syscalls.</p>
+    </div>
+    <ul class="b-metrics" aria-label="Measured in this tab">
+      <li><b id="m-size">–</b> gzipped Wasm</li>
+      <li><b id="m-time">–</b> last replay</li>
+      <li><b>0</b> server calls to play</li>
+    </ul>
+  </div>
+
+  <div class="b-progress">
+    <ol id="steps" aria-label="Phases">
+      <li><button type="button" data-fn="phase_1_bitfield"><i></i><span><b>Phase 1</b><small>Bitfields</small></span></button></li>
+      <li><button type="button" data-fn="phase_2_jumptable"><i></i><span><b>Phase 2</b><small>Jump table</small></span></button></li>
+      <li><button type="button" data-fn="phase_3_neon"><i></i><span><b>Phase 3</b><small>NEON</small></span></button></li>
+      <li><button type="button" data-fn="phase_4_syscall"><i></i><span><b>Phase 4</b><small>System calls</small></span></button></li>
+    </ol>
+    <button type="button" id="share" title="The link replays your solved phases">Share link</button>
+  </div>
+
+  <div class="b-bench">
+    <section class="b-box b-term" aria-labelledby="h-term">
+      <header><h2 id="h-term">Terminal</h2><span id="status" role="status">Loading…</span></header>
+      <div class="term" id="term" tabindex="0" role="log" aria-label="Output of the bomb"></div>
+      <div id="blast" role="alert" hidden></div>
+      <form class="inrow" id="form">
+        <span aria-hidden="true">&gt;</span>
+        <input id="guess" aria-label="Your answer" maxlength="63" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" disabled>
+        <button class="primary" id="submit" disabled>Submit</button>
+      </form>
+      <div class="b-actions">
+        <button type="button" id="hint" aria-expanded="false" aria-controls="hint-text" disabled>Hint</button>
+        <button type="button" id="solve" disabled>Auto-solve phase</button>
+        <button type="button" id="reset" class="ghost" disabled>Start over</button>
+      </div>
+      <p id="hint-text" hidden></p>
+    </section>
+
+    <section class="b-box b-code" aria-labelledby="h-code">
+      <header><h2 id="h-code">arm64 ↔ Wasm</h2>
+        <select id="fn" aria-label="Function" disabled></select>
+        <ul id="facts"></ul>
+      </header>
+      <div class="b-cols">
+        <div><h3 id="h-a64">arm64 <span>in the ELF file</span></h3><div class="b-pane" id="a64" tabindex="0" role="listbox" aria-labelledby="h-a64"></div></div>
+        <div><h3 id="h-wasm">WebAssembly <span>that runs in this tab</span></h3><div class="b-pane" id="wasm" tabindex="0" role="group" aria-labelledby="h-wasm"></div></div>
+      </div>
+    </section>
+
+    <section class="b-box b-sys" aria-labelledby="h-sys">
+      <header><h2 id="h-sys">Linux system calls</h2><span id="sys-count"></span>
+        <label><input type="checkbox" id="startup"> Show libc startup</label>
+      </header>
+      <div id="sys" tabindex="0" role="region" aria-labelledby="h-sys">
+        <table><thead><tr><th>Time</th><th>No.</th><th>Call</th><th>Result</th></tr></thead><tbody></tbody></table>
+      </div>
+      <p>Each guess replays the process from its first instruction. When input runs out, it exits with 20 + phase.</p>
+    </section>
+  </div>
+</main>
+<script type="module" src="bomb.ts"></script>
+</body></html>
