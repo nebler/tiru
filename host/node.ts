@@ -45,13 +45,13 @@ export class ModuleCache {
     this.tiru = tiru;
     this.envSource = envSource;
   }
-  /** explicit scrubbed environment for spawning `tiru` and a stable tag for cache keys */
-  translatorEnv(): { env: NodeJS.ProcessEnv; tag: string } {
+  /** explicit scrubbed environment for spawning `tiru` and a stable tag for cache keys, which covers `flags` too */
+  translatorEnv(flags: readonly string[] = []): { env: NodeJS.ProcessEnv; tag: string } {
     const env: NodeJS.ProcessEnv = {};
     for (const k of ["PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL"]) {
       if (this.envSource[k] !== undefined) env[k] = this.envSource[k];
     }
-    const pairs: string[] = [];
+    const pairs: string[] = [...flags];
     for (const k of TRANSLATOR_ENV_KEYS) {
       const v = this.envSource[k];
       if (v !== undefined && v !== "") {
@@ -72,15 +72,15 @@ export class ModuleCache {
     const tag = pairs.length ? "-" + crypto.createHash("sha256").update(pairs.join("\0")).digest("hex").slice(0, 12) : "";
     return { env, tag };
   }
-  /** cache file names for an ELF file (always hashes `elf` directly; never relies on stale path:length memos) */
-  entry(elf: Uint8Array, _fsPath: string): { h: string; wasm: string; json: string } {
+  /** cache file names for an ELF file translated with extra tiru `flags` (always hashes `elf` directly; never relies on stale path:length memos) */
+  entry(elf: Uint8Array, _fsPath: string, flags: readonly string[] = []): { h: string; wasm: string; json: string } {
     const h = crypto.createHash("sha256").update(elf).digest("hex");
     // translations depend on the translator binary and translator-affecting env vars
     if (!this.stamp) {
       try { const st = fs.statSync(this.tiru); this.stamp = `${st.size.toString(36)}${Math.floor(st.mtimeMs).toString(36)}`; }
       catch { this.stamp = "none"; }
     }
-    const { tag } = this.translatorEnv();
+    const { tag } = this.translatorEnv(flags);
     const base = `${h}-${this.stamp}${tag}`;
     return { h, wasm: path.join(this.dir, `${base}.wasm`), json: path.join(this.dir, `${base}.json`) };
   }
@@ -159,15 +159,24 @@ export const sysrootMounts = (root: string): Record<string, string> => Object.fr
 export function rootProgram(root: string, guestPath: string, cache: ModuleCache): Program {
   const absRoot = path.resolve(root);
   let p: string;
+  let exePath: string;
   if (guestPath.startsWith("/")) {
     // Resolve through the confined walker so symlinks inside root cannot escape to host (I2).
-    p = resolveConfinedPath(nodeFs, absRoot, guestPath, true).hostPath;
+    const r = resolveConfinedPath(nodeFs, absRoot, guestPath, true);
+    p = r.hostPath;
+    exePath = r.guestPath;
   } else {
-    const inRoot = resolveConfinedPath(nodeFs, absRoot, "/" + guestPath, true).hostPath;
-    p = fs.existsSync(inRoot) ? inRoot : guestPath;
+    const r = resolveConfinedPath(nodeFs, absRoot, "/" + guestPath, true);
+    if (fs.existsSync(r.hostPath)) {
+      p = r.hostPath;
+      exePath = r.guestPath;
+    } else {
+      p = guestPath;
+      exePath = path.resolve(guestPath);
+    }
   }
   const elf = fs.readFileSync(p); const gm = cache.load(elf, p);
-  return { mod: gm.mod, meta: gm.meta, elf, root: absRoot, mounts: sysrootMounts(absRoot), loadModule: cache.load };
+  return { mod: gm.mod, meta: gm.meta, elf, exePath, root: absRoot, mounts: sysrootMounts(absRoot), loadModule: cache.load };
 }
 
 export const nodeFs = fs as unknown as FsLike;
@@ -188,9 +197,9 @@ export interface NodeRunOptions {
   extra?: Partial<HostOptions>;
 }
 
-export interface Program { mod: WebAssembly.Module; meta: HostOptions["meta"]; elf: Uint8Array; root?: string; mounts?: Record<string, string>; loadModule?: HostOptions["loadModule"] }
+export interface Program { mod: WebAssembly.Module; meta: HostOptions["meta"]; elf: Uint8Array; exePath?: string; root?: string; mounts?: Record<string, string>; loadModule?: HostOptions["loadModule"] }
 export function loadProgram(wasmPath: string, metaPath: string, elfPath: string): Program {
-  return { mod: new WebAssembly.Module(fs.readFileSync(wasmPath)), meta: JSON.parse(fs.readFileSync(metaPath, "utf8")), elf: fs.readFileSync(elfPath) };
+  return { mod: new WebAssembly.Module(fs.readFileSync(wasmPath)), meta: JSON.parse(fs.readFileSync(metaPath, "utf8")), elf: fs.readFileSync(elfPath), exePath: path.resolve(elfPath) };
 }
 
 /** run one guest process to exit in this Node process; stdout/stderr are collected unless callbacks are given */
@@ -202,10 +211,18 @@ export function runNode(p: Program, o: NodeRunOptions): { code: number; stdout: 
   return { code, stdout: Buffer.concat(out), stderr: Buffer.concat(err), host };
 }
 
+/** like runNode, for a static program translated with `--cooperative` (threads are suspended with JSPI) */
+export async function runNodeCooperative(p: Program, o: NodeRunOptions): Promise<ReturnType<typeof runNode>> {
+  const { host, out, err } = prepareNode(p, o);
+  const code = await host.runCooperative(p.mod);
+  return { code, stdout: Buffer.concat(out), stderr: Buffer.concat(err), host };
+}
+
 function prepareNode(p: Program, o: NodeRunOptions) {
   const out: Uint8Array[] = [], err: Uint8Array[] = [];
   const unrestricted = o.extra?.unrestricted ?? process.env.TIRU_UNRESTRICTED === "1";
   const deterministicRng = o.extra?.deterministicRng ?? process.env.TIRU_DETERMINISTIC_RNG === "1";
+  const lazy = o.extra?.lazy ?? (process.env.TIRU_LAZY !== "0");
   const resolvedRoot = p.root ? path.resolve(p.root) : undefined;
   let cwd: string;
   let allowedDirs = o.extra?.allowedDirs;
@@ -232,11 +249,12 @@ function prepareNode(p: Program, o: NodeRunOptions) {
   const host = new LinuxHost({
     ...o.extra,
     elf: p.elf, meta: p.meta, argv: o.argv, env: o.env, fs: o.extra?.fs ?? nodeFs, cwd,
+    exePath: o.extra?.exePath ?? p.exePath,
     stdout: o.stdout ?? ((b) => out.push(b)), stderr: o.stderr ?? ((b) => err.push(b)),
     stdin: o.stdin ?? { bytes: new Uint8Array(0) }, tty: o.tty,
-    cpuNs: o.extra?.cpuNs ?? (o.wallCpu ? undefined : cpuNs), cpuMonotonic: o.cpuMonotonic, sleep: o.extra?.sleep ?? sleep,
+    cpuNs: o.extra?.cpuNs ?? (o.wallCpu || o.extra?.clockStartNs !== undefined ? undefined : cpuNs), cpuMonotonic: o.cpuMonotonic, sleep: o.extra?.sleep ?? sleep,
     root: resolvedRoot, unrestricted, allowedDirs, deterministicRng,
-    mounts: p.mounts, loadModule: p.loadModule,
+    mounts: p.mounts, loadModule: p.loadModule, lazy,
   });
   return { host, out, err };
 }
@@ -283,8 +301,7 @@ async function main() {
         onCoverage: (a) => covHits.set(a, (covHits.get(a) ?? 0) + 1),
       },
     };
-    const host = prog.meta.cooperative && !prog.meta.pic ? prepareNode(prog, options).host : undefined;
-    const r = host ? { host, code: await host.runCooperative(prog.mod) } : runNode(prog, options);
+    const r = prog.meta.cooperative && !prog.meta.pic ? await runNodeCooperative(prog, options) : runNode(prog, options);
     code = r.code;
     flush();
     if (env.TIRU_TIME) {

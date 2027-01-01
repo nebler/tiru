@@ -3,17 +3,21 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { parentPort } from "node:worker_threads";
 import { resolveConfinedPath, type GuestModule } from "./core.ts";
+import { Lru } from "./lru.ts";
 import { MemFs } from "./memfs.ts";
-import { ModuleCache, nodeFs, runNode, sysrootMounts } from "./node.ts";
+import { ModuleCache, nodeFs, runNode, runNodeCooperative, sysrootMounts } from "./node.ts";
 import { failure, type Job } from "./runner.ts";
 
-const modules = new Map<string, GuestModule & { size: number }>();
-let retained = 0;
+const MAX_MODULE_BYTES = 128 << 20;
+// A Python program can map dozens of libraries. Each run asks for them in the same order, so evicting the oldest
+// entry instead of the least recently used one would throw out libpython first.
+const modules = new Lru<GuestModule>(64, MAX_MODULE_BYTES);
 let deadline = 0;
-function load(elf: Uint8Array, name: string) {
+function load(elf: Uint8Array, name: string, cooperative = false): GuestModule {
   // A fresh disk index avoids ModuleCache's per-process path/length shortcut.
   const cache = new ModuleCache();
-  const e = cache.entry(elf, name);
+  const flags = cooperative ? ["--cooperative"] : [];
+  const e = cache.entry(elf, name, flags);
   const hit = modules.get(e.wasm);
   if (hit) return hit;
   if (!fs.existsSync(e.wasm) || !fs.existsSync(e.json)) {
@@ -26,7 +30,7 @@ function load(elf: Uint8Array, name: string) {
       const json = path.join(dir, "meta");
       fs.writeFileSync(src, elf);
       const { env } = cache.translatorEnv();
-      const r = spawnSync(cache.tiru, [src, "-o", wasm], {
+      const r = spawnSync(cache.tiru, [src, "-o", wasm, ...flags], {
         timeout: Math.max(1, deadline - Date.now()), killSignal: "SIGKILL", maxBuffer: 64 << 20, env,
       });
       if (r.error) throw r.error;
@@ -37,19 +41,13 @@ function load(elf: Uint8Array, name: string) {
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
   const size = fs.statSync(e.wasm).size + fs.statSync(e.json).size;
-  if (size > 128 << 20) throw Error("module too large");
-  const gm = { mod: new WebAssembly.Module(fs.readFileSync(e.wasm)), meta: JSON.parse(fs.readFileSync(e.json, "utf8")), size };
-  while (modules.size >= 24 || retained + size > 128 << 20) {
-    const [key, oldest] = modules.entries().next().value!;
-    modules.delete(key);
-    retained -= oldest.size;
-  }
-  modules.set(e.wasm, gm);
-  retained += size;
+  if (size > MAX_MODULE_BYTES) throw Error("module too large");
+  const gm = { mod: new WebAssembly.Module(fs.readFileSync(e.wasm)), meta: JSON.parse(fs.readFileSync(e.json, "utf8")) };
+  modules.set(e.wasm, gm, size);
   return gm;
 }
 
-function execute(j: Job) {
+async function execute(j: Job) {
   deadline = Date.now() + (j.timeoutMs ?? 30000);
   const output = j.outputBytes ?? 8 << 20;
   const memory = j.memoryMiB ?? 768;
@@ -64,14 +62,17 @@ function execute(j: Job) {
   const st = fs.statSync(file);
   if (!st.isFile() || st.size > 64 << 20) throw Error("expected a regular ELF up to 64 MiB");
   const elf = fs.readFileSync(file);
-  const p = { ...load(elf, file), elf, root: absRoot, mounts, loadModule: load };
+  const main = load(elf, file, j.cooperative);
+  if (j.cooperative && main.meta.pic) throw Error("cooperative threads need a static, non-PIE program");
+  const p = { ...main, elf, root: absRoot, mounts, loadModule: (lib: Uint8Array, path: string) => load(lib, path) };
   const limits = { memory: memory << 20, output, calls: 2_000_000, unsupported() {} };
   const start = process.threadCpuUsage();
   const cpuNs = () => {
     const t = process.threadCpuUsage(start);
     return BigInt(t.user + t.system) * 1000n;
   };
-  const { code, stdout, stderr } = runNode(p, {
+  const run = main.meta.cooperative ? runNodeCooperative : runNode;
+  const { code, stdout, stderr } = await run(p, {
     argv: [j.argv0 ?? j.program, ...j.args ?? []], cwd, tty: j.tty,
     env: j.env ?? ["PATH=/bin", "HOME=/", "TZ=UTC", "LC_ALL=C"],
     stdin: { bytes: j.stdin ?? new Uint8Array() },
@@ -81,7 +82,7 @@ function execute(j: Job) {
   return { code, stdout, stderr };
 }
 
-parentPort!.on("message", (j: Job) => {
-  try { parentPort!.postMessage(execute(j)); }
+parentPort!.on("message", async (j: Job) => {
+  try { parentPort!.postMessage(await execute(j)); }
   catch (e) { parentPort!.postMessage(failure(String(e).slice(0, 1024))); }
 });

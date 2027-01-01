@@ -16,6 +16,8 @@ export interface Job {
   timeoutMs?: number;
   outputBytes?: number;
   memoryMiB?: number;
+  /** translate a static program with `tiru --cooperative` and switch threads at futex waits and in loops (JSPI) */
+  cooperative?: boolean;
 }
 export interface Result { code: number; stdout: Buffer; stderr: Buffer }
 interface Request {
@@ -39,7 +41,7 @@ export function createRunner(parallel = 4, backlog = 16) {
       if (!w) {
         if (pool.size >= parallel) return;
         const worker = new Worker(new URL("./job.ts", import.meta.url), {
-          resourceLimits: { stackSizeMb: 64, maxOldGenerationSizeMb: 192 }, trackUnmanagedFds: true,
+          resourceLimits: { stackSizeMb: 64, maxOldGenerationSizeMb: 384 }, trackUnmanagedFds: true,
         });
         pool.add(worker);
         worker.on("message", (r: Result) => {

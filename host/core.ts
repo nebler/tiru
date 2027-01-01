@@ -8,14 +8,14 @@
 // This is the union of the round 6 hosts (sqlite, jq, QuickJS, browser): about 60 system calls.
 import {
   AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW,
-  CLOCK_MONOTONIC_COARSE, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
+  CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
   CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
   DEFAULT_IGNORE_SIGNALS, E, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE,
   EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLL_EVENT_SIZE,
   EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EPOLLOUT, EPOLLRDHUP,
   F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_GETPIPE_SZ,
   F_SETFD, F_SETFL, F_SETLK, F_SETLKW, F_UNLCK, FD_CLOEXEC,
-  FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET,
+  FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET,
   FUTEX_WAKE, FUTEX_WAKE_BITSET,
   GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM,
   GuestFault, IOV_MAX, MADV_DONTNEED, MADV_FREE, MADV_WILLNEED,
@@ -29,7 +29,8 @@ import {
   SLEEPABLE_CLOCKS, TIMER_ABSTIME, UTIME_NOW, UTIME_OMIT, VALID_CLOCKS,
   checkGuestRange, errno, i32, i64, modeToDirentType, readCString, readGuestBytes, readTimespec, u32, u64,
 } from "./abi.ts";
-import { CODE_BASE, CODE_LIMIT, CodeArena, MAX_TABLE_SLOTS, MMAP_BASE, MMAP_LIMIT, MmapAllocator, alignUp } from "./arena.ts";
+import { CODE_BASE, CODE_LIMIT, CodeArena, MAX_TABLE_SLOTS, MMAP_BASE, MMAP_LIMIT, MmapAllocator, alignDown, alignUp } from "./arena.ts";
+import { buildLazyStubModule, makeTableClearer, scanDynamicElf, type CrtNoopCheck } from "./lazy.ts";
 
 export interface Meta {
   entry: number; brk: number; regmem?: boolean; cooperative?: boolean;
@@ -42,6 +43,28 @@ export interface GuestModule { mod: WebAssembly.Module; meta: Meta }
 
 /** an ELF file placed in guest memory with its module instantiated */
 export interface LoadedElf { path: string; base: number; lo: number; hi: number; inst: WebAssembly.Instance }
+
+/** a shared library reserved in CodeArena whose Wasm compilation/instantiation is deferred until first call */
+interface PendingLazyElf {
+  path: string;
+  elf: Uint8Array | null;
+  base: number;
+  lo: number;
+  hi: number;
+  slotLo: number;
+  slotHi: number;
+  crtNoops: Map<number, CrtNoopCheck>;
+  materialized: boolean;
+}
+
+export interface LazyStats {
+  mapped: number;
+  materialized: number;
+  deferred: number;
+  crtNoopsSkipped: number;
+  materializedLibs: string[];
+  deferredLibs: string[];
+}
 
 export interface StatLike {
   mode: number; size: number; ino: number | bigint; nlink: number; dev?: number | bigint; uid?: number; gid?: number;
@@ -72,6 +95,8 @@ export interface FsLike {
   utimesSync(path: string, atime: number, mtime: number): void;
   lutimesSync?(path: string, atime: number, mtime: number): void;
   futimesSync?(fd: number, atime: number, mtime: number): void;
+  /** take file times from the host's virtual clock while it runs (undefined: back to the platform clock) */
+  useClock?(nowMs: (() => number) | undefined): void;
 }
 
 /** stdin: bytes (a pipe that ends), a host file path read through `fs`, or a reader (may return a Promise only under JSPI) */
@@ -88,6 +113,8 @@ export interface HostOptions {
   fs?: FsLike;
   /** guest working directory, as a path understood by `fs` (relative paths in system calls resolve against it) */
   cwd?: string;
+  /** resolved executable path reported by readlink("/proc/self/exe"); defaults to argv[0] resolved against initial cwd */
+  exePath?: string;
   stdout: (b: Uint8Array) => void;
   stderr?: (b: Uint8Array) => void;
   stdin?: Stdin;
@@ -101,6 +128,18 @@ export interface HostOptions {
   cpuMonotonic?: boolean;
   /** block for ms milliseconds (nanosleep). Default: return at once */
   sleep?: (ms: number) => void;
+  /**
+   * Run on a virtual clock that starts at this time (ns since the epoch), so that every time the guest can read is the
+   * same on each run and platform: all clocks, gettimeofday, CPU time (unless `cpuNs` is given) and the times of files
+   * in an `fs` with `useClock` (MemFs; files created before the host take the time of MemFs's own `nowMs`).
+   * Sleeps and timeouts advance it and do not block. Combine with `deterministicRng` for a fully repeatable run.
+   */
+  clockStartNs?: bigint;
+  /**
+   * How far each clock read by the guest advances the virtual clock (default 1 ms; 0n: only waiting advances it, which
+   * includes a cooperative thread that yields, by 1 ms, while another is in a timed wait).
+   */
+  clockStepNs?: bigint;
   /** count system calls by number */
   trace?: boolean;
   /** log every system call to stderr */
@@ -133,6 +172,13 @@ export interface HostOptions {
    * guest's own dynamic linker mmaps). `fsPath` is the file as `fs` names it. Required when meta.pic is set.
    */
   loadModule?: (elf: Uint8Array, fsPath: string) => GuestModule;
+  /** optional callback invoked each time a PIC ELF/shared library is instantiated */
+  onLoadLib?: (lib: LoadedElf) => void;
+  /**
+   * Defer compilation & instantiation of mmap'd shared libraries until their first non-noop call
+   * (default: true for PIC guests). Set false to eagerly compile & instantiate every library on mmap.
+   */
+  lazy?: boolean;
 }
 
 export class GuestExit { code: number; constructor(code: number) { this.code = code; } }
@@ -154,7 +200,7 @@ const ELFCLASS64 = 2, ELFDATA2LSB = 1, ET_EXEC = 2, ET_DYN = 3, EM_AARCH64 = 183
 // register-file global types, as tiru's regtype(): x0-x30/sp i64, NZCV i32, vector low halves f64, high halves i64; pc, tpidr, fpcr, fpsr i64
 const NGLOBAL = 104;
 const regType = (g: number): "i64" | "i32" | "f64" => (g < 32 ? "i64" : g < 36 ? "i32" : g < 68 ? "f64" : "i64");
-interface ElfInfo { etype: number; entry: number; phoff: number; phent: number; phnum: number; loads: { off: number; va: number; fsz: number; msz: number }[]; interp?: string; phdrVa: number }
+interface ElfInfo { etype: number; entry: number; phoff: number; phent: number; phnum: number; loads: { off: number; va: number; fsz: number; msz: number; exec: boolean }[]; interp?: string; phdrVa: number }
 /** program headers of an ELF64 file */
 export function elfInfo(elf: Uint8Array): ElfInfo {
   const dv = new DataView(elf.buffer, elf.byteOffset, elf.byteLength);
@@ -164,7 +210,7 @@ export function elfInfo(elf: Uint8Array): ElfInfo {
   for (let i = 0; i < phnum; i++) {
     const o = phoff + i * phent, ty = dv.getUint32(o, true);
     const off = Number(dv.getBigUint64(o + 8, true)), va = Number(dv.getBigUint64(o + 16, true)), fsz = Number(dv.getBigUint64(o + 32, true)), msz = Number(dv.getBigUint64(o + 40, true));
-    if (ty === 1) loads.push({ off, va, fsz, msz });
+    if (ty === 1) loads.push({ off, va, fsz, msz, exec: (dv.getUint32(o + 4, true) & 1) !== 0 });
     if (ty === 3) interp = dec.decode(elf.subarray(off, off + fsz)).replace(/\0.*$/s, "");
     if (ty === 6) phdrVa = va;
   }
@@ -188,8 +234,10 @@ interface Ofd {
   h: number;
   pos: number | null;
   path?: string;
-  /** guest-visible normalized path (used for dirfd resolution under root confinement) */
+  /** guest-visible normalized path (used for dirfd resolution and fchdir) */
   guestPath?: string;
+  /** opened with O_PATH | O_NOFOLLOW: a final symlink is the object itself */
+  nofollow?: boolean;
   /** inode observed when a directory descriptor was opened (guards against path-swap attacks) */
   dirIno?: number | bigint;
   entries?: string[];
@@ -198,6 +246,10 @@ interface Ofd {
 }
 
 const MAX_EVENTFD_VAL = 0xfffffffffffffffen;
+/** longest delay setTimeout accepts */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+/** how long cooperative threads run before the event loop gets a turn, while one of them waits for stdin */
+const IO_SLICE_MS = 16;
 
 export function normalizePosix(p: string): string {
   const abs = p.startsWith("/");
@@ -280,6 +332,15 @@ export class LinuxHost {
   mmapAlloc = new MmapAllocator(MMAP_BASE, MMAP_LIMIT);
   /** PIC mode: shared table, register globals and the ELF files placed so far */
   tbl?: WebAssembly.Table; regs?: WebAssembly.Global[]; loaded: LoadedElf[] = [];
+  private sysImport?: WebAssembly.ImportValue;
+  private lazyLibs: PendingLazyElf[] = [];
+  /**
+   * Spans that hold a library's first, read-only mapping. Those in the code arena are translated once a code segment is
+   * mapped over them. `pages` has what the guest has not unmapped yet; without any, the span is given back.
+   */
+  private reserved: { addr: number; len: number; base: number; path: string; inArena: boolean; pages: MmapAllocator }[] = [];
+  private clearTable?: (start: number, len: number) => void;
+  private crtNoopsSkipped = 0;
   syscalls = 0;
   sysCount = new Map<number, number>();
   tmpSeq = 0;
@@ -297,16 +358,29 @@ export class LinuxHost {
   private sigMask = 0n;
   private sigPending = 0n;
   private parked?: {
-    poll: () => Promise<bigint> | undefined;
-    wait: (addr: number, timeout: boolean, mask: number) => Promise<bigint>;
+    /**
+     * Let another thread run; undefined if none can. A caller that cannot go on by itself before `until` (see timerMs)
+     * passes that. Threads whose timed wait ends earlier then count too, and undefined means that no thread will run.
+     */
+    poll: (until?: number) => Promise<bigint> | undefined;
+    wait: (addr: number, timeoutMs: number | undefined, mask: number) => Promise<bigint>;
     wake: (addr: number, count: number, mask: number) => number;
+    /** suspend this thread until a platform promise settles; the others run meanwhile */
+    io: <T>(p: Promise<T>) => Promise<T>;
+    /** whether a thread is suspended in `io` */
+    inIo: () => boolean;
   };
+  /** settles when the last asynchronous stdin read does (cooperative threads take turns) */
+  private stdinTurn?: Promise<unknown>;
   private pending: Thread[] = []; private tid = 1; private nextTid = 2; private mainExitCode = 0;
   private mainCtid = 0;
   private drainDepth = 0;
   private rngSeq = 0;
+  /** current time of the virtual clock, if `clockStartNs` asked for one */
+  private virtualNs?: bigint;
   private readonly confinedRoot?: string;
   private readonly allowedDirs: string[];
+  private readonly exePath: string;
   constructor(o: HostOptions) {
     this.o = o;
     this.confinedRoot = o.root && !o.unrestricted ? normalizePosix(o.root).replace(/\/+$/, "") || "/" : undefined;
@@ -315,6 +389,17 @@ export class LinuxHost {
       .map((d) => normalizePosix(d).replace(/\/+$/, ""))
       .filter((d) => d.length > 1 && d.startsWith("/"));
     this.cwd = o.cwd ?? (this.confinedRoot ? "/" : ".");
+    const rawExe = o.exePath ?? o.argv?.[0] ?? "";
+    this.exePath = rawExe
+      ? rawExe.startsWith("/")
+        ? normalizePosix(rawExe)
+        : normalizePosix(joinPath(this.cwd.startsWith("/") ? this.cwd : "/", rawExe))
+      : "";
+    if (o.clockStartNs !== undefined) {
+      if ((o.clockStepNs ?? 0n) < 0n) throw new RangeError("clockStepNs must not be negative");
+      this.virtualNs = o.clockStartNs;
+      o.fs?.useClock?.(() => this.wallMs());
+    }
     this.fds.set(0, { kind: "stdin", h: -1, pos: null, refs: 1, statusFlags: O_RDONLY });
     this.fds.set(1, { kind: "stdout", h: -1, pos: null, refs: 1, statusFlags: O_WRONLY });
     this.fds.set(2, { kind: "stderr", h: -1, pos: null, refs: 1, statusFlags: O_WRONLY });
@@ -444,7 +529,7 @@ export class LinuxHost {
       const d = this.fds.get(dirfd);
       if (!d) throw Object.assign(new Error(`EBADF: ${dirfd}`), { code: "EBADF" });
       if (d.kind !== "dir" && d.kind !== "path") throw Object.assign(new Error(`ENOTDIR: ${dirfd}`), { code: "ENOTDIR" });
-      const base = this.confinedRoot ? (d.guestPath ?? "/") : (d.path ?? this.cwd);
+      const base = d.guestPath ?? (this.confinedRoot ? "/" : d.path ?? this.cwd);
       const cleanBase = base === "/" ? "" : base.replace(/\/+$/, "");
       rawJoined = p === "" ? base : (cleanBase === "" ? "/" + p : cleanBase + "/" + p);
     }
@@ -519,8 +604,13 @@ export class LinuxHost {
       if (f.h >= 0) this.putStat(ptr, this.fsx.fstatSync(f.h));
       else this.putStat(ptr, this.fsx.statSync(this.resolveOfdHostPath(f, true)));
     }
-    else if (f.kind === "path") this.putStat(ptr, this.fsx.lstatSync(this.resolveOfdHostPath(f, false)));
+    else if (f.kind === "path") this.putStat(ptr, this.statPathFd(f));
     else this.putStat(ptr, this.fsx.fstatSync(f.h));
+  }
+  /** stat the object an O_PATH descriptor refers to */
+  private statPathFd(f: Ofd): StatLike {
+    const p = this.resolveOfdHostPath(f, !f.nofollow);
+    return f.nofollow ? this.fsx.lstatSync(p) : this.fsx.statSync(p);
   }
   private write(f: Ofd, ptr: number | bigint, len: number | bigint, at: number | null = null): number | Promise<number> {
     if (f.kind === "path" || f.kind === "stdin" || f.kind === "epoll") return E.BADF;
@@ -573,14 +663,18 @@ export class LinuxHost {
     if (f.kind === "stdin") {
       const si = this.o.stdin;
       if (si && "read" in si) {
-        const r = si.read(nLen);
+        const r = this.stdinTurn ? this.stdinTurn.then(() => si.read(nLen)) : si.read(nLen);
         const put = (b: Uint8Array) => {
           const n = Math.min(b.length, nLen);
           const cur = this.mem ? new Uint8Array(this.mem.buffer) : this.u8;
           cur.set(b.subarray(0, n), p);
           return n;
         };
-        return r instanceof Promise ? r.then(put) : put(r);
+        if (!(r instanceof Promise)) return put(r);
+        if (!this.parked) return r.then(put);
+        const turn = r.catch(() => {}).then(() => { if (this.stdinTurn === turn) this.stdinTurn = undefined; });
+        this.stdinTurn = turn;
+        return this.parked.io(r).then(put);
       }
       const n = Math.min(nLen, this.stdinBuf.length); this.u8.set(this.stdinBuf.subarray(0, n), p); this.stdinBuf = this.stdinBuf.subarray(n); return n;
     }
@@ -682,7 +776,7 @@ export class LinuxHost {
       }
       if (f.nonblock) return E.AGAIN;
       if (this.parked) {
-        const y = this.parked.poll();
+        const y = this.parked.poll(Infinity);
         if (!y) throw new Fatal("An eventfd operation is waiting for another thread, but no thread can run.");
         return y.then(() => this.eventfdIO(f, ptr, len, write));
       }
@@ -720,7 +814,7 @@ export class LinuxHost {
       }
       if (f.nonblock) return E.AGAIN;
       if (this.parked) {
-        const y = this.parked.poll();
+        const y = this.parked.poll(Infinity);
         if (!y) throw new Fatal("A pipe operation is waiting for another thread, but no thread can run.");
         return y.then(() => this.pipeIO(f, ptr, len, at, write));
       }
@@ -760,7 +854,7 @@ export class LinuxHost {
       const st = (fl & O_NOFOLLOW) ? fs.lstatSync(p) : fs.statSync(p);
       if ((fl & O_DIRECTORY) && !st.isDirectory()) return E.NOTDIR;
       const fd = this.allocFd();
-      this.fds.set(fd, { kind: "path", h: -1, pos: null, path: p, guestPath: res.guestPath, refs: 1, statusFlags });
+      this.fds.set(fd, { kind: "path", h: -1, pos: null, path: p, guestPath: res.guestPath, nofollow: !!(fl & O_NOFOLLOW), refs: 1, statusFlags });
       if (fl & O_CLOEXEC) this.cloexec.add(fd);
       return fd;
     }
@@ -826,9 +920,41 @@ export class LinuxHost {
     const hdv = new DataView(head.buffer, head.byteOffset, head.byteLength);
     return hdv.getUint16(16, true) === ET_DYN && hdv.getUint16(18, true) === EM_AARCH64;
   }
-  /** mmap: anonymous memory or a private copy of a file. MAP_FIXED places it at addr. In PIC mode an arm64 ELF64
-   *  ET_DYN file mapped with PROT_EXEC from offset 0 (a dynamic linker loading a library) goes to CodeArena and its
-   *  translated module is instantiated. Anonymous mappings ignore `fd`. */
+  /** the whole file behind `f`, if it is an arm64 ELF64 shared object */
+  private readSharedElf(f: Ofd): Uint8Array | null {
+    const head = new Uint8Array(64);
+    if (this.fsx.readSync(f.h, head, 0, 64, 0) !== 64 || !this.isArm64SharedElf(head)) return null;
+    const buf = new Uint8Array(this.fsx.fstatSync(f.h).size);
+    return this.fsx.readSync(f.h, buf, 0, buf.length, 0) === buf.length ? buf : null;
+  }
+  /**
+   * Whether a read-only mapping of `len` bytes from offset 0 looks like a dynamic linker reserving the address range
+   * of a library whose first segment has no code (LLD's default --rosegment layout): it covers exactly the file's
+   * PT_LOAD span. Returns the lowest page of that span, or null. Reading a library as data normally maps its file size.
+   */
+  private reservationVa(f: Ofd, len: number): number | null {
+    const head = new Uint8Array(4096);
+    const n = this.fsx.readSync(f.h, head, 0, head.length, 0);
+    if (!this.isArm64SharedElf(head.subarray(0, n))) return null;
+    let info: ElfInfo;
+    try { info = elfInfo(head.subarray(0, n)); } catch { return null; } // program headers beyond the first page
+    if (!info.loads.some((l) => l.exec)) return null;
+    const lo = Math.min(...info.loads.map((l) => l.va)) & ~4095;
+    return alignUp(Math.max(...info.loads.map((l) => l.va + l.msz)), 4096) - lo === len ? lo : null;
+  }
+  /** translate a library placed at `base`, now or on its first call */
+  private addLibrary(elf: Uint8Array, path: string, base: number) {
+    if (this.o.lazy !== false) this.registerLazy(elf, path, base);
+    else this.instantiate(elf, path, base);
+  }
+  /**
+   * mmap: anonymous memory or a private copy of a file. MAP_FIXED places it at addr. Anonymous mappings ignore `fd`.
+   *
+   * In PIC mode a dynamic linker loading an arm64 ELF64 ET_DYN file gets an address in CodeArena. It first maps the
+   * whole span with the protection of the first segment, then the other segments over it with MAP_FIXED. If the first
+   * segment has PROT_EXEC the library is translated right away. If not (LLD), the span is only reserved, and translated
+   * when a segment with code is mapped over it, so mapping a library to read it never translates it.
+   */
   private mmap(addr0: number, size: number, prot: number, flags: number, fd: number, off: number): number {
     if (size <= 0) return E.INVAL;
     const mapType = flags & MAP_TYPE;
@@ -847,15 +973,8 @@ export class LinuxHost {
       if (!f || f.kind !== "file") return E.BADF;
       if ((f.statusFlags & O_ACCMODE) === O_WRONLY) return E.ACCES;
     }
-    let elf: Uint8Array | null = null;
-    if (f && this.regs && off === 0 && !isFixed && (prot & PROT_EXEC) !== 0) {
-      const head = new Uint8Array(64);
-      if (this.fsx.readSync(f.h, head, 0, 64, 0) === 64 && this.isArm64SharedElf(head)) {
-        const sz = this.fsx.fstatSync(f.h).size;
-        const buf = new Uint8Array(sz);
-        if (this.fsx.readSync(f.h, buf, 0, sz, 0) === sz) elf = buf;
-      }
-    }
+    const isLibrary = f && this.regs && off === 0 && !isFixed;
+    const elf = isLibrary && (prot & PROT_EXEC) !== 0 ? this.readSharedElf(f!) : null;
     if (elf) {
       const info = elfInfo(elf);
       if (!info.loads.length) return E.INVAL;
@@ -869,7 +988,7 @@ export class LinuxHost {
         catch (e) { if (e instanceof Fatal) throw e; this.codeArena.release(addr); this.codeTop = this.codeArena.top(); return E.NOMEM; }
         this.u8.fill(0, addr, addr + len);
         this.fsx.readSync(f!.h, this.u8, addr, size, off);
-        this.instantiate(elf, f!.path ?? "", addr - minVa);
+        this.addLibrary(elf, f!.path ?? "", addr - minVa);
         this.codeTop = this.codeArena.top();
         return addr;
       } catch (e) {
@@ -878,6 +997,34 @@ export class LinuxHost {
         throw e;
       }
     }
+    const reserveVa = isLibrary && (prot & PROT_EXEC) === 0 && mapType === MAP_PRIVATE ? this.reservationVa(f!, len) : null;
+    const reserve = (addr: number, inArena: boolean) => {
+      const pages = new MmapAllocator(addr, addr + len);
+      pages.mapFixed(addr, len, false, prot);
+      this.reserved.push({ addr, len, base: addr - reserveVa!, path: f!.path ?? "", inArena, pages });
+    };
+    // A full arena is no reason to refuse reading the file: it then goes to the ordinary mmap area, like other files.
+    const arenaAddr = reserveVa !== null ? this.codeArena.alloc(len, f!.path ?? "") : null;
+    if (arenaAddr !== null) {
+      try { this.ensure(arenaAddr + len); }
+      catch (e) { this.codeArena.release(arenaAddr); if (e instanceof Fatal) throw e; return E.NOMEM; }
+      this.u8.fill(0, arenaAddr, arenaAddr + len);
+      this.fsx.readSync(f!.h, this.u8, arenaAddr, size, off);
+      reserve(arenaAddr, true);
+      this.codeTop = this.codeArena.top();
+      return arenaAddr;
+    }
+    if (f && isFixed && (prot & PROT_EXEC) !== 0) {
+      const k = this.reserved.findIndex((r) => addr0 >= r.addr && addr0 + len <= r.addr + r.len);
+      const r = this.reserved[k], lib = r && this.readSharedElf(f);
+      // the same segment of the same file as the dynamic linker would map here
+      if (lib && f.path === r.path && elfInfo(lib).loads.some((l) => l.exec && r.base + alignDown(l.va, 4096) === addr0 && alignDown(l.off, 4096) === off)) {
+        if (!r.inArena) return E.NOMEM; // code outside the arena cannot be called: fail dlopen, not the first call
+        this.reserved.splice(k, 1);
+        this.addLibrary(lib, r.path, r.base);
+      }
+    }
+    if (isFixed) for (const r of this.reserved) r.pages.mapFixed(addr0, len, false, prot);
     const isPrivAnon = isAnon && mapType === MAP_PRIVATE;
     let addr: number;
     if (isFixed) {
@@ -899,6 +1046,7 @@ export class LinuxHost {
       }
       this.u8.fill(0, addr, addr + len);
     }
+    if (reserveVa !== null) reserve(addr, false);
     this.mmapTop = this.mmapAlloc.highestEnd();
     if (f) this.fsx.readSync(f.h, this.u8, addr, size, off);
     return addr;
@@ -948,6 +1096,120 @@ export class LinuxHost {
       this.drainDepth--;
     }
   }
+  /** Grow the shared indirect-call table geometrically to avoid repeated reallocations per library. */
+  private ensureTable(need: number, path: string) {
+    if (need > MAX_TABLE_SLOTS) {
+      throw new Fatal(`${path}: indirect-call table needs ${need} slots (limit ${MAX_TABLE_SLOTS})`);
+    }
+    if (this.tbl!.length < need) {
+      const target = Math.min(MAX_TABLE_SLOTS, Math.max(need, this.tbl!.length * 2, 1 << 18));
+      this.tbl!.grow(target - this.tbl!.length);
+    }
+  }
+
+  /**
+   * Register an mmap'd shared library for lazy compilation & instantiation:
+   * installs minimal Wasm trampoline stubs for its external entry points in `this.tbl` without
+   * calling `loadModule` (or compiling/instantiating the library's Wasm) until first real call.
+   */
+  private registerLazy(elf: Uint8Array, path: string, base: number) {
+    const scan = scanDynamicElf(elf);
+    const slots: number[] = [];
+    const crtNoops = new Map<number, CrtNoopCheck>();
+    let minSlot = Infinity, maxSlot = 0;
+    for (let i = 0; i < scan.entries.length; i++) {
+      const va = scan.entries[i];
+      const slot = (base + va - CODE_BASE) / 4;
+      if (slot < 0 || !Number.isInteger(slot)) continue;
+      slots.push(slot);
+      if (slot < minSlot) minSlot = slot;
+      if (slot > maxSlot) maxSlot = slot;
+      const chk = scan.crtNoops.get(va);
+      if (chk) crtNoops.set(slot, chk);
+    }
+    if (!slots.length) {
+      // No dynamic entry points to stub (e.g. minimal ELF without PT_DYNAMIC): instantiate eagerly.
+      this.instantiate(elf, path, base);
+      return;
+    }
+    const pending: PendingLazyElf = {
+      path,
+      elf,
+      base,
+      lo: base,
+      hi: base + scan.maxExecVa,
+      slotLo: minSlot,
+      slotHi: maxSlot + 1,
+      crtNoops,
+      materialized: false,
+    };
+    this.lazyLibs.push(pending);
+    this.ensureTable(maxSlot + 1, path);
+    const stubWasm = buildLazyStubModule(slots);
+    const stubMod = new WebAssembly.Module(stubWasm);
+    new WebAssembly.Instance(stubMod, {
+      env: {
+        lazy: (slot: number) => this.onLazyCall(slot),
+        tbl: this.tbl!,
+      },
+    });
+  }
+
+  /** Invoked by a lazy-stub function on first call into an unmaterialized shared library. */
+  private onLazyCall(slot: number): number {
+    let pending: PendingLazyElf | undefined;
+    for (let i = 0; i < this.lazyLibs.length; i++) {
+      const l = this.lazyLibs[i];
+      if (!l.materialized && slot >= l.slotLo && slot < l.slotHi) { pending = l; break; }
+    }
+    if (!pending) return 1;
+    const chk = pending.crtNoops.get(slot);
+    if (chk) {
+      this.refresh();
+      if (chk.kind === "always") {
+        this.crtNoopsSkipped++;
+        this.setReg(100, this.getReg(30));
+        return 0;
+      }
+      if (chk.kind === "ifGotZero" && this.dv.getBigUint64(pending.base + chk.gotVa, true) === 0n) {
+        this.crtNoopsSkipped++;
+        this.setReg(100, this.getReg(30));
+        return 0;
+      }
+      if (
+        chk.kind === "finiIfUnmaterialized" &&
+        (chk.deregGotVa === undefined || this.dv.getBigUint64(pending.base + chk.deregGotVa, true) === 0n)
+      ) {
+        this.crtNoopsSkipped++;
+        this.setReg(100, this.getReg(30));
+        return 0;
+      }
+    }
+    pending.materialized = true;
+    const elfBytes = pending.elf!;
+    pending.elf = null; // release ELF buffer once materialized
+    if (pending.slotHi > pending.slotLo) {
+      if (!this.clearTable) this.clearTable = makeTableClearer(this.tbl!);
+      this.clearTable(pending.slotLo, pending.slotHi - pending.slotLo);
+    }
+    this.instantiate(elfBytes, pending.path, pending.base);
+    return 1;
+  }
+
+  /** Statistics for lazy shared-library loading on this host instance. */
+  lazyStats(): LazyStats {
+    const materializedLibs = this.lazyLibs.filter((l) => l.materialized).map((l) => l.path);
+    const deferredLibs = this.lazyLibs.filter((l) => !l.materialized).map((l) => l.path);
+    return {
+      mapped: this.lazyLibs.length,
+      materialized: materializedLibs.length,
+      deferred: deferredLibs.length,
+      crtNoopsSkipped: this.crtNoopsSkipped,
+      materializedLibs,
+      deferredLibs,
+    };
+  }
+
   /** PIC mode: instantiate the translated module of an ELF file placed at `base` (shared memory, table, registers) */
   private instantiate(elf: Uint8Array, path: string, base: number): LoadedElf {
     try {
@@ -956,16 +1218,16 @@ export class LinuxHost {
       if (!m.pic || m.tbase !== CODE_BASE) throw new Fatal(`${path}: not translated in PIC mode for this host (tbase ${m.tbase})`);
       const lo = m.text_lo ?? 0, hi = m.text_hi ?? 0;
       const need = this.codeArena.tableSlotsNeeded(base + hi);
-      if (need > MAX_TABLE_SLOTS) {
-        throw new Fatal(`${path}: indirect-call table needs ${need} slots (limit ${MAX_TABLE_SLOTS})`);
-      }
-      if (this.tbl!.length < need) this.tbl!.grow(need - this.tbl!.length);
-      const env: Record<string, WebAssembly.ImportValue> = { sys: this.sys as unknown as WebAssembly.ImportValue, trap: this.trap, mem: this.mem, tbl: this.tbl! };
+      this.ensureTable(need, path);
+      const env: Record<string, WebAssembly.ImportValue> = { sys: this.sysImport ?? (this.sys as unknown as WebAssembly.ImportValue), trap: this.trap, mem: this.mem, tbl: this.tbl! };
       this.regs!.forEach((g, i) => (env["g" + i] = g));
       env.base = new WebAssembly.Global({ value: "i64", mutable: false }, BigInt(base));
       env.toff = new WebAssembly.Global({ value: "i32", mutable: false }, (base - CODE_BASE) / 4);
       const inst = new WebAssembly.Instance(gm.mod, { env });
-      const le = { path, base, lo: base + lo, hi: base + hi, inst }; this.loaded.push(le); return le;
+      const le = { path, base, lo: base + lo, hi: base + hi, inst };
+      this.loaded.push(le);
+      this.o.onLoadLib?.(le);
+      return le;
     } catch (e) {
       if (e instanceof Fatal) throw e;
       throw new Fatal(`failed to load ${path}: ${e}`);
@@ -1000,7 +1262,8 @@ export class LinuxHost {
    * point the auxiliary vector at both, and start in the interpreter. The guest's own (translated) dynamic linker then
    * loads, relocates and initialises everything else. A static PIE has no interpreter and starts at its own entry.
    */
-  bootDynamic(main: GuestModule) {
+  bootDynamic(main: GuestModule, sysImport?: WebAssembly.ImportValue) {
+    this.sysImport = sysImport;
     this.mem = new WebAssembly.Memory({ initial: 4096, maximum: 65536 }); this.refresh();
     this.tbl = new WebAssembly.Table({ element: "anyfunc", initial: 0 });
     this.regs = Array.from({ length: NGLOBAL }, (_, g) => new WebAssembly.Global({ value: regType(g), mutable: true }, regType(g) === "i64" ? 0n : 0));
@@ -1072,11 +1335,39 @@ export class LinuxHost {
     if (off === 0 && cursor < entries.length) return E.INVAL;
     return off;
   }
-  private clockNs(id: number): bigint {
+  /** wall clock in ms, for file times; does not advance the virtual clock */
+  private wallMs(): number { return this.virtualNs === undefined ? Date.now() : Number(this.virtualNs / 1_000_000n); }
+  /** ms from an arbitrary origin, for deadlines; does not advance the virtual clock */
+  private timerMs(): number { return this.virtualNs === undefined ? Date.now() : Number(this.virtualNs - this.o.clockStartNs!) / 1e6; }
+  /** sleep: a virtual clock jumps ahead instead of blocking */
+  private sleepMs(ms: number) {
+    if (ms <= 0) return;
+    if (this.virtualNs !== undefined) this.virtualNs += BigInt(Math.ceil(ms * 1e6));
+    else this.o.sleep?.(ms);
+  }
+  /** sleep without holding up a thread that waits for stdin; undefined if no thread does */
+  private sleepInIo(ms: number): Promise<bigint> | undefined {
+    if (ms <= 0 || !this.o.sleep || this.virtualNs !== undefined || !this.parked?.inIo()) return undefined;
+    return this.parked.io(new Promise<bigint>((done) => setTimeout(() => done(0n), Math.min(ms, MAX_TIMER_MS))));
+  }
+  /** ms until a futex wait times out: FUTEX_WAIT takes a duration, FUTEX_WAIT_BITSET a point in time */
+  private futexTimeoutMs(op: number, ts: { sec: bigint; nsec: bigint }): number {
+    let ns = ts.sec * 1_000_000_000n + ts.nsec;
+    if ((op & FUTEX_CMD_MASK) === FUTEX_WAIT_BITSET) ns -= this.clockNs(op & FUTEX_CLOCK_REALTIME ? CLOCK_REALTIME : CLOCK_MONOTONIC, false);
+    return ns > 0n ? Number(ns) / 1e6 : 0;
+  }
+  /** `tick`: the guest reads the clock, which advances a virtual one by clockStepNs */
+  private clockNs(id: number, tick = true): bigint {
+    const isCpu = id === CLOCK_PROCESS_CPUTIME_ID || id === CLOCK_THREAD_CPUTIME_ID;
+    if (this.virtualNs !== undefined && !(isCpu && this.o.cpuNs)) {
+      const t = this.virtualNs;
+      if (tick) this.virtualNs += this.o.clockStepNs ?? 1_000_000n;
+      return isCpu ? t - this.o.clockStartNs! : t;
+    }
     const wall = () => BigInt(Math.round(performance.now() * 1e6));
     const cpu = () => (this.o.cpuNs ? this.o.cpuNs() : wall());
     if (id === CLOCK_REALTIME || id === CLOCK_REALTIME_COARSE || id === CLOCK_REALTIME_ALARM) return BigInt(Date.now()) * 1000000n;
-    if (id === CLOCK_PROCESS_CPUTIME_ID || id === CLOCK_THREAD_CPUTIME_ID) return cpu();
+    if (isCpu) return cpu();
     if (this.o.cpuMonotonic) return cpu();
     return wall();
   }
@@ -1247,7 +1538,7 @@ export class LinuxHost {
             }
             return count;
           };
-          const deadline = timeout > 0 ? Date.now() + timeout : 0;
+          const deadline = timeout > 0 ? this.timerMs() + timeout : 0;
           let yieldedZero = false;
           const waitStep = (): bigint | Promise<bigint> => {
             for (;;) {
@@ -1263,22 +1554,21 @@ export class LinuxHost {
                   return 0n;
                 }
                 if (timeout > 0) {
-                  if (Date.now() >= deadline) return 0n;
-                  const y = this.parked.poll();
+                  if (this.timerMs() >= deadline) return 0n;
+                  const y = this.parked.poll(deadline);
                   if (y) {
                     return y.then(() => {
                       const r = scan();
                       if (r > 0) return B(r);
-                      if (Date.now() >= deadline) return 0n;
-                      if (this.o.sleep) this.o.sleep(Math.min(1, Math.max(0, deadline - Date.now())));
+                      if (this.timerMs() >= deadline) return 0n;
+                      this.sleepMs(Math.min(1, deadline - this.timerMs()));
                       return waitStep();
                     });
                   }
-                  const rem = deadline - Date.now();
-                  if (rem > 0 && this.o.sleep) this.o.sleep(rem);
+                  this.sleepMs(deadline - this.timerMs());
                   return B(scan());
                 }
-                const y = this.parked.poll();
+                const y = this.parked.poll(Infinity);
                 if (y) return y.then(() => waitStep());
                 throw new Fatal("epoll_pwait blocked indefinitely with no runnable thread");
               }
@@ -1288,8 +1578,7 @@ export class LinuxHost {
               }
               if (timeout === 0) return 0n;
               if (timeout > 0) {
-                const rem = deadline - Date.now();
-                if (rem > 0 && this.o.sleep) this.o.sleep(rem);
+                this.sleepMs(deadline - this.timerMs());
                 return B(scan());
               }
               throw new Fatal("epoll_pwait blocked indefinitely with no runnable thread");
@@ -1368,11 +1657,14 @@ export class LinuxHost {
           if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE)) return B(E.INVAL);
           if ((flags & RENAME_NOREPLACE) && (flags & RENAME_EXCHANGE)) return B(E.INVAL);
           if (flags & RENAME_EXCHANGE) return B(E.NOSYS);
-          const from = this.at(d0, this.cstr(a1), false), to = this.at(i32(a2), this.cstr(a3), false);
+          const rawFrom = this.cstr(a1), rawTo = this.cstr(a3);
+          const from = this.at(d0, rawFrom, false), to = this.at(i32(a2), rawTo, false);
           if (flags & RENAME_NOREPLACE) {
             let exists = false; try { this.fsx.lstatSync(to); exists = true; } catch { /* absent */ }
             if (exists) return B(E.EXIST);
           }
+          // Path resolution drops a trailing slash, which only a directory may have.
+          if ((rawFrom.endsWith("/") || rawTo.endsWith("/")) && !this.fsx.lstatSync(from).isDirectory()) return B(E.NOTDIR);
           this.fsx.renameSync(from, to); return 0n;
         }
         case 46: { // ftruncate
@@ -1387,6 +1679,20 @@ export class LinuxHost {
           if (nofollow) this.fsx.lstatSync(p); else this.fsx.accessSync(p, u32(a2) & 7);
           return 0n;
         } // faccessat, faccessat2
+        case 49: { // chdir
+          const raw = this.cstr(a0);
+          if (!raw) return B(E.NOENT);
+          const res = this.resolveAt(AT_FDCWD, raw, true);
+          if (!this.fsx.statSync(res.hostPath).isDirectory()) return B(E.NOTDIR);
+          this.cwd = res.guestPath;
+          return 0n;
+        }
+        case 50: { // fchdir
+          const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF);
+          if (f.kind !== "dir" && !(f.kind === "path" && this.statPathFd(f).isDirectory())) return B(E.NOTDIR);
+          this.cwd = f.guestPath ?? f.path!;
+          return 0n;
+        }
         case 52: case 55: { if (!this.fds.has(i32(a0))) return B(E.BADF); return 0n; } // fchmod, fchown
         case 53: case 54: { this.cstr(a1); return 0n; } // fchmodat, fchownat
         case 56: return B(this.openat(d0, this.cstr(a1), u32(a2), u32(a3)));
@@ -1449,11 +1755,11 @@ export class LinuxHost {
               if (ok) ready++; else u8[byte] &= ~bit;
             }
           }
-          if (!ready && sets[3] !== 0n && this.o.sleep) {
+          if (!ready && sets[3] !== 0n && (this.o.sleep || this.virtualNs !== undefined)) {
             const ts = readTimespec(u8, dv, sets[3]);
             if (typeof ts === "number") return B(ts);
             const ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
-            if (ms > 0) this.o.sleep(ms);
+            this.sleepMs(ms);
           }
           return B(ready);
         }
@@ -1473,10 +1779,16 @@ export class LinuxHost {
           }
           return B(ready);
         }
-        case 78: { // readlinkat: real symlinks only (do not follow final symlink!)
+        case 78: { // readlinkat: real symlinks only (do not follow final symlink!); also answer /proc/self/exe
           const bufSz = Number(u64(a3));
           const p = checkGuestRange(u8, a2, bufSz); if (p < 0) return B(p);
-          const t = enc.encode(this.fsx.readlinkSync(this.at(d0, this.cstr(a1), false)));
+          const rawPath = this.cstr(a1);
+          if (rawPath === "/proc/self/exe" || rawPath === "/proc/1/exe") {
+            if (!this.exePath) return B(E.NOENT);
+            const t = enc.encode(this.exePath);
+            const k = Math.min(t.length, bufSz); u8.set(t.subarray(0, k), p); return B(k);
+          }
+          const t = enc.encode(this.fsx.readlinkSync(this.at(d0, rawPath, false)));
           const k = Math.min(t.length, bufSz); u8.set(t.subarray(0, k), p); return B(k);
         }
         case 79: { // newfstatat
@@ -1490,12 +1802,19 @@ export class LinuxHost {
         case 82: case 83: { // fsync, fdatasync
           const f = this.fds.get(i32(a0)); if (!f) return B(E.BADF);
           if (f.pipe || f.kind === "stdin" || f.kind === "stdout" || f.kind === "stderr") return B(E.INVAL);
+          if (f.kind === "path") return B(E.BADF);
           if (f.kind === "file") this.fsx.fsyncSync(f.h);
+          // fsync(dirfd) makes the directory's entries durable, so `fs` has to see it. Real file systems that cannot
+          // sync a directory handle say EINVAL or EBADF; the guest cannot do anything about that.
+          if (f.kind === "dir" && f.h >= 0) {
+            try { this.fsx.fsyncSync(f.h); }
+            catch (e) { const c = (e as { code?: string })?.code; if (c !== "EINVAL" && c !== "EBADF") throw e; }
+          }
           return 0n;
         }
         case 88: { // utimensat (handles NULL path via futimesSync, AT_SYMLINK_NOFOLLOW via lutimesSync; fixes C2 & C3)
           const nofollow = (u32(a3) & AT_SYMLINK_NOFOLLOW) !== 0;
-          const nowSec = Date.now() / 1000;
+          const nowSec = this.wallMs() / 1000;
           let aSec = 0n, aNsec = BigInt(UTIME_NOW), mSec = 0n, mNsec = BigInt(UTIME_NOW);
           if (a2 !== 0n) {
             const tp = checkGuestRange(u8, a2, 32); if (tp < 0) return B(tp);
@@ -1579,21 +1898,28 @@ export class LinuxHost {
             if (op !== FUTEX_WAIT && op !== FUTEX_WAIT_BITSET) return B(E.NOSYS);
             const p = checkGuestRange(u8, a0, 4); if (p < 0) return B(p);
             if (dv.getInt32(p, true) !== i32(a2)) return B(E.AGAIN);
-            return this.parked.wait(p, a3 !== 0n, mask);
+            if (a3 === 0n) return this.parked.wait(p, undefined, mask);
+            const ts = readTimespec(u8, dv, a3);
+            return typeof ts === "number" ? B(ts) : this.parked.wait(p, this.futexTimeoutMs(u32(a1), ts), mask);
           }
           if (op === FUTEX_WAIT || op === FUTEX_WAIT_BITSET) {
             if (u64(a0) & 3n) return B(E.INVAL);
             const p = checkGuestRange(u8, a0, 4); if (p < 0) return B(p);
             if (op === FUTEX_WAIT_BITSET && u32(a5) === 0) return B(E.INVAL);
             if (dv.getInt32(p, true) !== i32(a2)) return B(E.AGAIN);
+            let timeoutMs: number | undefined;
             if (a3 !== 0n) {
               const ts = readTimespec(u8, dv, a3);
               if (typeof ts === "number") return B(ts);
+              timeoutMs = this.futexTimeoutMs(u32(a1), ts);
             }
             // Run the most recently created worker first. An earlier consumer
             // may otherwise wait for its producer and then for the parent.
             if (this.pending.length) { this.runThread(this.pending.pop()!); return 0n; }
-            if (a3 !== 0n) return B(E.TIMEDOUT);
+            if (timeoutMs !== undefined) {
+              if (this.virtualNs !== undefined) this.sleepMs(timeoutMs);
+              return B(E.TIMEDOUT);
+            }
             if (this.nextTid > 2) throw new Fatal(`thread ${this.tid}: futex wait at 0x${u64(a0).toString(16)} with no runnable thread (cooperative threads cannot wait for their creator)`);
             return 0n;
           }
@@ -1681,18 +2007,20 @@ export class LinuxHost {
           const ts = readTimespec(u8, dv, a0);
           if (typeof ts === "number") return B(ts);
           const ms = Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
+          const io = this.sleepInIo(ms);
+          if (io) return io;
           if (this.parked) {
-            const deadline = ms > 0 ? Date.now() + ms : 0;
+            const deadline = ms > 0 ? this.timerMs() + ms : 0;
             const y = this.parked.poll();
             if (y) {
               return y.then(() => {
-                const rem = deadline ? deadline - Date.now() : 0;
-                if (rem > 0 && this.o.sleep) this.o.sleep(rem);
+                const rem = deadline ? deadline - this.timerMs() : 0;
+                this.sleepMs(rem);
                 return 0n;
               });
             }
           }
-          if (ms > 0 && this.o.sleep) this.o.sleep(ms);
+          this.sleepMs(ms);
           return 0n;
         }
         case 115: { // clock_nanosleep(clockid, flags, req, rem)
@@ -1705,25 +2033,27 @@ export class LinuxHost {
           const computeMs = () => {
             if (flags & TIMER_ABSTIME) {
               const targetNs = ts.sec * 1_000_000_000n + ts.nsec;
-              const deltaNs = targetNs - this.clockNs(clockId);
+              const deltaNs = targetNs - this.clockNs(clockId, false);
               return deltaNs > 0n ? Number(deltaNs) / 1e6 : 0;
             }
             return Number(ts.sec) * 1000 + Number(ts.nsec) / 1e6;
           };
+          const io = this.sleepInIo(computeMs());
+          if (io) return io;
           if (this.parked) {
             const ms0 = computeMs();
-            const deadline = (flags & TIMER_ABSTIME) ? 0 : (ms0 > 0 ? Date.now() + ms0 : 0);
+            const deadline = (flags & TIMER_ABSTIME) ? 0 : (ms0 > 0 ? this.timerMs() + ms0 : 0);
             const y = this.parked.poll();
             if (y) {
               return y.then(() => {
-                const rem = (flags & TIMER_ABSTIME) ? computeMs() : (deadline ? deadline - Date.now() : 0);
-                if (rem > 0 && this.o.sleep) this.o.sleep(rem);
+                const rem = (flags & TIMER_ABSTIME) ? computeMs() : (deadline ? deadline - this.timerMs() : 0);
+                this.sleepMs(rem);
                 return 0n;
               });
             }
           }
           const ms = computeMs();
-          if (ms > 0 && this.o.sleep) this.o.sleep(ms);
+          this.sleepMs(ms);
           return 0n;
         }
         case 113: { // clock_gettime
@@ -1795,7 +2125,7 @@ export class LinuxHost {
         case 169: { // gettimeofday(tv, tz)
           if (a0 !== 0n) {
             const p = checkGuestRange(u8, a0, 16); if (p < 0) return B(p);
-            const t = BigInt(Date.now()) * 1000n;
+            const t = this.clockNs(CLOCK_REALTIME) / 1000n;
             dv.setBigInt64(p, t / 1000000n, true); dv.setBigInt64(p + 8, t % 1000000n, true);
           }
           if (a1 !== 0n) {
@@ -1809,6 +2139,13 @@ export class LinuxHost {
         case 215: { // munmap
           if ((x0 & 4095) !== 0 || x1 <= 0) return B(E.INVAL);
           this.mmapAlloc.unmap(x0, x1);
+          // a library that was mapped only to read it, or that the dynamic linker gave up on
+          this.reserved = this.reserved.filter((r) => {
+            r.pages.unmap(x0, x1);
+            if (r.pages.live().length) return true;
+            if (r.inArena) { this.codeArena.release(r.addr); this.codeTop = this.codeArena.top(); }
+            return false;
+          });
           this.mmapTop = this.mmapAlloc.highestEnd();
           return 0n;
         }
@@ -1906,7 +2243,12 @@ export class LinuxHost {
   run(): number { try { this.ex.run(); return 0; } catch (e) { return this.onThrow(e); } finally { this.closeAll(); } }
   /** A static guest can use JSPI to park the actual Wasm stack at a futex.
    * Only one thread runs at a time. A wake makes another continuation ready,
-   * and the switch happens after the current stack has suspended or exited. */
+   * and the switch happens after the current stack has suspended or exited.
+   *
+   * A thread reading an asynchronous stdin is suspended until the platform has data, and the others go on. They then
+   * leave the event loop a turn every IO_SLICE_MS, without which the data would never arrive, and timed waits last
+   * their real time instead of expiring as soon as nothing else can run. A timed wait that is over always ends at the
+   * next switch or poll, no matter how many other threads can run. */
   async runCooperative(mod: WebAssembly.Module): Promise<number> {
     const W = WebAssembly as unknown as {
       Suspending?: new (f: unknown) => unknown;
@@ -1918,8 +2260,10 @@ export class LinuxHost {
     this.boot(new WebAssembly.Instance(mod, imports));
     const start = W.promising(this.ex.run);
     const ready: (() => void)[] = [];
-    const blocked: { addr: number; mask: number; timeout: boolean; resume: (v: bigint) => void }[] = [];
+    const blocked: { addr: number; mask: number; deadline?: number; resume: (v: bigint) => void }[] = [];
     let ctid = 0;
+    let inIo = 0, idle = false, ended = false, sliceEnd = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await new Promise<number>((resolve, reject) => {
         const wake = (addr: number, count: number, mask: number) => {
@@ -1931,9 +2275,19 @@ export class LinuxHost {
           }
           return n;
         };
+        /** index of the timed wait that ends first, or -1 */
+        const earliest = () => blocked.reduce((k, b, i) => b.deadline !== undefined && (k < 0 || b.deadline < blocked[k].deadline!) ? i : k, -1);
+        const expire = (k: number) => { const [b] = blocked.splice(k, 1); ready.push(() => b.resume(BigInt(E.TIMEDOUT))); };
+        /** make the threads runnable whose timed wait is over */
+        const expireDue = () => {
+          for (let k = earliest(); k >= 0 && blocked[k].deadline! <= this.timerMs(); k = earliest()) expire(k);
+        };
         const next = () => {
+          if (ended) return;
+          idle = false; clearTimeout(timer);
           try {
             this.refresh();
+            expireDue();
             const t = this.pending.pop();
             if (t) {
               this.setRegFile(t.regs); this.tid = t.tid; ctid = t.ctid; this.altStack = undefined;
@@ -1942,8 +2296,15 @@ export class LinuxHost {
             }
             const resume = ready.shift();
             if (resume) { resume(); return; }
-            const k = blocked.findIndex(b => b.timeout);
-            if (k >= 0) { blocked.splice(k, 1)[0].resume(-110n); return; }
+            const k = earliest();
+            if (k >= 0) {
+              const ms = blocked[k].deadline! - this.timerMs();
+              if (this.virtualNs !== undefined) this.sleepMs(ms);
+              else if (inIo && ms > 0) { idle = true; timer = setTimeout(next, Math.min(ms, MAX_TIMER_MS)); return; }
+              // With nothing else to run and no input to wait for, a timed wait on the real clock expires early.
+              expire(k); ready.shift()!(); return;
+            }
+            if (inIo) { idle = true; return; }
             if (blocked.length === 0) { resolve(this.mainExitCode); return; }
             reject(new Fatal("All threads are waiting on futexes. No thread can make progress."));
           } catch (e) { reject(e); }
@@ -1956,22 +2317,56 @@ export class LinuxHost {
             next();
           }).catch(reject);
         };
-        const wait = (addr: number, timeout: boolean, mask: number) => new Promise<bigint>(done => {
+        /** remember the running thread; the result makes it the running thread again */
+        const save = () => {
           const regs = this.regFile(), tid = this.tid, clear = ctid, alt = this.altStack;
           const smask = this.sigMask, spend = this.sigPending;
-          const resume = (v: bigint) => {
+          return () => {
             this.setRegFile(regs); this.tid = tid; ctid = clear; this.altStack = alt;
-            this.sigMask = smask; this.sigPending = spend; done(v);
+            this.sigMask = smask; this.sigPending = spend;
           };
+        };
+        /** switch threads once the current stack has suspended */
+        const schedule = (turn = false) => {
+          if (!inIo || !(turn || performance.now() >= sliceEnd)) { queueMicrotask(next); return; }
+          setTimeout(() => { sliceEnd = performance.now() + IO_SLICE_MS; next(); }, 0);
+        };
+        const wait = (addr: number, timeoutMs: number | undefined, mask: number, turn = false) => new Promise<bigint>(done => {
+          const restore = save();
+          const resume = (v: bigint) => { restore(); done(v); };
           if (addr === -1) ready.push(() => resume(0n));
-          else blocked.push({ addr, timeout, mask, resume });
-          queueMicrotask(next);
+          else blocked.push({ addr, deadline: timeoutMs === undefined ? undefined : this.timerMs() + timeoutMs, mask, resume });
+          schedule(turn);
         });
-        this.parked = { wake, wait, poll: () => this.pending.length || ready.length ? wait(-1, false, -1) : undefined };
+        const io = <T>(p: Promise<T>) => new Promise<T>((done, fail) => {
+          const restore = save();
+          const settle = (finish: () => void) => {
+            inIo--;
+            ready.push(() => { restore(); finish(); });
+            if (idle) next();
+          };
+          inIo++;
+          p.then((v) => settle(() => done(v)), (e) => settle(() => fail(e)));
+          schedule();
+        });
+        const poll = (until?: number) => {
+          // Yielding takes time too: otherwise a thread that yields until a timed wait ends would stop a virtual clock.
+          if (this.virtualNs !== undefined && earliest() >= 0) this.virtualNs += this.o.clockStepNs || 1_000_000n;
+          expireDue();
+          if (until !== undefined && !inIo && !this.pending.length && !ready.length) {
+            const k = earliest();
+            if (k >= 0 && blocked[k].deadline! <= until) { this.sleepMs(blocked[k].deadline! - this.timerMs()); expire(k); }
+          }
+          if (this.pending.length || ready.length) return wait(-1, undefined, -1);
+          // Alone: a thread that needs another one tries again after the event loop had a turn.
+          if (inIo && (until !== undefined || performance.now() >= sliceEnd)) return wait(-1, undefined, -1, true);
+          return undefined;
+        };
+        this.parked = { wake, wait, poll, io, inIo: () => inIo > 0 };
         begin();
       });
     } catch (e) { return this.onThrow(e); }
-    finally { this.parked = undefined; this.closeAll(); }
+    finally { ended = true; clearTimeout(timer); this.parked = undefined; this.closeAll(); }
   }
 
   /** run under JSPI (sys may suspend) */
@@ -1979,12 +2374,19 @@ export class LinuxHost {
     const W = WebAssembly as unknown as { promising: (f: unknown) => () => Promise<void> };
     try { await W.promising(this.ex.run)(); return 0; } catch (e) { return this.onThrow(e); } finally { this.closeAll(); }
   }
-  private closeAll() { for (const fd of [...this.fds.keys()]) { try { this.close(fd); } catch { /* ignore */ } } }
+  private closeAll() {
+    for (const fd of [...this.fds.keys()]) { try { this.close(fd); } catch { /* ignore */ } }
+    if (this.virtualNs !== undefined) this.o.fs?.useClock?.(undefined);
+  }
   failure?: string;
   private onThrow(e: unknown): number {
     if (e instanceof GuestExit) return e.code;
     this.failure = String(e);
-    const where = (a: bigint) => { const n = Number(a); const l = this.loaded.find((l) => n >= l.lo && n < l.hi); return `0x${a.toString(16)}${l ? ` (${l.path}+0x${(n - l.base).toString(16)})` : ""}`; };
+    const where = (a: bigint) => {
+      const n = Number(a);
+      const l = this.loaded.find((l) => n >= l.lo && n < l.hi) ?? this.lazyLibs.find((l) => !l.materialized && n >= l.lo && n < l.hi);
+      return `0x${a.toString(16)}${l ? ` (${l.path}+0x${(n - l.base).toString(16)})` : ""}`;
+    };
     let msg = `[tiru] ${e}\n  pc=${where(this.getReg(100))} x30=${where(this.getReg(30))} sp=0x${this.getReg(31).toString(16)}\n`;
     if (this.o.regsOnTrap) msg += "  " + Array.from({ length: 31 }, (_, i) => `x${i}=${where(this.getReg(i))}`).join(" ") + "\n";
     const nt = this.o.fntrace ?? 0;
